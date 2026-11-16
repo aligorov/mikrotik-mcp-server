@@ -1,0 +1,362 @@
+import crypto from "node:crypto";
+import { Server as HttpServer } from "node:http";
+import { Express, NextFunction, Request, RequestHandler, Response } from "express";
+import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
+import { InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { GatewayRuntimeConfig } from "../config/schema.js";
+import { RouterManager } from "../clients/router-manager.js";
+import { SERVER_NAME, SERVER_VERSION, createMikrotikMcpServer } from "./mcp-factory.js";
+
+interface ActiveSession {
+  transport: StreamableHTTPServerTransport;
+  openResponses: number;
+  createdAt: number;
+  lastActive: number;
+}
+
+export interface HttpGatewayHandle {
+  app: Express;
+  server: HttpServer;
+  close: () => Promise<void>;
+}
+
+const SESSION_IDLE_MS = 30 * 60_000;
+const SESSION_MAX_AGE_MS = 24 * 60 * 60_000;
+const MAX_SESSIONS = 1000;
+
+function sha256Digest(value: string): Buffer {
+  return crypto.createHash("sha256").update(value, "utf8").digest();
+}
+
+function constantTimeTokenMatch(candidate: string, allowedDigests: Buffer[]): number {
+  const candDigest = sha256Digest(candidate);
+  let matchedIdx = -1;
+  // Scan all digests without early return or length branching to avoid timing leaks
+  for (let i = 0; i < allowedDigests.length; i++) {
+    if (crypto.timingSafeEqual(candDigest, allowedDigests[i]) && matchedIdx === -1) {
+      matchedIdx = i;
+    }
+  }
+  return matchedIdx;
+}
+
+function createOriginValidationMiddleware(allowedOrigins: string[]): RequestHandler {
+  const allowedSet = new Set(allowedOrigins.map((o) => o.replace(/\/$/, "")));
+  return (req: Request, res: Response, next: NextFunction) => {
+    const origin = req.headers.origin;
+    if (!origin) {
+      next();
+      return;
+    }
+    const normalized = origin.replace(/\/$/, "");
+    if (!allowedSet.has(normalized)) {
+      res.status(403).json({
+        jsonrpc: "2.0",
+        error: { code: -32000, message: `Forbidden Origin: ${origin}` },
+        id: null,
+      });
+      return;
+    }
+    next();
+  };
+}
+
+/**
+ * Start the Streamable HTTP MCP Gateway server with Bearer token authentication,
+ * Host/Origin validation, stateful + stateless MCP support, and session cleanup.
+ */
+export async function startHttpGateway(
+  runtime: GatewayRuntimeConfig,
+  manager: RouterManager
+): Promise<HttpGatewayHandle> {
+  if (!runtime.allowInsecureNoAuth && runtime.bearerTokens.length === 0) {
+    throw new Error(
+      "Refusing to start HTTP gateway without Bearer auth: set MCP_BEARER_TOKEN (or MCP_BEARER_TOKENS), " +
+        "or explicitly set MCP_ALLOW_INSECURE_NO_AUTH=true for isolated local testing."
+    );
+  }
+
+  const normalizedHosts =
+    runtime.allowedHosts.length > 0
+      ? runtime.allowedHosts.map((h) => {
+          try {
+            return h.includes("://")
+              ? new URL(h).hostname
+              : new URL(`http://${h}`).hostname;
+          } catch {
+            return h;
+          }
+        })
+      : undefined;
+
+  const app = createMcpExpressApp({
+    host: runtime.httpHost,
+    allowedHosts: normalizedHosts,
+  });
+
+  if (runtime.allowedOrigins.length > 0) {
+    app.use(createOriginValidationMiddleware(runtime.allowedOrigins));
+  }
+
+  // Minimal health check (never leaks credentials, IPs, or router internals)
+  app.get("/healthz", (_req: Request, res: Response) => {
+    res.status(200).json({
+      status: "ok",
+      service: SERVER_NAME,
+      version: SERVER_VERSION,
+      routersConfigured: manager.registry.list().length,
+    });
+  });
+
+  const authMiddlewares: RequestHandler[] = [];
+  if (runtime.bearerTokens.length > 0) {
+    const allowedDigests = runtime.bearerTokens.map(sha256Digest);
+    authMiddlewares.push(
+      requireBearerAuth({
+        verifier: {
+          verifyAccessToken: async (token: string) => {
+            const matchedIdx = constantTimeTokenMatch(token, allowedDigests);
+            if (matchedIdx < 0) {
+              throw new InvalidTokenError("Invalid bearer token");
+            }
+            return {
+              token,
+              clientId: `gateway-client-${matchedIdx + 1}`,
+              scopes: ["mikrotik:admin"],
+              expiresAt: Math.floor(Date.now() / 1000) + 3600,
+            };
+          },
+        },
+      })
+    );
+  }
+
+  const statelessMode =
+    process.env.MCP_SESSION_MODE?.trim().toLowerCase() === "stateless";
+  const enableJsonResponse =
+    process.env.MCP_JSON_RESPONSE?.trim().toLowerCase() === "true";
+
+  const sessions = new Map<string, ActiveSession>();
+
+  const trackResponse = (session: ActiveSession, res: Response) => {
+    if (!res.socket || res.destroyed) return;
+    session.openResponses++;
+    session.lastActive = Date.now();
+    res.on("close", () => {
+      session.openResponses = Math.max(0, session.openResponses - 1);
+      session.lastActive = Date.now();
+    });
+  };
+
+  const cleanupInterval = setInterval(() => {
+    const now = Date.now();
+    const idleCutoff = now - SESSION_IDLE_MS;
+    const maxAgeCutoff = now - SESSION_MAX_AGE_MS;
+    for (const session of sessions.values()) {
+      const idleExpired =
+        session.openResponses === 0 && session.lastActive < idleCutoff;
+      const maxAgeExpired = session.createdAt < maxAgeCutoff;
+      if (idleExpired || maxAgeExpired) {
+        session.transport.close().catch(() => {});
+      }
+    }
+  }, 60_000);
+  cleanupInterval.unref();
+
+  const postHandler: RequestHandler = async (req: Request, res: Response) => {
+    try {
+      if (statelessMode) {
+        const mcpServer = createMikrotikMcpServer(manager);
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: undefined,
+          enableJsonResponse,
+        });
+        await mcpServer.connect(transport);
+        res.on("close", () => {
+          transport.close().catch(() => {});
+          mcpServer.close().catch(() => {});
+        });
+        await transport.handleRequest(req, res, req.body);
+        return;
+      }
+
+      const rawSid = req.headers["mcp-session-id"];
+      const sessionId = Array.isArray(rawSid) ? rawSid[0] : rawSid;
+      const existing = sessionId ? sessions.get(sessionId) : undefined;
+
+      if (existing) {
+        trackResponse(existing, res);
+        await existing.transport.handleRequest(req, res, req.body);
+        return;
+      }
+
+      if (!sessionId && isInitializeRequest(req.body)) {
+        if (sessions.size >= MAX_SESSIONS) {
+          res.status(503).json({
+            jsonrpc: "2.0",
+            error: { code: -32000, message: "Too many open sessions" },
+            id: null,
+          });
+          return;
+        }
+
+        const mcpServer = createMikrotikMcpServer(manager);
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => crypto.randomUUID(),
+          enableJsonResponse,
+          onsessioninitialized: (sid: string) => {
+            const now = Date.now();
+            sessions.set(sid, {
+              transport,
+              openResponses: 0,
+              createdAt: now,
+              lastActive: now,
+            });
+          },
+        });
+
+        transport.onclose = () => {
+          const sid = transport.sessionId;
+          if (sid) sessions.delete(sid);
+          mcpServer.close().catch(() => {});
+        };
+
+        await mcpServer.connect(transport);
+        await transport.handleRequest(req, res, req.body);
+        return;
+      }
+
+      if (sessionId) {
+        res.status(404).json({
+          jsonrpc: "2.0",
+          error: { code: -32001, message: "Session not found" },
+          id: null,
+        });
+        return;
+      }
+
+      res.status(400).json({
+        jsonrpc: "2.0",
+        error: {
+          code: -32000,
+          message: "Bad Request: No valid session ID provided",
+        },
+        id: null,
+      });
+    } catch (error) {
+      console.error("[mikrotik-mcp-server] HTTP POST error:", error);
+      if (!res.headersSent) {
+        res.status(500).json({
+          jsonrpc: "2.0",
+          error: { code: -32603, message: "Internal server error" },
+          id: null,
+        });
+      }
+    }
+  };
+
+  const getHandler: RequestHandler = async (req: Request, res: Response) => {
+    try {
+      if (statelessMode) {
+        res.status(405).json({
+          jsonrpc: "2.0",
+          error: { code: -32000, message: "Method not allowed in stateless mode." },
+          id: null,
+        });
+        return;
+      }
+      const rawSid = req.headers["mcp-session-id"];
+      const sessionId = Array.isArray(rawSid) ? rawSid[0] : rawSid;
+      if (!sessionId) {
+        res.status(400).send("Missing mcp-session-id header");
+        return;
+      }
+      const session = sessions.get(sessionId);
+      if (!session) {
+        res.status(404).json({
+          jsonrpc: "2.0",
+          error: { code: -32001, message: "Session not found" },
+          id: null,
+        });
+        return;
+      }
+      trackResponse(session, res);
+      await session.transport.handleRequest(req, res);
+    } catch (error) {
+      console.error("[mikrotik-mcp-server] HTTP GET error:", error);
+      if (!res.headersSent) {
+        res.status(500).json({
+          jsonrpc: "2.0",
+          error: { code: -32603, message: "Internal server error" },
+          id: null,
+        });
+      }
+    }
+  };
+
+  const deleteHandler: RequestHandler = async (req: Request, res: Response) => {
+    try {
+      if (statelessMode) {
+        res.status(405).json({
+          jsonrpc: "2.0",
+          error: { code: -32000, message: "Method not allowed in stateless mode." },
+          id: null,
+        });
+        return;
+      }
+      const rawSid = req.headers["mcp-session-id"];
+      const sessionId = Array.isArray(rawSid) ? rawSid[0] : rawSid;
+      if (!sessionId) {
+        res.status(400).send("Missing mcp-session-id header");
+        return;
+      }
+      const session = sessions.get(sessionId);
+      if (!session) {
+        res.status(404).json({
+          jsonrpc: "2.0",
+          error: { code: -32001, message: "Session not found" },
+          id: null,
+        });
+        return;
+      }
+      trackResponse(session, res);
+      await session.transport.handleRequest(req, res);
+    } catch (error) {
+      console.error("[mikrotik-mcp-server] HTTP DELETE error:", error);
+      if (!res.headersSent) {
+        res.status(500).json({
+          jsonrpc: "2.0",
+          error: { code: -32603, message: "Internal server error" },
+          id: null,
+        });
+      }
+    }
+  };
+
+  app.post(runtime.httpPath, ...authMiddlewares, postHandler);
+  app.get(runtime.httpPath, ...authMiddlewares, getHandler);
+  app.delete(runtime.httpPath, ...authMiddlewares, deleteHandler);
+
+  const server = await new Promise<HttpServer>((resolve, reject) => {
+    const httpServer = app.listen(runtime.httpPort, runtime.httpHost, () => {
+      resolve(httpServer);
+    });
+    httpServer.once("error", reject);
+  });
+
+  const close = async () => {
+    clearInterval(cleanupInterval);
+    for (const session of sessions.values()) {
+      await session.transport.close().catch(() => {});
+    }
+    sessions.clear();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+  };
+
+  return { app, server, close };
+}

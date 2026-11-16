@@ -1,0 +1,135 @@
+# MikroTik RouterOS 7.24+ MCP Gateway (`mikrotik-mcp-server`)
+
+Multi-router Model Context Protocol (MCP) gateway for **MikroTik RouterOS 7.24+**, built strictly around the official RouterOS documentation ([manual.mikrotik.com](https://manual.mikrotik.com/) and legacy [help.mikrotik.com RouterOS portal](https://help.mikrotik.com/docs/spaces/ROS/pages/328059/RouterOS)) using **REST API** (`/rest`) and **Binary API** (`8728` / `8729` `api-ssl`) — no SSH required.
+
+Supports **Streamable HTTP** (with mandatory Bearer token authentication, Host/Origin DNS-rebinding checks, stateful/stateless sessions) and **stdio** (`--stdio`).
+
+---
+
+## RouterOS 7.24+ Prerequisites
+
+On each target MikroTik router:
+
+1. **Create an API/REST user group** with **both** `rest-api` and `api` policies (plus `read`, `write`, `test`, `ftp`, `sensitive` as needed):
+   ```rsc
+   /user/group/add name=mcp policy=read,write,test,ftp,api,rest-api,!local,!telnet,!ssh,!winbox
+   /user/add name=mcp-admin group=mcp password="REPLACE_WITH_STRONG_PASSWORD"
+   ```
+2. **Enable REST API (`www-ssl` recommended, or `www`) and Binary API (`api-ssl` recommended, or `api`)**:
+   ```rsc
+   /ip/service/set www-ssl disabled=no certificate=your-router-cert
+   /ip/service/set api-ssl disabled=no certificate=your-router-cert
+   # Optional in RouterOS 7.24+: verify webserver REST access flags
+   /ip/service/webserver/print
+   ```
+3. **If using VRRP High Availability + Connection Tracking Sync**:
+   - Ensure identical RouterOS v7 versions on both cluster nodes.
+   - Explicitly set `/ip/firewall/connection/tracking/set enabled=yes` on both nodes.
+   - Assign `/32` virtual IPs on VRRP interfaces when sharing a subnet with base interface IPs.
+   - Set `group-authority=self` on the lead VRRP interface, `group-authority=<lead>` on follower VRRP interfaces, and `sync-connection-tracking=yes` on **only** the group-authority VRRP interface (allow IP protocol `112` / `224.0.0.18` and UDP `8275` in input firewall).
+
+---
+
+## Installation & Verification
+
+```bash
+npm install
+npm run build
+npm test
+```
+
+---
+
+## Configuration
+
+### 1. Gateway Environment (`.env`)
+Copy `.env.example` to `.env` (or pass environment variables / CLI flags):
+
+- `--http` / `MCP_TRANSPORT=http` (default), `--host` (`MCP_HOST=127.0.0.1`), `--port` (`MCP_PORT=3000`), `--path` (`MCP_PATH=/mcp`), `--config` (`MIKROTIK_CONFIG_PATH`)
+- `--stdio` / `MCP_TRANSPORT=stdio` for local stdio MCP hosts
+- **HTTP Security**:
+  - `MCP_BEARER_TOKEN` or comma-separated `MCP_BEARER_TOKENS` (required in HTTP mode unless `MCP_ALLOW_INSECURE_NO_AUTH=true`)
+  - `MCP_ALLOWED_HOSTS` (portless hostnames for Host header validation)
+  - `MCP_ALLOWED_ORIGINS` (allowed browser `Origin` headers)
+  - `MCP_SESSION_MODE=stateful|stateless`, `MCP_JSON_RESPONSE=true|false`
+- **MCP Audit Logging** (enabled by default in the container image):
+  - `MCP_AUDIT_LOG_PATH` (default `/app/data/mcp-audit.jsonl` in container): rotated structured JSONL audit trail with redacted credentials
+  - `MIKROTIK_ROUTER_AUDIT_LOG=true`: idempotently provisions a dedicated `mcpdisk` target (`/system/logging/action` on mounted non-NAND disk when present, e.g. `file--volume/mcpaudit`) and `[MCP-LOG]` rules (`/system/logging` capturing config changes by the MCP user, warnings, and errors while excluding `!account` login noise)
+  - `MIKROTIK_ROUTER_LOG_MARKERS=true`: emits `[MCP] tool=... action=... status=...` markers via `/log/info` or `/log/warning` on router mutations
+  - Read via `mikrotik_get_logs` (`source='router_log'` with `mcp_only=true`, `source='mcp_disk_log'`, or `source='gateway_audit'`)
+
+### 2. Multi-Router Inventory (`routers.yaml`)
+Copy `routers.example.yaml` to `routers.yaml` (`${VAR}` and `${VAR:-default}` env substitution supported):
+
+```yaml
+defaultRouter: core-gw
+
+routers:
+  core-gw:
+    host: 192.168.88.1
+    description: Core gateway router (RouterOS 7.24+)
+    tags: [core, vrrp]
+    transportPreference: auto
+    username: mcp-admin
+    password: ${CORE_GW_PASSWORD:-}
+    rest:
+      enabled: true
+      protocol: https
+      port: 443
+      basePath: /rest
+      tlsVerify: false
+    api:
+      enabled: true
+      tls: true
+      port: 8729
+      tlsVerify: false
+```
+
+Alternatives:
+- `MIKROTIK_ROUTERS_JSON`: inline JSON array of router profiles or `{ defaultRouter, routers: { ... } }` map.
+- Single-router quick fallback: `MIKROTIK_HOST`, `MIKROTIK_USERNAME`, `MIKROTIK_PASSWORD`, `MIKROTIK_TLS_VERIFY`, `MIKROTIK_REST_PROTOCOL`, `MIKROTIK_API_TLS`, etc.
+
+### Start Server
+
+```bash
+# Streamable HTTP gateway (endpoints: GET /healthz, POST/GET/DELETE /mcp)
+MCP_BEARER_TOKEN="your-long-random-secret" node dist/index.js --config ./routers.yaml
+
+# Local stdio mode
+node dist/index.js --stdio --config ./routers.yaml
+```
+
+---
+
+## Capabilities Overview
+
+### 35 MCP Tools
+- **Gateway & Multi-Router Profiles**: `mikrotik_list_routers`, `mikrotik_test_connection`, `mikrotik_manage_router_profile`
+- **Architecture, HA Clustering, Scripting & Logs**:
+  - `mikrotik_router_snapshot` — compact full-config & state loader (system, interfaces, VLANs/bridges, IPs, routes/BGP/OSPF, firewall, NAT, DHCP/DNS, WireGuard/Wi-Fi, VRRP, scripts, error logs)
+  - `mikrotik_fleet_overview` — cross-router health & interconnect map
+  - `mikrotik_compare_routers` — side-by-side ROS version, VRRP, conntrack sync, IP, firewall, NAT, DHCP, DNS, WireGuard, and script parity checker
+  - `mikrotik_validate_script` — live `/console/inspect request=error` syntax validation before applying
+  - `mikrotik_watch_logs` — real-time Binary API `/log/listen` stream with `/cancel`
+  - `mikrotik_analyze_logs` — single-router or fleet log aggregation and pattern triage
+  - `mikrotik_manage_logging` — `/system/logging` & `/system/logging/action`
+- **Universal Protocol & Export Primitives**: `mikrotik_console_inspect`, `mikrotik_rest_request`, `mikrotik_api_command`, `mikrotik_execute_script`, `mikrotik_export_config` (chunked `/export` + `/file/read` > 60 KiB + temp cleanup), `mikrotik_item_action`
+- **System, Services, Users, Files & Backups**: `mikrotik_system_info`, `mikrotik_get_logs`, `mikrotik_manage_services_and_users`, `mikrotik_manage_files_and_backups`
+- **Networking, VRRP, Routing, DHCP & DNS**: `mikrotik_list_interfaces`, `mikrotik_manage_interface` (Ethernet, Bridge, VLAN, VRRP, bonding, list), `mikrotik_manage_ip`, `mikrotik_manage_routing`, `mikrotik_manage_dhcp_dns`
+- **Firewall & Conntrack**: `mikrotik_manage_firewall` (IPv4/IPv6 filter, NAT, mangle, raw, address-list, connection, connection-tracking, `move`, `reset_counters`)
+- **VPN & Wi-Fi**: `mikrotik_manage_wireguard`, `mikrotik_manage_wifi`, `mikrotik_manage_ppp_ipsec`
+- **RouterOS 7.24+ Apps, Containers & Disks**: `mikrotik_manage_containers_and_apps` (`/app` including `update`/`cleanup`, `/container` including `start`/`stop`, envs, mounts, `/disk`)
+- **Diagnostics & Live Telemetry**: `mikrotik_ping`, `mikrotik_traceroute`, `mikrotik_monitor_traffic`, `mikrotik_torch`, `mikrotik_diagnostics`
+
+### 4 MCP Resources
+- `mikrotik://routers` — sanitized configured router profiles
+- `mikrotik://docs/ros7-api-reference` — official REST & Binary API rules
+- `mikrotik://docs/ros7-scripting-guide` — RouterOS 7.24+ scripting guide (`:onerror`, `:retry`, `in`/`has`, `order-by`)
+- `mikrotik://docs/ros7-vrrp-ha-guide` — official VRRP + conntrack sync + 2-node cluster guide
+
+### 5 MCP Prompts
+- `design-solution-with-full-config`
+- `interconnect-routers`
+- `triage-logs-and-remediate`
+- `write-ros7-script`
+- `build-vrrp-ha-cluster`

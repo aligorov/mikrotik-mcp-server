@@ -1,0 +1,462 @@
+import fs from "node:fs";
+import path from "node:path";
+import yaml from "js-yaml";
+import { z } from "zod";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { MikroTikError } from "../clients/errors.js";
+import { RouterManager } from "../clients/router-manager.js";
+import {
+  RouterProfile,
+  RouterProfileSchema,
+  resolveApiPort,
+  resolveRestPort,
+} from "../config/schema.js";
+import {
+  ResponseFormatSchema,
+  RouterParamSchema,
+  buildSingleResult,
+  runToolSafely,
+  toolTextResult,
+} from "./helpers.js";
+
+function sanitizeProfileForOutput(
+  profile: RouterProfile,
+  defaultRouterId?: string
+): Record<string, unknown> {
+  return {
+    id: profile.id,
+    is_default: profile.id === defaultRouterId,
+    host: profile.host,
+    description: profile.description,
+    tags: profile.tags,
+    transportPreference: profile.transportPreference,
+    username: profile.username,
+    password_configured: profile.password.length > 0,
+    rest: {
+      enabled: profile.rest.enabled,
+      protocol: profile.rest.protocol,
+      port: resolveRestPort(profile.rest),
+      basePath: profile.rest.basePath,
+      tlsVerify: profile.rest.tlsVerify,
+      timeoutMs: profile.rest.timeoutMs,
+    },
+    api: {
+      enabled: profile.api.enabled,
+      tls: profile.api.tls,
+      port: resolveApiPort(profile.api),
+      tlsVerify: profile.api.tlsVerify,
+      timeoutMs: profile.api.timeoutMs,
+    },
+  };
+}
+
+export function registerGatewayTools(
+  server: McpServer,
+  manager: RouterManager
+): void {
+  const ListRoutersSchema = z
+    .object({
+      tag: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional tag filter to show only routers carrying this tag"),
+      response_format: ResponseFormatSchema,
+    })
+    .strict();
+
+  server.registerTool(
+    "mikrotik_list_routers",
+    {
+      title: "List Configured MikroTik Routers",
+      description: `List all MikroTik router profiles registered in this MCP gateway (credentials masked).
+
+Returns each router's ID, host, tags, transport preference ('auto', 'rest', 'api'),
+REST endpoint settings (www/www-ssl), and Binary API settings (api 8728 / api-ssl 8729).
+
+Args:
+  - tag (string, optional): Filter routers by tag
+  - response_format ('markdown' | 'json'): Output format`,
+      inputSchema: ListRoutersSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      runToolSafely(async () => {
+        const defaultId = manager.registry.getDefaultRouterId();
+        let profiles = manager.registry.list();
+        if (args.tag) {
+          profiles = profiles.filter((p) => p.tags.includes(args.tag!));
+        }
+        const sanitized = profiles.map((p) =>
+          sanitizeProfileForOutput(p, defaultId)
+        );
+
+        if (args.response_format === "json") {
+          return toolTextResult(
+            JSON.stringify(
+              {
+                defaultRouter: defaultId ?? null,
+                count: sanitized.length,
+                routers: sanitized,
+              },
+              null,
+              2
+            )
+          );
+        }
+
+        const lines = [
+          "# Configured MikroTik Routers",
+          `- **Default router**: ${defaultId ? `\`${defaultId}\`` : "_none (specify 'router' parameter)_"}`,
+          `- **Count**: ${sanitized.length}`,
+          "",
+        ];
+        if (sanitized.length === 0) {
+          lines.push(
+            "_No routers configured. Use `mikrotik_manage_router_profile` to register a router._"
+          );
+        } else {
+          for (const r of sanitized) {
+            const rest = r.rest as Record<string, unknown>;
+            const api = r.api as Record<string, unknown>;
+            lines.push(
+              `## \`${r.id}\`${r.is_default ? " (default)" : ""}`,
+              `- **Host**: \`${r.host}\` | **User**: \`${r.username}\` | **Pref**: \`${r.transportPreference}\``,
+              `- **REST API**: ${rest.enabled ? `${rest.protocol}://${r.host}:${rest.port}${rest.basePath} (tlsVerify=${rest.tlsVerify})` : "disabled"}`,
+              `- **Binary API**: ${api.enabled ? `${api.tls ? "api-ssl" : "api"}://${r.host}:${api.port} (tlsVerify=${api.tlsVerify})` : "disabled"}`,
+              ...(r.description ? [`- **Description**: ${r.description}`] : []),
+              ...(Array.isArray(r.tags) && r.tags.length > 0
+                ? [`- **Tags**: ${(r.tags as string[]).join(", ")}`]
+                : []),
+              ""
+            );
+          }
+        }
+        return toolTextResult(lines.join("\n"));
+      })
+  );
+
+  const TestConnectionSchema = z
+    .object({
+      router: RouterParamSchema,
+      protocol: z
+        .enum(["both", "rest", "api"])
+        .default("both")
+        .describe("Which protocol(s) to probe: 'both' (default), 'rest', or 'api'"),
+      response_format: ResponseFormatSchema,
+    })
+    .strict();
+
+  server.registerTool(
+    "mikrotik_test_connection",
+    {
+      title: "Test MikroTik Router Connectivity",
+      description: `Probe connectivity and authentication to a MikroTik router over REST API and/or Binary API.
+
+Checks reachability, credentials, RouterOS version (e.g. 7.24+), board-name, identity,
+and measures round-trip latency for each enabled protocol.
+
+Args:
+  - router (string, optional): Target router ID
+  - protocol ('both' | 'rest' | 'api'): Protocol(s) to test (default: 'both')
+  - response_format ('markdown' | 'json'): Output format`,
+      inputSchema: TestConnectionSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      runToolSafely(async () => {
+        const profile = manager.registry.resolve(args.router);
+        const results: Record<string, unknown> = {
+          router: profile.id,
+          host: profile.host,
+        };
+
+        if (args.protocol === "both" || args.protocol === "rest") {
+          if (!profile.rest.enabled) {
+            results.rest = { enabled: false, ok: false, reason: "Disabled in profile" };
+          } else {
+            const started = Date.now();
+            try {
+              const { client } = manager.getRestClient(profile.id);
+              const resource = await client.get<Record<string, unknown>>(
+                "system/resource"
+              );
+              const identity = await client.get<Record<string, unknown>>(
+                "system/identity"
+              );
+              results.rest = {
+                enabled: true,
+                ok: true,
+                latencyMs: Date.now() - started,
+                url: client.getUrl(),
+                identity: identity.name,
+                version: resource.version,
+                boardName: resource["board-name"],
+                architecture: resource["architecture-name"],
+                uptime: resource.uptime,
+              };
+            } catch (err) {
+              results.rest = {
+                enabled: true,
+                ok: false,
+                latencyMs: Date.now() - started,
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+          }
+        }
+
+        if (args.protocol === "both" || args.protocol === "api") {
+          if (!profile.api.enabled) {
+            results.api = { enabled: false, ok: false, reason: "Disabled in profile" };
+          } else {
+            const started = Date.now();
+            try {
+              const { client } = manager.getBinaryClient(profile.id);
+              const res = await client.execute({
+                command: "/system/resource/print",
+              });
+              const idRes = await client.execute({
+                command: "/system/identity/print",
+              });
+              const r0 = res.items[0] ?? {};
+              const i0 = idRes.items[0] ?? {};
+              results.api = {
+                enabled: true,
+                ok: true,
+                latencyMs: Date.now() - started,
+                port: resolveApiPort(profile.api),
+                tls: profile.api.tls,
+                identity: i0.name,
+                version: r0.version,
+                boardName: r0["board-name"],
+                architecture: r0["architecture-name"],
+                uptime: r0.uptime,
+              };
+            } catch (err) {
+              results.api = {
+                enabled: true,
+                ok: false,
+                latencyMs: Date.now() - started,
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+          }
+        }
+
+        return buildSingleResult({
+          title: `Connection Probe: ${profile.id}`,
+          router: profile.id,
+          protocol: "gateway",
+          data: results,
+          responseFormat: args.response_format,
+        });
+      })
+  );
+
+  const ManageRouterProfileSchema = z
+    .object({
+      action: z
+        .enum(["add", "update", "remove", "set_default"])
+        .describe("Profile operation: 'add', 'update', 'remove', or 'set_default'"),
+      id: z
+        .string()
+        .min(1)
+        .max(64)
+        .regex(/^[a-zA-Z0-9._-]+$/, "Router ID must match [a-zA-Z0-9._-]+")
+        .describe("Router profile ID (e.g. 'core-gw', 'lab-chr1')"),
+      host: z.string().min(1).optional().describe("Router IP or hostname"),
+      username: z.string().min(1).optional().describe("RouterOS API/REST username"),
+      password: z.string().optional().describe("RouterOS password"),
+      description: z.string().max(300).optional(),
+      tags: z.array(z.string().min(1).max(40)).max(50).optional(),
+      transportPreference: z.enum(["auto", "rest", "api"]).optional(),
+      restEnabled: z.boolean().optional(),
+      restProtocol: z.enum(["https", "http"]).optional(),
+      restPort: z.number().int().min(1).max(65535).optional(),
+      restTlsVerify: z.boolean().optional(),
+      apiEnabled: z.boolean().optional(),
+      apiTls: z.boolean().optional(),
+      apiPort: z.number().int().min(1).max(65535).optional(),
+      apiTlsVerify: z.boolean().optional(),
+      timeoutMs: z.number().int().min(500).max(120000).optional(),
+      makeDefault: z
+        .boolean()
+        .default(false)
+        .describe("Also set this router as default"),
+      persist: z
+        .boolean()
+        .default(false)
+        .describe("Persist updated profiles to MIKROTIK_CONFIG_PATH if configured"),
+      response_format: ResponseFormatSchema,
+    })
+    .strict();
+
+  server.registerTool(
+    "mikrotik_manage_router_profile",
+    {
+      title: "Manage Gateway Router Profiles",
+      description: `Dynamically add, update, remove, or set the default MikroTik router profile in the gateway.
+
+Allows onboarding or updating MikroTik devices at runtime without restarting the MCP gateway.
+Optionally persists non-empty registry changes back to MIKROTIK_CONFIG_PATH.
+
+Args:
+  - action ('add' | 'update' | 'remove' | 'set_default')
+  - id (string): Router profile ID
+  - host, username, password, rest*, api*, makeDefault, persist`,
+      inputSchema: ManageRouterProfileSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      runToolSafely(async () => {
+        if (args.action === "set_default") {
+          manager.registry.setDefaultRouter(args.id);
+          return buildSingleResult({
+            title: "Default Router Updated",
+            router: args.id,
+            protocol: "gateway",
+            data: { defaultRouter: args.id },
+            responseFormat: args.response_format,
+          });
+        }
+
+        if (args.action === "remove") {
+          const removed = manager.registry.remove(args.id);
+          await manager.invalidateRouter(args.id);
+          if (args.persist && manager.registry.configPath) {
+            persistRegistry(manager);
+          }
+          return buildSingleResult({
+            title: "Router Profile Removed",
+            router: args.id,
+            protocol: "gateway",
+            data: { removed, id: args.id },
+            responseFormat: args.response_format,
+          });
+        }
+
+        const existing = manager.registry.has(args.id)
+          ? manager.registry.resolve(args.id)
+          : undefined;
+
+        if (args.action === "add" && existing) {
+          throw new Error(
+            `Router profile '${args.id}' already exists. Use action='update' to modify it.`
+          );
+        }
+        if (args.action === "update" && !existing) {
+          throw new Error(
+            `Router profile '${args.id}' does not exist. Use action='add' to create it.`
+          );
+        }
+
+        if (existing && existing.password.length > 0 && args.password === undefined) {
+          const hostChanged = args.host !== undefined && args.host !== existing.host;
+          const restPortChanged =
+            args.restPort !== undefined && args.restPort !== existing.rest.port;
+          const apiPortChanged =
+            args.apiPort !== undefined && args.apiPort !== existing.api.port;
+          const tlsWeakened =
+            (args.restProtocol === "http" && existing.rest.protocol === "https") ||
+            (args.apiTls === false && existing.api.tls === true) ||
+            (args.restTlsVerify === false && existing.rest.tlsVerify === true) ||
+            (args.apiTlsVerify === false && existing.api.tlsVerify === true);
+
+          if (hostChanged || restPortChanged || apiPortChanged || tlsWeakened) {
+            throw new MikroTikError(
+              `Changing host, port, or disabling TLS on existing router '${args.id}' requires explicitly re-supplying 'password'.`,
+              {
+                routerId: args.id,
+                protocol: "gateway",
+                hint: "This prevents forwarding stored credentials to an unverified or plaintext endpoint.",
+              }
+            );
+          }
+        }
+
+        const merged = RouterProfileSchema.parse({
+          id: args.id,
+          host: args.host ?? existing?.host,
+          description: args.description ?? existing?.description,
+          tags: args.tags ?? existing?.tags ?? [],
+          transportPreference:
+            args.transportPreference ?? existing?.transportPreference ?? "auto",
+          username: args.username ?? existing?.username,
+          password: args.password ?? existing?.password ?? "",
+          rest: {
+            enabled: args.restEnabled ?? existing?.rest.enabled ?? true,
+            protocol: args.restProtocol ?? existing?.rest.protocol ?? "https",
+            port: args.restPort ?? existing?.rest.port,
+            basePath: existing?.rest.basePath ?? "/rest",
+            tlsVerify: args.restTlsVerify ?? existing?.rest.tlsVerify ?? true,
+            caCertPath: existing?.rest.caCertPath,
+            timeoutMs: args.timeoutMs ?? existing?.rest.timeoutMs ?? 30000,
+          },
+          api: {
+            enabled: args.apiEnabled ?? existing?.api.enabled ?? true,
+            tls: args.apiTls ?? existing?.api.tls ?? true,
+            port: args.apiPort ?? existing?.api.port,
+            tlsVerify: args.apiTlsVerify ?? existing?.api.tlsVerify ?? true,
+            caCertPath: existing?.api.caCertPath,
+            timeoutMs:
+              args.timeoutMs !== undefined
+                ? Math.min(args.timeoutMs, 60000)
+                : existing?.api.timeoutMs ?? 15000,
+          },
+        });
+
+        await manager.invalidateRouter(args.id);
+        manager.registry.upsert(merged, args.makeDefault);
+
+        if (args.persist && manager.registry.configPath) {
+          persistRegistry(manager);
+        }
+
+        return buildSingleResult({
+          title: `Router Profile ${args.action === "add" ? "Added" : "Updated"}`,
+          router: merged.id,
+          protocol: "gateway",
+          data: sanitizeProfileForOutput(
+            merged,
+            manager.registry.getDefaultRouterId()
+          ),
+          responseFormat: args.response_format,
+        });
+      })
+  );
+}
+
+function persistRegistry(manager: RouterManager): void {
+  const cfgPath = manager.registry.configPath;
+  if (!cfgPath) return;
+  const resolved = path.resolve(cfgPath);
+  const routersObj: Record<string, unknown> = {};
+  for (const p of manager.registry.list()) {
+    routersObj[p.id] = manager.registry.getEntryForPersistence(p.id);
+  }
+  const doc = {
+    defaultRouter: manager.registry.getDefaultRouterId(),
+    routers: routersObj,
+  };
+  const ext = path.extname(resolved).toLowerCase();
+  const content =
+    ext === ".json" ? JSON.stringify(doc, null, 2) : yaml.dump(doc);
+  fs.writeFileSync(resolved, content, { encoding: "utf8", mode: 0o600 });
+  fs.chmodSync(resolved, 0o600);
+}

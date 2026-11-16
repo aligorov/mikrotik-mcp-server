@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+!.env.example
+node_modules
+dist
+tests
+routers.yaml
+routers.yml
+routers.json
+*.log
+.DS_Store
