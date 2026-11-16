@@ -1,7 +1,7 @@
 # ==============================================================================
 # MikroTik RouterOS 7 (7.17+ / tested on 7.25.1) — Standard Hardening Script
 #
-# Includes everything configured & verified on coredom25, made portable:
+# Portable hardening baseline verified on RouterOS 7.25.1:
 #   1. Services, SSH, MAC-Server & Neighbor hardening (no hardcoded ports)
 #   2. Dynamic BF_Allowlist (auto-detected from non-WAN subnets) + My_IP hook
 #   3. Tested working DoH servers + Bootstrap A-records + Apple Relay NXDOMAIN
