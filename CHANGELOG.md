@@ -1,6 +1,28 @@
 # Changelog
 
-All notable changes to `mikrotik-mcp-server` are documented in this file.
+All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
+
+## [1.1.3] - 2026-11-17
+
+### Added
+- Dynamic MCP server `instructions` (`buildServerInstructions`) guiding clients immediately when `0` routers are configured or summarizing active routers and safety workflow.
+- Actionable setup guide (`mikrotik_manage_router_profile`, `env`, `--config`, `--http`, and RouterOS `mcp` user group commands) returned by `mikrotik_list_routers` when no routers are configured.
+- Packaged skill bundle (`agensi-package/`, `mikrotik-agensi-skill.zip`) and logo assets.
+
+### Changed
+- Aligned `SERVER_NAME` (`mikrotik-mcp-gateway`), CLI/gateway log prefixes, `package.json`, `package-lock.json`, and `Dockerfile` `APP_VERSION` to `1.1.3`.
+
+## [1.1.2] - 2026-11-17
+
+### Changed
+- Published npm package under `mikrotik-mcp-gateway` with `mikrotik-mcp-gateway` CLI bin (keeping `mikrotik-mcp-server` alias), `files`, and `prepack` build hook.
+- Changed default CLI transport to `stdio` for desktop/npx MCP clients (while Docker image keeps `MCP_TRANSPORT=http`).
+- Added `--help` / `-h` and `--version` / `-v` CLI flags and updated `README.md` with `npx -y mikrotik-mcp-gateway` Quick Start examples.
+
+## [1.1.1] - 2026-11-17
+
+### Fixed
+- Security audit fixes across gateway, clients, audit logging, and hardening (`AUDIT-2026-11-17.md`), including HTTP session bearer-token binding, wildcard `Host` validation, disconnect-safe stateless slot lifecycle, tagged Binary API `/cancel`, FIFO REST semaphore, custom CA fail-closed checks, audit boundary redaction, `.id`-based logging rule repair, multiset `compare_routers` diff with firewall order check, TLS downgrade guards, and non-root Docker execution (`10001:10001`).
 
 ## [1.1.0] - 2026-11-16
 

@@ -118,7 +118,24 @@ Args:
         ];
         if (sanitized.length === 0) {
           lines.push(
-            "_No routers configured. Use `mikrotik_manage_router_profile` to register a router._"
+            "_No routers configured yet._",
+            "",
+            "### How to connect a MikroTik router",
+            "1. **Connect right now in chat (no restart needed)**: Provide router `host`, `username`, `password`, and whether SSL (`443`/`8729`) or plaintext (`80`/`8728`) is used — the agent can register it immediately via `mikrotik_manage_router_profile`.",
+            "2. **Single router via MCP client `env` (SSL `www-ssl` 443 / `api-ssl` 8729)**:",
+            "   - Set `MIKROTIK_HOST`, `MIKROTIK_USERNAME`, `MIKROTIK_PASSWORD`",
+            "3. **Single router without SSL (`www` 80 / `api` 8728)**:",
+            "   - Also set `MIKROTIK_REST_PROTOCOL=http` and `MIKROTIK_API_TLS=false`",
+            "4. **Multi-router YAML inventory**:",
+            "   - Launch with `--config /path/to/routers.yaml` (or place `routers.yaml` in working directory).",
+            "5. **Remote HTTP / Docker mode**:",
+            "   - Start with `--http` + `MCP_BEARER_TOKEN=<secret>` and connect client to `http://<host>:3000/mcp`.",
+            "",
+            "### RouterOS 7.24+ prerequisites on the router",
+            "```rsc",
+            "/user/group/add name=mcp policy=read,write,test,ftp,api,rest-api,!local,!telnet,!ssh,!winbox",
+            "/user/add name=mcp-admin group=mcp password=\"STRONG_PASSWORD\"",
+            "```"
           );
         } else {
           for (const r of sanitized) {

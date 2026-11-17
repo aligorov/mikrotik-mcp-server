@@ -1,8 +1,43 @@
-# MikroTik RouterOS 7.24+ MCP Gateway (`mikrotik-mcp-server`)
+# MikroTik RouterOS 7.24+ MCP Gateway (`mikrotik-mcp-gateway`)
 
 Multi-router Model Context Protocol (MCP) gateway for **MikroTik RouterOS 7.24+**, built strictly around the official RouterOS documentation ([manual.mikrotik.com](https://manual.mikrotik.com/) and legacy [help.mikrotik.com RouterOS portal](https://help.mikrotik.com/docs/spaces/ROS/pages/328059/RouterOS)) using **REST API** (`/rest`) and **Binary API** (`8728` / `8729` `api-ssl`) — no SSH required.
 
-Supports **Streamable HTTP** (with mandatory Bearer token authentication, Host/Origin DNS-rebinding checks, stateful/stateless sessions) and **stdio** (`--stdio`).
+Supports **stdio** (default for Claude Desktop, Cursor, Codex) and **Streamable HTTP** (with mandatory Bearer token authentication, Host/Origin DNS-rebinding checks, stateful/stateless sessions).
+
+---
+
+## Quick Start (Claude Desktop / Cursor)
+
+Add the gateway directly to your Claude Desktop (`claude_desktop_config.json`) or Cursor MCP settings:
+
+```json
+{
+  "mcpServers": {
+    "mikrotik": {
+      "command": "npx",
+      "args": ["-y", "mikrotik-mcp-gateway"],
+      "env": {
+        "MIKROTIK_HOST": "192.168.88.1",
+        "MIKROTIK_USERNAME": "mcp-admin",
+        "MIKROTIK_PASSWORD": "your-password"
+      }
+    }
+  }
+}
+```
+
+Or for multiple routers, point to your `routers.yaml`:
+
+```json
+{
+  "mcpServers": {
+    "mikrotik": {
+      "command": "npx",
+      "args": ["-y", "mikrotik-mcp-gateway", "--config", "/path/to/routers.yaml"]
+    }
+  }
+}
+```
 
 ---
 

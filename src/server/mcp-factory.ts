@@ -15,7 +15,7 @@ import { registerArchitectTools } from "../tools/architect-tools.js";
 import { registerMikrotikResources } from "../resources/mikrotik-resources.js";
 import { registerMikrotikPrompts } from "../prompts/mikrotik-prompts.js";
 
-export const SERVER_NAME = "mikrotik-mcp-server";
+export const SERVER_NAME = "mikrotik-mcp-gateway";
 
 function resolveServerVersion(): string {
   const fromEnv = process.env.MIKROTIK_MCP_VERSION?.trim();
@@ -159,6 +159,27 @@ function installAuditToolWrapper(server: McpServer, manager: RouterManager, life
   }) as typeof server.registerTool;
 }
 
+function buildServerInstructions(manager: RouterManager): string {
+  const profiles = manager.registry.list();
+  if (profiles.length === 0) {
+    return [
+      "MikroTik RouterOS 7.24+ MCP Gateway is connected, but 0 routers are configured.",
+      "Proactively offer the user these connection options:",
+      "1. Connect right now in chat: ask for router host/IP, username, password, and whether SSL (www-ssl 443 / api-ssl 8729) or plaintext (www 80 / api 8728) is enabled, then register via `mikrotik_manage_router_profile`.",
+      "2. Single router via MCP config `env`: set MIKROTIK_HOST, MIKROTIK_USERNAME, MIKROTIK_PASSWORD (add MIKROTIK_REST_PROTOCOL=http and MIKROTIK_API_TLS=false if SSL is disabled).",
+      "3. Multi-router inventory via YAML: pass `--config /path/to/routers.yaml`.",
+      "Call `mikrotik_list_routers` anytime to show full setup instructions and RouterOS commands.",
+    ].join("\n");
+  }
+
+  const defaultId = manager.registry.getDefaultRouterId();
+  const routerIds = profiles.map((p) => p.id).join(", ");
+  return [
+    `MikroTik RouterOS 7.24+ MCP Gateway (${profiles.length} router(s): ${routerIds}${defaultId ? `; default: ${defaultId}` : ""}).`,
+    "Call `mikrotik_test_connection` or `mikrotik_router_snapshot` before making changes, and validate scripts with `mikrotik_validate_script`.",
+  ].join("\n");
+}
+
 /**
  * Create a fully-configured McpServer bound to the shared RouterManager.
  * Each HTTP session (or stdio process) creates its own McpServer instance per MCP SDK v1 contract.
@@ -173,6 +194,7 @@ export function createMikrotikMcpServer(manager: RouterManager, lifecycle: ToolL
       capabilities: {
         logging: {},
       },
+      instructions: buildServerInstructions(manager),
     }
   );
 

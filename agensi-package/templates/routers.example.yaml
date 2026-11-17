@@ -1,0 +1,48 @@
+# Multi-router configuration for MikroTik RouterOS 7.24+ MCP Gateway
+# Supports ${ENV_VAR} and ${ENV_VAR:-default} substitution for secrets.
+
+defaultRouter: core-gw
+
+routers:
+  core-gw:
+    host: 192.168.88.1
+    description: Core gateway router (RouterOS 7.24+)
+    tags: [core, production]
+    transportPreference: auto   # auto (REST first, Binary API fallback/streaming) | rest | api
+    username: mcp-admin
+    password: ${CORE_GW_PASSWORD:-}
+    rest:
+      enabled: true
+      protocol: https           # https (www-ssl) or http (www)
+      port: 443
+      basePath: /rest
+      tlsVerify: false          # set true with valid CA cert or caCertPath
+      timeoutMs: 30000
+    api:
+      enabled: true
+      tls: true                 # true = api-ssl (8729), false = api (8728)
+      port: 8729
+      tlsVerify: false
+      timeoutMs: 15000
+
+  branch-1:
+    host: 10.10.20.1
+    description: Branch office router (Binary API-SSL + HTTP REST)
+    tags: [branch, wireguard]
+    transportPreference: rest
+    username: automation
+    password: ${BRANCH_1_PASSWORD:-}
+    rest:
+      enabled: true
+      protocol: https
+      port: 443
+      tlsVerify: true
+      caCertPath: /etc/ssl/certs/mikrotik-ca.pem
+      timeoutMs: 30000
+    api:
+      enabled: true
+      tls: true
+      port: 8729
+      tlsVerify: true
+      caCertPath: /etc/ssl/certs/mikrotik-ca.pem
+      timeoutMs: 15000

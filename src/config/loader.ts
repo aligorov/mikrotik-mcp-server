@@ -75,10 +75,17 @@ export function loadGatewayRuntimeConfig(
   const hasHttpFlag = argv.includes("--http");
 
   const envTransport = process.env.MCP_TRANSPORT?.trim().toLowerCase();
-  let transport: "http" | "stdio" =
-    envTransport === "stdio" ? "stdio" : "http";
-  if (hasStdioFlag) transport = "stdio";
-  if (hasHttpFlag) transport = "http";
+  let transport: "http" | "stdio";
+  if (hasStdioFlag) {
+    transport = "stdio";
+  } else if (hasHttpFlag) {
+    transport = "http";
+  } else if (envTransport === "http" || envTransport === "stdio") {
+    transport = envTransport;
+  } else {
+    // Default to stdio for CLI / npx desktop clients (Docker sets MCP_TRANSPORT=http)
+    transport = "stdio";
+  }
 
   const getFlagValue = (flag: string): string | undefined => {
     const idx = argv.indexOf(flag);
