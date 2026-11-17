@@ -34,12 +34,18 @@ ENV NODE_ENV=production \
     TZ=UTC
 
 RUN apk add --no-cache nodejs ca-certificates && \
-    mkdir -p /app/dist /app/config /app/data
+    addgroup -S -g 10001 mcp && \
+    adduser -S -D -H -u 10001 -G mcp mcp && \
+    mkdir -p /app/dist /app/config /app/data && \
+    chown mcp:mcp /app/config /app/data && \
+    chmod 700 /app/data
 
 COPY --from=builder /build/index.cjs /app/dist/index.cjs
 COPY docker/entrypoint.sh /entrypoint.sh
 COPY docker/healthcheck.sh /usr/local/bin/healthcheck.sh
 RUN chmod +x /entrypoint.sh /usr/local/bin/healthcheck.sh
+
+USER 10001:10001
 
 EXPOSE 3000/tcp
 

@@ -1,7 +1,8 @@
 # ==============================================================================
 # MikroTik RouterOS 7 (7.17+ / tested on 7.25.1) — Standard Hardening Script
 #
-# Portable hardening baseline verified on RouterOS 7.25.1:
+# Original baseline tested on RouterOS 7.25.1; validate this revision on the target
+# with /import verbose=yes dry-run=yes before applying (local tests are static only).
 #   1. Services, SSH, MAC-Server & Neighbor hardening (no hardcoded ports)
 #   2. Dynamic BF_Allowlist (auto-detected from non-WAN subnets) + My_IP hook
 #   3. Tested working DoH servers + Bootstrap A-records + Apple Relay NXDOMAIN
@@ -12,8 +13,10 @@
 #      and standard defconf-compatible WAN drop & unmarked FastTrack
 #   8. Event-driven log Anti-BF (BF_Log_Monitor: 5x auth fail in 15m -> 1d ban)
 #
-# Idempotent: removes previous [STD-SEC] entries before re-applying.
+# Firewall replacement: retain old [STD-SEC] rules until each new section is added.
+# A failed import can leave duplicates; it does not remove the previous firewall first.
 # Relies only on standard RouterOS interface lists: WAN and LAN.
+# My_IP is an optional, manually maintained management-address allowlist.
 # ==============================================================================
 
 :log info "[STD-SEC] Starting universal security, DoH & firewall configuration..."
@@ -29,10 +32,13 @@
 # ------------------------------------------------------------------------------
 :do { /ip service disable telnet } on-error={}
 :do { /ip service disable ftp } on-error={}
-:do { /ip service disable api-ssl } on-error={}
+# Preserve api-ssl/www-ssl state: either may carry the current MCP management session.
+# Configure certificates and restrict service addresses separately; never downgrade to plaintext.
 :do {
     :local wwwSslCert [/ip service get www-ssl certificate]
-    :if ($wwwSslCert = "none" || [:len $wwwSslCert] = 0) do={ /ip service disable www-ssl }
+    :if ($wwwSslCert = "none" || [:len $wwwSslCert] = 0) do={
+        :log warning "[STD-SEC] www-ssl has no configured certificate; service state preserved to avoid management lockout"
+    }
 } on-error={}
 
 :do { /ip socks set enabled=no } on-error={}
@@ -186,73 +192,120 @@
 }
 
 {
-    /ip firewall mangle remove [find where comment~"^\\[STD-SEC\\]"]
+    :local oldMangle [/ip firewall mangle find where comment~"^\\[STD-SEC\\]"]
     :local vpnMarkRule [/ip firewall mangle find where chain="prerouting" && action="mark-connection" && !disabled]
     :if ([:len $vpnMarkRule] > 0) do={
         /ip firewall mangle add chain=prerouting in-interface-list=LAN dst-address-list="ru_nets" dst-address-type=!local action=accept place-before=($vpnMarkRule->0) comment="[STD-SEC] Direct geoip:ru (ru_nets -> ISP main, bypass VPN marking)"
     } else={
         /ip firewall mangle add chain=prerouting in-interface-list=LAN dst-address-list="ru_nets" dst-address-type=!local action=accept comment="[STD-SEC] Direct geoip:ru (ru_nets -> ISP main, bypass VPN marking)"
     }
+    :foreach oldId in=$oldMangle do={ /ip firewall mangle remove $oldId }
 }
 
 # ------------------------------------------------------------------------------
 # 5. Firewall RAW (Before Conntrack): Early Drop + Stealth & Port-Scan Detection
 # ------------------------------------------------------------------------------
-/ip firewall raw remove [find where comment~"^\\[STD-SEC\\]"]
+{
+:local oldRaw [/ip firewall raw find where comment~"^\\[STD-SEC\\]"]
+:local scanSuffix 1
+:local scanChain ("std-portscan-" . $scanSuffix)
+:while ([:len [/ip firewall raw find where chain=$scanChain || jump-target=$scanChain]] > 0) do={
+    :set scanSuffix ($scanSuffix + 1)
+    :set scanChain ("std-portscan-" . $scanSuffix)
+}
+:local scanHook ""
+:local scanHooks [/ip firewall raw find where comment="[STD-SEC] Anti-Scan: inspect WAN TCP (except BF_Allowlist)" && action="jump" && !disabled]
+:if ([:len $scanHooks] > 0) do={ :set scanHook ($scanHooks->0) }
 
-/ip firewall raw add chain=prerouting in-interface-list=WAN src-address-list="Port_Scan_Drop" action=drop comment="[STD-SEC] Anti-Scan: drop Port_Scan_Drop before conntrack"
-/ip firewall raw add chain=prerouting in-interface-list=WAN src-address-list="Bruteforce_Drop" action=drop comment="[STD-SEC] Anti-BF: drop Bruteforce_Drop before conntrack"
-/ip firewall raw add chain=prerouting in-interface-list=WAN protocol=tcp src-address-list="!BF_Allowlist" action=jump jump-target="portscan-detect" comment="[STD-SEC] Anti-Scan: inspect WAN TCP (except BF_Allowlist)"
+:if ([:len [:tostr $scanHook]] > 0) do={
+    /ip firewall raw add chain=prerouting in-interface-list=WAN src-address-list="Port_Scan_Drop" action=drop place-before=$scanHook comment="[STD-SEC] Anti-Scan: drop Port_Scan_Drop before conntrack"
+    /ip firewall raw add chain=prerouting in-interface-list=WAN src-address-list="Bruteforce_Drop" action=drop place-before=$scanHook comment="[STD-SEC] Anti-BF: drop Bruteforce_Drop before conntrack"
+} else={
+    /ip firewall raw add chain=prerouting in-interface-list=WAN src-address-list="Port_Scan_Drop" action=drop comment="[STD-SEC] Anti-Scan: drop Port_Scan_Drop before conntrack"
+    /ip firewall raw add chain=prerouting in-interface-list=WAN src-address-list="Bruteforce_Drop" action=drop comment="[STD-SEC] Anti-BF: drop Bruteforce_Drop before conntrack"
+}
 
-/ip firewall raw add chain="portscan-detect" src-address-list="My_IP" action=return comment="[STD-SEC] Anti-Scan: exempt My_IP"
-/ip firewall raw add chain="portscan-detect" protocol=tcp tcp-flags=fin,psh,urg action=add-src-to-address-list address-list="Port_Scan_Drop" address-list-timeout=4h log=yes log-prefix="PORTSCAN_XMAS" comment="[STD-SEC] Anti-Scan: TCP XMAS scan -> Port_Scan_Drop (4h)"
-/ip firewall raw add chain="portscan-detect" protocol=tcp tcp-flags=!fin,!syn,!rst,!psh,!ack,!urg action=add-src-to-address-list address-list="Port_Scan_Drop" address-list-timeout=4h log=yes log-prefix="PORTSCAN_NULL" comment="[STD-SEC] Anti-Scan: TCP NULL scan -> Port_Scan_Drop (4h)"
-/ip firewall raw add chain="portscan-detect" protocol=tcp tcp-flags=syn,fin action=add-src-to-address-list address-list="Port_Scan_Drop" address-list-timeout=4h log=yes log-prefix="PORTSCAN_SYNFIN" comment="[STD-SEC] Anti-Scan: TCP SYN+FIN scan -> Port_Scan_Drop (4h)"
-/ip firewall raw add chain="portscan-detect" protocol=tcp tcp-flags=syn,rst action=add-src-to-address-list address-list="Port_Scan_Drop" address-list-timeout=4h log=yes log-prefix="PORTSCAN_SYNRST" comment="[STD-SEC] Anti-Scan: TCP SYN+RST scan -> Port_Scan_Drop (4h)"
-/ip firewall raw add chain="portscan-detect" protocol=tcp tcp-flags=fin,!syn,!rst,!psh,!ack,!urg action=add-src-to-address-list address-list="Port_Scan_Drop" address-list-timeout=4h log=yes log-prefix="PORTSCAN_FIN" comment="[STD-SEC] Anti-Scan: TCP FIN stealth scan -> Port_Scan_Drop (4h)"
-/ip firewall raw add chain="portscan-detect" protocol=tcp tcp-flags=syn,!ack dst-port=!80,443 psd=15,10s,3,1 action=add-src-to-address-list address-list="Port_Scan_Drop" address-list-timeout=4h log=yes log-prefix="PORTSCAN_PSD" comment="[STD-SEC] Anti-Scan: TCP SYN port scan (psd 15,10s,3,1 excl 80/443) -> Port_Scan_Drop (4h)"
-/ip firewall raw add chain="portscan-detect" src-address-list="Port_Scan_Drop" action=drop comment="[STD-SEC] Anti-Scan: drop detected port scanner immediately"
+/ip firewall raw add chain=$scanChain src-address-list="My_IP" action=return comment="[STD-SEC] Anti-Scan: exempt My_IP"
+/ip firewall raw add chain=$scanChain protocol=tcp tcp-flags=fin,psh,urg,!syn,!rst,!ack action=add-src-to-address-list address-list="Port_Scan_Drop" address-list-timeout=4h log=yes log-prefix="PORTSCAN_XMAS" comment="[STD-SEC] Anti-Scan: TCP XMAS scan -> Port_Scan_Drop (4h)"
+/ip firewall raw add chain=$scanChain protocol=tcp tcp-flags=!fin,!syn,!rst,!psh,!ack,!urg action=add-src-to-address-list address-list="Port_Scan_Drop" address-list-timeout=4h log=yes log-prefix="PORTSCAN_NULL" comment="[STD-SEC] Anti-Scan: TCP NULL scan -> Port_Scan_Drop (4h)"
+/ip firewall raw add chain=$scanChain protocol=tcp tcp-flags=syn,fin action=add-src-to-address-list address-list="Port_Scan_Drop" address-list-timeout=4h log=yes log-prefix="PORTSCAN_SYNFIN" comment="[STD-SEC] Anti-Scan: TCP SYN+FIN scan -> Port_Scan_Drop (4h)"
+/ip firewall raw add chain=$scanChain protocol=tcp tcp-flags=syn,rst action=add-src-to-address-list address-list="Port_Scan_Drop" address-list-timeout=4h log=yes log-prefix="PORTSCAN_SYNRST" comment="[STD-SEC] Anti-Scan: TCP SYN+RST scan -> Port_Scan_Drop (4h)"
+/ip firewall raw add chain=$scanChain protocol=tcp tcp-flags=fin,!syn,!rst,!psh,!ack,!urg action=add-src-to-address-list address-list="Port_Scan_Drop" address-list-timeout=4h log=yes log-prefix="PORTSCAN_FIN" comment="[STD-SEC] Anti-Scan: TCP FIN stealth scan -> Port_Scan_Drop (4h)"
+/ip firewall raw add chain=$scanChain protocol=tcp tcp-flags=syn,!ack dst-port=!80,443 psd=15,10s,3,1 action=add-src-to-address-list address-list="Port_Scan_Drop" address-list-timeout=4h log=yes log-prefix="PORTSCAN_PSD" comment="[STD-SEC] Anti-Scan: TCP SYN port scan (psd 15,10s,3,1 excl 80/443) -> Port_Scan_Drop (4h)"
+/ip firewall raw add chain=$scanChain src-address-list="Port_Scan_Drop" action=drop comment="[STD-SEC] Anti-Scan: drop detected port scanner immediately"
+# Expose the complete new detector by switching ONE hook, not adding a second jump.
+:if ([:len [:tostr $scanHook]] > 0) do={
+    /ip firewall raw set $scanHook jump-target=$scanChain
+} else={
+    /ip firewall raw add chain=prerouting in-interface-list=WAN protocol=tcp src-address-list="!BF_Allowlist" action=jump jump-target=$scanChain comment="[STD-SEC] Anti-Scan: inspect WAN TCP (except BF_Allowlist)"
+}
+:foreach oldId in=$oldRaw do={
+    :if ($oldId != $scanHook) do={ /ip firewall raw remove $oldId }
+}
+}
 
 # ------------------------------------------------------------------------------
 # 6. Firewall Filter: Standard Base Protection, Anti-BF & Malware Egress Hygiene
 # ------------------------------------------------------------------------------
 {
-    /ip firewall filter remove [find where comment~"^\\[STD-SEC\\]"]
+    :local oldFilter [/ip firewall filter find where comment~"^\\[STD-SEC\\]"]
+    :local bfSuffix 1
+    :local mgmtChain ("std-bf-mgmt-" . $bfSuffix)
+    :local httpsChain ("std-bf-https-" . $bfSuffix)
+    :while ([:len [/ip firewall filter find where chain=$mgmtChain || jump-target=$mgmtChain || chain=$httpsChain || jump-target=$httpsChain]] > 0) do={
+        :set bfSuffix ($bfSuffix + 1)
+        :set mgmtChain ("std-bf-mgmt-" . $bfSuffix)
+        :set httpsChain ("std-bf-https-" . $bfSuffix)
+    }
+    :local mgmtHook ""
+    :local mgmtHooks [/ip firewall filter find where comment="[STD-SEC] Anti-BF: protect WAN management ports (except BF_Allowlist)" && action="jump" && !disabled]
+    :if ([:len $mgmtHooks] > 0) do={ :set mgmtHook ($mgmtHooks->0) }
+    :local httpsHook ""
+    :local httpsHooks [/ip firewall filter find where comment="[STD-SEC] Anti-BF: rate/flood guard for WAN HTTPS 443" && action="jump" && !disabled]
+    :if ([:len $httpsHooks] > 0) do={ :set httpsHook ($httpsHooks->0) }
 
     # 6a. Anti-BF sub-chain for WAN probes targeting router management ports
-    /ip firewall filter add chain="bf-mgmt-protect" src-address-list="My_IP" action=return comment="[STD-SEC] Anti-BF: exempt My_IP"
-    /ip firewall filter add chain="bf-mgmt-protect" dst-limit=4/1m,8,src-address/2m action=return comment="[STD-SEC] Anti-BF: ignore brief single-attempt SYN bursts (<=8)"
-    /ip firewall filter add chain="bf-mgmt-protect" src-address-list="BF_Mgmt_Stage" action=add-src-to-address-list address-list="Bruteforce_Drop" address-list-timeout=4h log=yes log-prefix="BF_MGMT_BAN" comment="[STD-SEC] Anti-BF: repeated mgmt port probe -> Bruteforce_Drop (4h)"
-    /ip firewall filter add chain="bf-mgmt-protect" src-address-list="!Bruteforce_Drop" action=add-src-to-address-list address-list="BF_Mgmt_Stage" address-list-timeout=2m comment="[STD-SEC] Anti-BF: stage excessive mgmt port probe (2m)"
-    /ip firewall filter add chain="bf-mgmt-protect" src-address-list="Bruteforce_Drop" action=drop comment="[STD-SEC] Anti-BF: drop banned mgmt brute-forcer"
+    /ip firewall filter add chain=$mgmtChain src-address-list="My_IP" action=return comment="[STD-SEC] Anti-BF: exempt My_IP"
+    /ip firewall filter add chain=$mgmtChain dst-limit=4/1m,8,src-address/2m action=return comment="[STD-SEC] Anti-BF: ignore brief single-attempt SYN bursts (<=8)"
+    /ip firewall filter add chain=$mgmtChain src-address-list="BF_Mgmt_Stage" action=add-src-to-address-list address-list="Bruteforce_Drop" address-list-timeout=4h log=yes log-prefix="BF_MGMT_BAN" comment="[STD-SEC] Anti-BF: repeated mgmt port probe -> Bruteforce_Drop (4h)"
+    /ip firewall filter add chain=$mgmtChain src-address-list="!Bruteforce_Drop" action=add-src-to-address-list address-list="BF_Mgmt_Stage" address-list-timeout=2m comment="[STD-SEC] Anti-BF: stage excessive mgmt port probe (2m)"
+    /ip firewall filter add chain=$mgmtChain src-address-list="Bruteforce_Drop" action=drop comment="[STD-SEC] Anti-BF: drop banned mgmt brute-forcer"
 
     # 6b. Anti-BF / Anti-Flood sub-chain ready for any exposed HTTPS (443/tcp) service
-    /ip firewall filter add chain="bf-https-guard" src-address-list="My_IP" action=return comment="[STD-SEC] Anti-BF: exempt My_IP"
-    /ip firewall filter add chain="bf-https-guard" dst-limit=30/10s,60,src-address/1m action=return comment="[STD-SEC] Anti-BF: allow normal HTTPS bursts (<=3/s, burst 60)"
-    /ip firewall filter add chain="bf-https-guard" dst-limit=60/10s,140,src-address/1m action=drop comment="[STD-SEC] Anti-BF: soft-drop excess HTTPS bursts (61..200) without ban"
-    /ip firewall filter add chain="bf-https-guard" action=add-src-to-address-list address-list="Bruteforce_Drop" address-list-timeout=4h log=yes log-prefix="BF_HTTPS_BAN" comment="[STD-SEC] Anti-BF: sustained HTTPS flood/BF (>200) -> Bruteforce_Drop (4h)"
-    /ip firewall filter add chain="bf-https-guard" action=drop comment="[STD-SEC] Anti-BF: drop banned HTTPS flooder immediately"
+    /ip firewall filter add chain=$httpsChain src-address-list="My_IP" action=return comment="[STD-SEC] Anti-BF: exempt My_IP"
+    /ip firewall filter add chain=$httpsChain dst-limit=30/10s,60,src-address/1m action=return comment="[STD-SEC] Anti-BF: allow normal HTTPS bursts (<=3/s, burst 60)"
+    /ip firewall filter add chain=$httpsChain dst-limit=60/10s,140,src-address/1m action=drop comment="[STD-SEC] Anti-BF: soft-drop excess HTTPS bursts (61..200) without ban"
+    /ip firewall filter add chain=$httpsChain action=add-src-to-address-list address-list="Bruteforce_Drop" address-list-timeout=4h log=yes log-prefix="BF_HTTPS_BAN" comment="[STD-SEC] Anti-BF: sustained HTTPS flood/BF (>200) -> Bruteforce_Drop (4h)"
+    /ip firewall filter add chain=$httpsChain action=drop comment="[STD-SEC] Anti-BF: drop banned HTTPS flooder immediately"
 
-    # 6c. Wire into input chain (respect existing defconf if present, or create clean base)
-    :local wanInDrop [/ip firewall filter find where chain="input" && action="drop" && (in-interface-list="WAN" || in-interface-list="!LAN") && !disabled]
+    # 6c. Switch existing hooks only after their new, isolated detectors are complete.
+    :if ([:len [:tostr $mgmtHook]] > 0) do={ /ip firewall filter set $mgmtHook jump-target=$mgmtChain }
+    :if ([:len [:tostr $httpsHook]] > 0) do={ /ip firewall filter set $httpsHook jump-target=$httpsChain }
+    # Wire into input chain (respect existing defconf if present, or create clean base).
+    # Do not anchor to old baseline rules: those are removed after replacement.
+    :local wanInDrop [/ip firewall filter find where chain="input" && action="drop" && (in-interface-list="WAN" || in-interface-list="!LAN") && !disabled && !(comment~"^\\[STD-SEC\\]")]
     :if ([:len $wanInDrop] > 0) do={
-        /ip firewall filter add chain=input in-interface-list=WAN connection-state=new protocol=tcp dst-port=21,22,23,8291,8728,8729 src-address-list="!BF_Allowlist" action=jump jump-target="bf-mgmt-protect" place-before=($wanInDrop->0) comment="[STD-SEC] Anti-BF: protect WAN management ports (except BF_Allowlist)"
+        :if ([:len [:tostr $mgmtHook]] = 0) do={
+            /ip firewall filter add chain=input in-interface-list=WAN connection-state=new protocol=tcp dst-port=21,22,23,8291,8728,8729 src-address-list="!BF_Allowlist" action=jump jump-target=$mgmtChain place-before=($wanInDrop->0) comment="[STD-SEC] Anti-BF: protect WAN management ports (except BF_Allowlist)"
+        }
         # Uncomment next line ONLY if you expose HTTPS (443/tcp) on WAN:
-        # /ip firewall filter add chain=input in-interface-list=WAN connection-state=new protocol=tcp dst-port=443 src-address-list="!BF_Allowlist" action=jump jump-target="bf-https-guard" place-before=($wanInDrop->0) comment="[STD-SEC] Anti-BF: rate/flood guard for WAN HTTPS 443"
+        # :if ([:len [:tostr $httpsHook]] = 0) do={ /ip firewall filter add chain=input in-interface-list=WAN connection-state=new protocol=tcp dst-port=443 src-address-list="!BF_Allowlist" action=jump jump-target=$httpsChain place-before=($wanInDrop->0) comment="[STD-SEC] Anti-BF: rate/flood guard for WAN HTTPS 443" }
     } else={
         /ip firewall filter add chain=input connection-state=established,related,untracked action=accept comment="[STD-SEC] accept established,related,untracked"
         /ip firewall filter add chain=input connection-state=invalid action=drop comment="[STD-SEC] drop invalid"
         /ip firewall filter add chain=input in-interface-list=LAN action=accept comment="[STD-SEC] accept LAN"
-        /ip firewall filter add chain=input in-interface-list=WAN connection-state=new protocol=tcp dst-port=21,22,23,8291,8728,8729 src-address-list="!BF_Allowlist" action=jump jump-target="bf-mgmt-protect" comment="[STD-SEC] Anti-BF: protect WAN management ports (except BF_Allowlist)"
+        :if ([:len [:tostr $mgmtHook]] = 0) do={
+            /ip firewall filter add chain=input in-interface-list=WAN connection-state=new protocol=tcp dst-port=21,22,23,8291,8728,8729 src-address-list="!BF_Allowlist" action=jump jump-target=$mgmtChain comment="[STD-SEC] Anti-BF: protect WAN management ports (except BF_Allowlist)"
+        }
         # Uncomment next two lines ONLY if you expose HTTPS (443/tcp) on WAN:
-        # /ip firewall filter add chain=input in-interface-list=WAN connection-state=new protocol=tcp dst-port=443 src-address-list="!BF_Allowlist" action=jump jump-target="bf-https-guard" comment="[STD-SEC] Anti-BF: rate/flood guard for WAN HTTPS 443"
+        # :if ([:len [:tostr $httpsHook]] = 0) do={ /ip firewall filter add chain=input in-interface-list=WAN connection-state=new protocol=tcp dst-port=443 src-address-list="!BF_Allowlist" action=jump jump-target=$httpsChain comment="[STD-SEC] Anti-BF: rate/flood guard for WAN HTTPS 443" }
         # /ip firewall filter add chain=input in-interface-list=WAN protocol=tcp dst-port=443 action=accept comment="[STD-SEC] accept WAN HTTPS"
         /ip firewall filter add chain=input in-interface-list=WAN protocol=icmp dst-limit=10/1s,20,src-address/1m action=accept comment="[STD-SEC] accept rate-limited WAN ICMP"
         /ip firewall filter add chain=input in-interface-list=WAN action=drop comment="[STD-SEC] drop all from WAN"
     }
 
     # 6d. Forward chain: Malware Egress Hygiene + Base FastTrack / WAN NAT drop if missing
-    :local fwdAnchor [/ip firewall filter find where chain="forward" && action!="fasttrack-connection" && connection-state!="established,related" && connection-state!="established,related,untracked" && connection-state!="invalid" && !disabled]
+    :local fwdAnchor [/ip firewall filter find where chain="forward" && action!="fasttrack-connection" && connection-state!="established,related" && connection-state!="established,related,untracked" && connection-state!="invalid" && !disabled && !(comment~"^\\[STD-SEC\\]")]
     :if ([:len $fwdAnchor] > 0) do={
         /ip firewall filter add chain=forward in-interface-list=LAN out-interface-list=WAN connection-state=new protocol=tcp dst-port=23,25,135-139,445 action=drop place-before=($fwdAnchor->0) comment="[STD-SEC] Malware hygiene: block outbound Telnet/SMTP/SMB to WAN"
         /ip firewall filter add chain=forward in-interface-list=LAN out-interface-list=WAN connection-state=new protocol=udp dst-port=135-139,445 action=drop place-before=($fwdAnchor->0) comment="[STD-SEC] Malware hygiene: block outbound NetBIOS/SMB UDP to WAN"
@@ -263,6 +316,9 @@
         /ip firewall filter add chain=forward in-interface-list=LAN out-interface-list=WAN connection-state=new protocol=tcp dst-port=23,25,135-139,445 action=drop comment="[STD-SEC] Malware hygiene: block outbound Telnet/SMTP/SMB to WAN"
         /ip firewall filter add chain=forward in-interface-list=LAN out-interface-list=WAN connection-state=new protocol=udp dst-port=135-139,445 action=drop comment="[STD-SEC] Malware hygiene: block outbound NetBIOS/SMB UDP to WAN"
         /ip firewall filter add chain=forward in-interface-list=WAN connection-state=new connection-nat-state=!dstnat action=drop comment="[STD-SEC] drop all from WAN not DSTNATed"
+    }
+    :foreach oldId in=$oldFilter do={
+        :if ($oldId != $mgmtHook && $oldId != $httpsHook) do={ /ip firewall filter remove $oldId }
     }
 }
 

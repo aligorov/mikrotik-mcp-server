@@ -2,10 +2,7 @@ import fs from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { RouterManager } from "../clients/router-manager.js";
-import {
-  classifyToolExecution,
-  sanitizeAuditValue,
-} from "../logging/mcp-audit.js";
+import { classifyToolExecution } from "../logging/mcp-audit.js";
 import { registerGatewayTools } from "../tools/gateway-tools.js";
 import { registerGenericTools } from "../tools/generic-tools.js";
 import { registerSystemTools } from "../tools/system-tools.js";
@@ -43,12 +40,17 @@ function extractResultErrorText(result: CallToolResult | undefined): string | un
   if (!result?.isError) return undefined;
   const first = result.content?.[0];
   if (first && first.type === "text") {
-    return first.text.slice(0, 200);
+    return first.text;
   }
   return "Tool returned error";
 }
 
-function installAuditToolWrapper(server: McpServer, manager: RouterManager): void {
+interface ToolLifecycle {
+  // Return a completion callback; it runs after the actual tool and its audit finish.
+  onToolStart?: () => () => void;
+}
+
+function installAuditToolWrapper(server: McpServer, manager: RouterManager, lifecycle: ToolLifecycle): void {
   const originalRegisterTool = server.registerTool.bind(server) as (
     name: string,
     config: unknown,
@@ -97,14 +99,13 @@ function installAuditToolWrapper(server: McpServer, manager: RouterManager): voi
         return result;
       } catch (err) {
         status = "error";
-        errorText = err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200);
+        errorText = err instanceof Error ? err.message : String(err);
         throw err;
       } finally {
         const durationMs = Date.now() - startedAt;
-        const sanitizedArgs = rawArgs
-          ? (sanitizeAuditValue(rawArgs) as Record<string, unknown>)
-          : undefined;
-        manager.auditLogger.record({
+        // The logger needs raw protected values to scrub echoed errors before
+        // truncation; only its sanitized return value may reach router markers.
+        const auditEntry = manager.auditLogger.record({
           ts: new Date().toISOString(),
           router: resolvedRouter,
           protocol:
@@ -115,7 +116,7 @@ function installAuditToolWrapper(server: McpServer, manager: RouterManager): voi
           mutating: cls.mutating,
           status,
           durationMs,
-          args: sanitizedArgs,
+          args: rawArgs,
           ...(errorText ? { error: errorText } : {}),
         });
 
@@ -137,17 +138,24 @@ function installAuditToolWrapper(server: McpServer, manager: RouterManager): voi
         ) {
           await manager.auditLogger.emitRouterMarker(manager, {
             routerId: resolvedRouter,
-            tool: name,
-            action: cls.action,
-            target: cls.target,
+            tool: auditEntry.tool,
+            action: auditEntry.action,
+            target: auditEntry.target,
             status,
-            error: errorText,
+            error: auditEntry.error,
           });
         }
       }
     };
 
-    return originalRegisterTool(name, config, wrappedCb);
+    return originalRegisterTool(name, config, async (...args: unknown[]) => {
+      const finished = lifecycle.onToolStart?.();
+      try {
+        return await wrappedCb(...args);
+      } finally {
+        finished?.();
+      }
+    });
   }) as typeof server.registerTool;
 }
 
@@ -155,7 +163,7 @@ function installAuditToolWrapper(server: McpServer, manager: RouterManager): voi
  * Create a fully-configured McpServer bound to the shared RouterManager.
  * Each HTTP session (or stdio process) creates its own McpServer instance per MCP SDK v1 contract.
  */
-export function createMikrotikMcpServer(manager: RouterManager): McpServer {
+export function createMikrotikMcpServer(manager: RouterManager, lifecycle: ToolLifecycle = {}): McpServer {
   const server = new McpServer(
     {
       name: SERVER_NAME,
@@ -168,7 +176,7 @@ export function createMikrotikMcpServer(manager: RouterManager): McpServer {
     }
   );
 
-  installAuditToolWrapper(server, manager);
+  installAuditToolWrapper(server, manager, lifecycle);
 
   registerGatewayTools(server, manager);
   registerArchitectTools(server, manager);

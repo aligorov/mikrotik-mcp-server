@@ -360,6 +360,272 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
     }
   });
 
+  it("validates Host on wildcard binds and accepts only configured public names", async () => {
+    const manager = new RouterManager(new RouterRegistry());
+    cleanups.push(() => manager.closeAll());
+    const runtime: GatewayRuntimeConfig = {
+      transport: "http", httpHost: "0.0.0.0", httpPort: 0, httpPath: "/mcp",
+      bearerTokens: ["test-token"], allowInsecureNoAuth: false,
+      allowedHosts: [], allowedOrigins: [],
+    };
+    const requestHost = (port: number, host: string) => new Promise<number>((resolve, reject) => {
+      const req = http.get({ hostname: "127.0.0.1", port, path: "/healthz", headers: { Host: host } }, (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode!));
+      });
+      req.on("error", reject);
+    });
+    const gateway = await startHttpGateway(runtime, manager);
+    cleanups.push(gateway.close);
+    const port = (gateway.server.address() as net.AddressInfo).port;
+    assert.equal(await requestHost(port, `127.0.0.1:${port}`), 200);
+    assert.equal(await requestHost(port, "rebind.attacker.invalid"), 403);
+    assert.equal(await requestHost(port, "mcp.example.test"), 403);
+
+    const configured = await startHttpGateway({
+      ...runtime, allowedHosts: ["https://mcp.example.test:443", "127.0.0.1", "::1"],
+    }, manager);
+    cleanups.push(configured.close);
+    const configuredPort = (configured.server.address() as net.AddressInfo).port;
+    assert.equal(await requestHost(configuredPort, "mcp.example.test:3000"), 200);
+    assert.equal(await requestHost(configuredPort, "[::1]:3000"), 200);
+    assert.equal(await requestHost(configuredPort, "rebind.attacker.invalid"), 403);
+  });
+
+  it("binds stateful POST, GET and DELETE to the token that initialized the session", async () => {
+    const manager = new RouterManager(new RouterRegistry());
+    cleanups.push(() => manager.closeAll());
+    const gateway = await startHttpGateway({
+      transport: "http", httpHost: "127.0.0.1", httpPort: 0, httpPath: "/mcp",
+      bearerTokens: ["owner-token", "other-token"], allowInsecureNoAuth: false,
+      allowedHosts: [], allowedOrigins: [],
+    }, manager);
+    cleanups.push(gateway.close);
+    const url = new URL(`http://127.0.0.1:${(gateway.server.address() as net.AddressInfo).port}/mcp`);
+    const client = new Client({ name: "session-owner", version: "1.0.0" });
+    const transport = new StreamableHTTPClientTransport(url, {
+      requestInit: { headers: { Authorization: "Bearer owner-token" } },
+    });
+    await client.connect(transport);
+    cleanups.push(() => client.close());
+    assert.ok(transport.sessionId);
+    for (const method of ["POST", "GET", "DELETE"]) {
+      const response = await fetch(url, {
+        method,
+        headers: {
+          Authorization: "Bearer other-token",
+          "Mcp-Session-Id": transport.sessionId!,
+          Accept: "application/json, text/event-stream",
+          "Content-Type": "application/json",
+        },
+        ...(method === "POST" ? { body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "ping" }) } : {}),
+      });
+      assert.equal(response.status, 404, method);
+      assert.equal((await response.json() as { error: { message: string } }).error.message, "Session not found");
+      assert.equal((await client.listTools()).tools.length, 35);
+    }
+    const deleted = await fetch(url, {
+      method: "DELETE", headers: { Authorization: "Bearer owner-token", "Mcp-Session-Id": transport.sessionId! },
+    });
+    assert.equal(deleted.status, 200);
+    await deleted.text();
+  });
+
+  it("caps concurrent stateless tool calls and releases slots after completion", { timeout: 20000 }, async (t) => {
+    const previousMode = process.env.MCP_SESSION_MODE;
+    const previousJson = process.env.MCP_JSON_RESPONSE;
+    process.env.MCP_SESSION_MODE = "stateless";
+    process.env.MCP_JSON_RESPONSE = "true";
+    const manager = new RouterManager(new RouterRegistry());
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let admitted = 0;
+    let full!: () => void;
+    const atCapacity = new Promise<void>((resolve) => { full = resolve; });
+    t.mock.method(manager, "queryMenu", async () => {
+      admitted++;
+      if (admitted === 100) full();
+      await gate;
+      return { routerId: "mock", protocol: "rest", items: [] };
+    });
+    const pending: Array<Promise<Response>> = [];
+    let gateway: Awaited<ReturnType<typeof startHttpGateway>> | undefined;
+    try {
+      gateway = await startHttpGateway({
+        transport: "http", httpHost: "127.0.0.1", httpPort: 0, httpPath: "/mcp",
+        bearerTokens: ["test-token"], allowInsecureNoAuth: false,
+        allowedHosts: [], allowedOrigins: [],
+      }, manager);
+      const url = `http://127.0.0.1:${(gateway.server.address() as net.AddressInfo).port}/mcp`;
+      const request = (id: number) => fetch(url, {
+        method: "POST", headers: {
+          Authorization: "Bearer test-token", Accept: "application/json, text/event-stream",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "mikrotik_list_interfaces", arguments: {} } }),
+      });
+      for (let i = 0; i < 100; i++) pending.push(request(i));
+      await atCapacity;
+      const rejected = await request(100);
+      assert.equal(rejected.status, 503);
+      await rejected.text();
+      assert.equal(admitted, 100);
+      release();
+      const responses = await Promise.all(pending);
+      for (const response of responses) {
+        assert.equal(response.status, 200);
+        await response.text();
+      }
+      const next = await request(101);
+      assert.equal(next.status, 200);
+      await next.text();
+      assert.equal(admitted, 101);
+    } finally {
+      release();
+      await Promise.allSettled(pending);
+      await gateway?.close();
+      await manager.closeAll();
+      if (previousMode === undefined) delete process.env.MCP_SESSION_MODE;
+      else process.env.MCP_SESSION_MODE = previousMode;
+      if (previousJson === undefined) delete process.env.MCP_JSON_RESPONSE;
+      else process.env.MCP_JSON_RESPONSE = previousJson;
+    }
+  });
+
+  it("retains stateless admission slots until disconnected clients' tools actually finish", { timeout: 20000 }, async (t) => {
+    const previousMode = process.env.MCP_SESSION_MODE;
+    process.env.MCP_SESSION_MODE = "stateless";
+    const manager = new RouterManager(new RouterRegistry());
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let admitted = 0;
+    let full!: () => void;
+    const atCapacity = new Promise<void>((resolve) => { full = resolve; });
+    let disconnected!: () => void;
+    const allDisconnected = new Promise<void>((resolve) => { disconnected = resolve; });
+    let closedResponses = 0;
+    const originalEmit = http.ServerResponse.prototype.emit;
+    t.mock.method(http.ServerResponse.prototype, "emit", function (this: http.ServerResponse, event: string, ...args: unknown[]) {
+      const result = originalEmit.call(this, event, ...args);
+      if (event === "close" && this.req.url === "/mcp" && ++closedResponses === 100) disconnected();
+      return result;
+    });
+    t.mock.method(manager, "queryMenu", async () => {
+      if (++admitted === 100) full();
+      await gate;
+      return { routerId: "mock", protocol: "rest", items: [] };
+    });
+    const controllers: AbortController[] = [];
+    const pending: Array<Promise<Response | undefined>> = [];
+    let gateway: Awaited<ReturnType<typeof startHttpGateway>> | undefined;
+    try {
+      gateway = await startHttpGateway({
+        transport: "http", httpHost: "127.0.0.1", httpPort: 0, httpPath: "/mcp",
+        bearerTokens: ["test-token"], allowInsecureNoAuth: false, allowedHosts: [], allowedOrigins: [],
+      }, manager);
+      const url = `http://127.0.0.1:${(gateway.server.address() as net.AddressInfo).port}/mcp`;
+      const request = (id: number, signal?: AbortSignal) => fetch(url, {
+        method: "POST", signal,
+        headers: { Authorization: "Bearer test-token", Accept: "application/json, text/event-stream", "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "mikrotik_list_interfaces", arguments: {} } }),
+      });
+      for (let i = 0; i < 100; i++) {
+        const controller = new AbortController();
+        controllers.push(controller);
+        pending.push(request(i, controller.signal).catch(() => undefined));
+      }
+      await atCapacity;
+      controllers.forEach((controller) => controller.abort());
+      await allDisconnected;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const overflow = await request(100);
+      assert.equal(overflow.status, 503);
+      await overflow.text();
+      assert.equal(admitted, 100);
+      release();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const next = await request(101);
+      assert.equal(next.status, 200);
+      await next.text();
+      assert.equal(admitted, 101);
+    } finally {
+      controllers.forEach((controller) => controller.abort());
+      release();
+      await Promise.allSettled(pending);
+      await gateway?.close();
+      await manager.closeAll();
+      if (previousMode === undefined) delete process.env.MCP_SESSION_MODE;
+      else process.env.MCP_SESSION_MODE = previousMode;
+    }
+  });
+
+  for (const sessionMode of ["stateless", "stateful"]) {
+  it(`closes pending ${sessionMode} JSON responses during shutdown without waiting for a tool`, { timeout: 5000 }, async (t) => {
+    const previousMode = process.env.MCP_SESSION_MODE;
+    const previousJson = process.env.MCP_JSON_RESPONSE;
+    process.env.MCP_SESSION_MODE = sessionMode;
+    process.env.MCP_JSON_RESPONSE = "true";
+    const manager = new RouterManager(new RouterRegistry());
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => { started = resolve; });
+    t.mock.method(manager, "queryMenu", async () => {
+      started();
+      await gate;
+      return { routerId: "mock", protocol: "rest", items: [] };
+    });
+    const controller = new AbortController();
+    let gateway: Awaited<ReturnType<typeof startHttpGateway>> | undefined;
+    let pending: Promise<Response | undefined> | undefined;
+    let deadline: NodeJS.Timeout | undefined;
+    let owner: Client | undefined;
+    let sessionId: string | undefined;
+    try {
+      gateway = await startHttpGateway({
+        transport: "http", httpHost: "127.0.0.1", httpPort: 0, httpPath: "/mcp",
+        bearerTokens: ["test-token"], allowInsecureNoAuth: false, allowedHosts: [], allowedOrigins: [],
+      }, manager);
+      const url = `http://127.0.0.1:${(gateway.server.address() as net.AddressInfo).port}/mcp`;
+      if (sessionMode === "stateful") {
+        owner = new Client({ name: "shutdown-owner", version: "1.0.0" });
+        const transport = new StreamableHTTPClientTransport(new URL(url), {
+          requestInit: { headers: { Authorization: "Bearer test-token" } },
+        });
+        await owner.connect(transport);
+        sessionId = transport.sessionId;
+        assert.ok(sessionId);
+      }
+      pending = fetch(url, {
+        method: "POST", signal: controller.signal,
+        headers: {
+          Authorization: "Bearer test-token", Accept: "application/json, text/event-stream", "Content-Type": "application/json",
+          ...(sessionId ? { "Mcp-Session-Id": sessionId } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "mikrotik_list_interfaces", arguments: {} } }),
+      }).catch(() => undefined);
+      await running;
+      const stopped = await Promise.race([
+        gateway.close().then(() => true),
+        new Promise<boolean>((resolve) => { deadline = setTimeout(() => resolve(false), 1500); }),
+      ]);
+      assert.equal(stopped, true, "shutdown must destroy the outstanding HTTP response");
+    } finally {
+      clearTimeout(deadline);
+      controller.abort();
+      release();
+      await pending;
+      await owner?.close();
+      await gateway?.close();
+      await manager.closeAll();
+      if (previousMode === undefined) delete process.env.MCP_SESSION_MODE;
+      else process.env.MCP_SESSION_MODE = previousMode;
+      if (previousJson === undefined) delete process.env.MCP_JSON_RESPONSE;
+      else process.env.MCP_JSON_RESPONSE = previousJson;
+    }
+  });
+  }
+
   it("refuses insecure HTTP startup without Bearer token unless explicitly opted in", async () => {
     const manager = new RouterManager(new RouterRegistry());
     const badRuntime: GatewayRuntimeConfig = {

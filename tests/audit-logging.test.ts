@@ -190,6 +190,221 @@ describe("MCP Audit Logging & RouterOS Logging Provisioning", () => {
     assert.equal(logger.query({ mutationsOnly: true })[0].tool, "mikrotik_manage_firewall");
   });
 
+  it("omits opaque bodies and redacts nested API/REST query words while retaining safe structure", () => {
+    const opaqueKeys = ["script", "source", "input", "contents", "on-event", "on_event", "up-script"];
+    for (const key of opaqueKeys) {
+      for (const value of ["opaque-short-body", "opaque-long-body".repeat(80), ["opaque-array-body"]]) {
+        const sanitized = sanitizeAuditValue({ [key]: value }) as Record<string, unknown>;
+        assert.equal(sanitized[key], "[REDACTED]");
+      }
+    }
+
+    const sanitized = sanitizeAuditValue({
+      body: { ".query": ["chain=forward", "password=rest-query-secret with spaces", "#&"] },
+      queries: [
+        "?name=alice", "?=PASSWORD=api-query-secret with spaces", "=private-key=key-secret",
+        "?<token=token-secret", "?auth-key=auth-secret", "=on-event=:put opaque-word-secret", "?#&",
+      ],
+      params: { chain: "input", disabled: false, distance: 10, comment: "harmless comment" },
+      show_sensitive: true,
+    }) as Record<string, unknown>;
+    const text = JSON.stringify(sanitized);
+    for (const secret of ["rest-query-secret", "api-query-secret", "key-secret", "token-secret", "auth-secret", "opaque-word-secret"]) {
+      assert.ok(!text.includes(secret), secret);
+    }
+    assert.deepEqual(sanitized.body, { ".query": ["chain=forward", "password=[REDACTED]", "#&"] });
+    assert.equal((sanitized.queries as string[])[0], "?name=alice");
+    assert.equal((sanitized.queries as string[]).at(-1), "?#&");
+    assert.deepEqual(sanitized.params, { chain: "input", disabled: false, distance: 10, comment: "harmless comment" });
+    assert.equal(sanitized.show_sensitive, "[REDACTED]");
+
+    for (const text of [
+      'failed: {"password":"quoted-secret with \\"escapes\\""}',
+      "target=password=unquoted-secret with spaces",
+      "rejected input=:put opaque-error-secret",
+      "Authorization: Bearer header-secret",
+      "request failed: https://user:url-secret@router/rest",
+    ]) {
+      const safe = String(sanitizeAuditValue(text));
+      assert.ok(safe.includes("[REDACTED]"), safe);
+      assert.ok(!safe.includes("secret"), safe);
+    }
+  });
+
+  it("sanitizes JSONL, memory and compact markers at their boundaries", async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mikrotik-audit-secrets-"));
+    cleanups.push(async () => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const manager = new RouterManager(new RouterRegistry());
+    const messages: string[] = [];
+    t.mock.method(manager, "runCommand", async (opts: Parameters<RouterManager["runCommand"]>[0]) => {
+      assert.deepEqual(Object.keys(opts.params ?? {}), ["message"]);
+      messages.push(String(opts.params?.message));
+      return { routerId: "r1", protocol: "rest", data: [] };
+    });
+
+    for (const disk of [false, true]) {
+      const auditLogPath = disk ? path.join(tmpDir, "audit.jsonl") : undefined;
+      const logger = new McpAuditLogger({ auditLogPath, routerAuditLog: false, routerLogMarkers: true });
+      const script = ':put "opaque-store-body"';
+      const safe = logger.record({
+        ts: "2026-11-16T22:00:00.000Z", router: "r1", tool: "mikrotik_execute_script",
+        action: "execute:inline", target: "file?password=marker-target-secret", mutating: true,
+        status: "error", durationMs: 2,
+        args: {
+          script, contents: "opaque-file-body", source: "opaque-source-body", input: "opaque-input-body", show_sensitive: true,
+          params: { "on-event": "opaque-event-body", password: "echoed-store-secret", comment: "safe-not-in-marker" },
+          body: { ".query": ["password=nested-store-secret", "chain=input"] },
+          queries: [["?password=nested-api-secret", "?name=alice"]],
+        },
+        error: `failed ${script}; echoed-store-secret; nested-store-secret; nested-api-secret; password=error-store-secret`,
+      });
+      await logger.emitRouterMarker(manager, { routerId: "r1", tool: safe.tool, action: safe.action,
+        target: safe.target, status: safe.status, error: safe.error });
+      const stored = logger.query({});
+      assert.equal(stored.length, 1);
+      assert.deepEqual(stored[0], safe);
+      assert.equal(stored[0].args?.show_sensitive, "[REDACTED]");
+      assert.equal((stored[0].args?.params as Record<string, unknown>).comment, "safe-not-in-marker");
+      const stores = [JSON.stringify(stored), ...messages];
+      if (auditLogPath) stores.push(fs.readFileSync(auditLogPath, "utf8"));
+      for (const text of stores) {
+        for (const secret of ["opaque-store-body", "opaque-file-body", "opaque-source-body", "opaque-input-body",
+          "opaque-event-body", "echoed-store-secret", "nested-store-secret", "nested-api-secret",
+          "marker-target-secret", "error-store-secret"]) {
+          assert.ok(!text.includes(secret), secret);
+        }
+      }
+    }
+    // Direct marker callers are sanitized too, without relying on record().
+    await new McpAuditLogger({ routerAuditLog: false, routerLogMarkers: true }).emitRouterMarker(manager, {
+      routerId: "r1", tool: "mikrotik_item_action", action: "remove", status: "error",
+      target: "file/password=direct-target-secret", error: 'failure {"input":":put direct-error-secret"}',
+    });
+    assert.ok(messages.every((message) => message.length <= 240 && !message.includes("safe-not-in-marker")));
+    assert.ok(!messages.at(-1)!.includes("direct-target-secret"));
+    assert.ok(!messages.at(-1)!.includes("direct-error-secret"));
+
+    const logger = new McpAuditLogger({ routerAuditLog: false, routerLogMarkers: false });
+    logger.record({ ts: "2026-11-16T22:00:00.000Z", tool: "mikrotik_console_inspect", action: "console_inspect",
+      mutating: false, status: "error", durationMs: 1, args: { input: "error" }, error: "rejected error" });
+    assert.equal(logger.query({ status: "error" }).length, 1, "opaque input must not mask the status enum");
+  });
+
+  for (const protocol of ["rest", "api"] as const) {
+    it(`repairs owned ${protocol.toUpperCase()} rules by .id after username changes and re-enables disabled rules`, async (t) => {
+      const username = "mcp.old+1";
+      const rules: Record<string, unknown>[] = buildRouterMcpLoggingRules(username).map((rule, i) => ({
+        ".id": `*R${i}`, ...rule, disabled: "false",
+      }));
+      const unmanaged = [
+        { ".id": "*U1", topics: "warning", action: "mcpdisk", comment: "operator rule", regex: "keep", disabled: "true" },
+        { ".id": "*U2", topics: "error", action: "memory", comment: "[MCP-LOG] not mcpdisk", regex: "keep", disabled: "true" },
+      ];
+      rules.push(...structuredClone(unmanaged));
+      const registry = new RouterRegistry([RouterProfileSchema.parse({
+        id: "r1", host: "127.0.0.1", username, password: "pw",
+        rest: { enabled: protocol === "rest" }, api: { enabled: protocol === "api" },
+      })], "r1");
+      const manager = new RouterManager(registry, { routerAuditLog: true });
+      cleanups.push(() => manager.closeAll());
+      const updates: Array<{ id: string; params: Record<string, unknown> }> = [];
+      const reads = (menu: string): Record<string, unknown>[] => {
+        if (menu === "system/logging/action") return [{ ".id": "*A1", name: "mcpdisk", target: "disk" }];
+        assert.equal(menu, "system/logging");
+        return structuredClone(rules);
+      };
+      const update = (id: string, params: Record<string, unknown>) => {
+        assert.ok(id.startsWith("*R"), "only owned .ids may be modified");
+        assert.deepEqual(Object.keys(params).sort(), ["comment", "disabled", "regex"]);
+        updates.push({ id, params });
+        Object.assign(rules.find((rule) => rule[".id"] === id)!, params);
+        return {};
+      };
+      if (protocol === "rest") {
+        const client = manager.getRestClient("r1").client;
+        t.mock.method(client, "get", async (menu: string) => reads(menu));
+        t.mock.method(client, "patch", async (url: string, params: Record<string, unknown>) => {
+          assert.ok(url.startsWith("system/logging/*R"));
+          return update(url.slice("system/logging/".length), params);
+        });
+        t.mock.method(client, "put", async () => assert.fail("must repair, not duplicate rules"));
+        t.mock.method(client, "post", async (url: string) => {
+          assert.equal(url, "log/info");
+          return [];
+        });
+      } else {
+        const client = manager.getBinaryClient("r1").client;
+        t.mock.method(client, "execute", async (opts: { command: string; params?: Record<string, unknown> }) => {
+          if (opts.command.endsWith("/print")) {
+            return { items: reads(opts.command.slice(1, -"/print".length)), doneAttributes: {}, empty: false };
+          }
+          if (opts.command === "/system/logging/set") {
+            const { numbers, ...params } = opts.params!;
+            update(String(numbers), params);
+          } else {
+            assert.equal(opts.command, "/log/info", "must not add/remove rules");
+          }
+          return { items: [], doneAttributes: {}, empty: true };
+        });
+      }
+      const logger = manager.auditLogger;
+      await logger.ensureRouterAuditLogging(manager, "r1");
+      assert.equal(updates.length, 0);
+      for (const nextUsername of ["mcp.new+2", "mcp.final.3"]) {
+        registry.upsert({ ...registry.resolve("r1"), username: nextUsername });
+        logger.invalidateRouter("r1");
+        const before = updates.length;
+        await logger.ensureRouterAuditLogging(manager, "r1");
+        assert.equal(updates.length, before + 3);
+        assert.deepEqual(updates.slice(before).map((change) => change.id), ["*R0", "*R1", "*R2"]);
+        buildRouterMcpLoggingRules(nextUsername).forEach((desired, i) => {
+          assert.equal(rules[i].regex, desired.regex);
+          assert.equal(rules[i].comment, desired.comment);
+          assert.equal(rules[i].disabled, "false");
+        });
+        await logger.ensureRouterAuditLogging(manager, "r1");
+        logger.invalidateRouter("r1");
+        await logger.ensureRouterAuditLogging(manager, "r1");
+        assert.equal(updates.length, before + 3, "rechecking repaired rules is idempotent");
+      }
+      for (const disabled of [true, "true", "yes"]) {
+        rules[0].disabled = disabled;
+        rules[1].disabled = "no";
+        rules[2].disabled = false;
+        const before = updates.length;
+        logger.invalidateRouter("r1");
+        await logger.ensureRouterAuditLogging(manager, "r1");
+        assert.equal(updates.length, before + 1);
+        assert.equal(rules[0].disabled, "false");
+        assert.equal(rules[0].comment, buildRouterMcpLoggingRules("mcp.final.3")[0].comment);
+        logger.invalidateRouter("r1");
+        await logger.ensureRouterAuditLogging(manager, "r1");
+        assert.equal(updates.length, before + 1);
+      }
+      rules[0].comment = "[MCP-LOG] stale comment";
+      const before = updates.length;
+      logger.invalidateRouter("r1");
+      await logger.ensureRouterAuditLogging(manager, "r1");
+      assert.equal(updates.length, before + 1);
+      assert.equal(rules[0].comment, buildRouterMcpLoggingRules("mcp.final.3")[0].comment);
+      logger.invalidateRouter("r1");
+      await logger.ensureRouterAuditLogging(manager, "r1");
+      assert.equal(updates.length, before + 1);
+      assert.equal(rules.length, 5);
+      assert.deepEqual(rules.slice(3), unmanaged);
+    });
+  }
+
+  it("classifies all export modes conservatively as mutating", () => {
+    for (const args of [{}, { show_sensitive: true }, { keep_file: "saved.rsc", offset_bytes: 512 }]) {
+      const classification = classifyToolExecution("mikrotik_export_config", args);
+      assert.equal(classification.action, "export_config");
+      assert.equal(classification.mutating, true);
+      assert.equal(classification.skipRouterMarker, false);
+      assert.equal(classification.skipRouterProvisioning, false);
+    }
+  });
+
   it("auto-provisions RouterOS mcpdisk log, emits [MCP] markers, writes JSONL, and reads via mikrotik_get_logs", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mikrotik-e2e-audit-"));
     cleanups.push(async () => {
@@ -283,10 +498,11 @@ describe("MCP Audit Logging & RouterOS Logging Provisioning", () => {
           res.end(JSON.stringify(item));
           return;
         }
-        if (menu === "log/info" && req.method === "POST") {
+        if ((menu === "log/info" || menu === "log/warning") && req.method === "POST") {
           const msg = String(body?.message ?? "");
-          mcpDiskContent += `Nov/16/2026 22:30:02 script,info ${msg}\n`;
-          routerLogs.push({ ".id": `*L${routerLogs.length + 1}`, time: "2026-11-16 22:30:02", topics: "script,info", message: msg });
+          const topics = menu === "log/info" ? "script,info" : "script,warning";
+          mcpDiskContent += `Nov/16/2026 22:30:02 ${topics} ${msg}\n`;
+          routerLogs.push({ ".id": `*L${routerLogs.length + 1}`, time: "2026-11-16 22:30:02", topics, message: msg });
           res.end(JSON.stringify([]));
           return;
         }
@@ -318,7 +534,7 @@ describe("MCP Audit Logging & RouterOS Logging Provisioning", () => {
           return;
         }
         if (menu === "execute" && req.method === "POST") {
-          res.end(JSON.stringify({ ret: "syntax error (line 1 column 10)" }));
+          res.end(JSON.stringify({ ret: `syntax error (line 1 column 10): ${String(body?.script ?? "")}` }));
           return;
         }
         res.end(JSON.stringify([]));
@@ -381,6 +597,11 @@ describe("MCP Audit Logging & RouterOS Logging Provisioning", () => {
     );
     cleanups.push(() => client.close());
 
+    const exportTool = (await client.listTools()).tools.find((tool) => tool.name === "mikrotik_export_config");
+    assert.deepEqual(exportTool?.annotations, {
+      readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true,
+    });
+
     // Execute two firewall mutations -> provisions mcpdisk once, emits markers
     await client.callTool({
       name: "mikrotik_manage_firewall",
@@ -413,6 +634,17 @@ describe("MCP Audit Logging & RouterOS Logging Provisioning", () => {
       arguments: { router: "r1", script: ':put "$bad"', response_format: "json" },
     });
     assert.equal(badScript.isError, true);
+    const longScript = `:put "opaque-error-boundary-${"private".repeat(60)}"`;
+    const echoedScriptError = await client.callTool({
+      name: "mikrotik_execute_script",
+      arguments: { router: "r1", script: longScript, response_format: "json" },
+    });
+    assert.equal(echoedScriptError.isError, true);
+    assert.equal(routerLogs.filter((row) => row.topics === "script,warning" && String(row.message).includes("tool=mikrotik_execute_script")).length, 2);
+    for (const text of [fs.readFileSync(auditPath, "utf8"), JSON.stringify(manager.auditLogger.query({})), mcpDiskContent]) {
+      assert.ok(!text.includes("$bad"), "short opaque scripts must not reach logs");
+      assert.ok(!text.includes("opaque-error-boundary"), "redact echoed bodies before truncating errors");
+    }
 
     // Read dedicated mcpdisk log via mikrotik_get_logs(source="mcp_disk_log")
     const diskLogsRes = await client.callTool({

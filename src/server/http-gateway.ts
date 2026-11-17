@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import net from "node:net";
 import { Server as HttpServer } from "node:http";
 import { Express, NextFunction, Request, RequestHandler, Response } from "express";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
@@ -13,8 +14,10 @@ import { SERVER_NAME, SERVER_VERSION, createMikrotikMcpServer } from "./mcp-fact
 interface ActiveSession {
   transport: StreamableHTTPServerTransport;
   openResponses: number;
+  responses: Set<Response>;
   createdAt: number;
   lastActive: number;
+  clientId: string;
 }
 
 export interface HttpGatewayHandle {
@@ -26,6 +29,7 @@ export interface HttpGatewayHandle {
 const SESSION_IDLE_MS = 30 * 60_000;
 const SESSION_MAX_AGE_MS = 24 * 60 * 60_000;
 const MAX_SESSIONS = 1000;
+const MAX_STATELESS_REQUESTS = 100;
 
 function sha256Digest(value: string): Buffer {
   return crypto.createHash("sha256").update(value, "utf8").digest();
@@ -79,18 +83,24 @@ export async function startHttpGateway(
     );
   }
 
-  const normalizedHosts =
-    runtime.allowedHosts.length > 0
-      ? runtime.allowedHosts.map((h) => {
-          try {
-            return h.includes("://")
-              ? new URL(h).hostname
-              : new URL(`http://${h}`).hostname;
-          } catch {
-            return h;
-          }
-        })
-      : undefined;
+  // Wildcard bind addresses must not silently disable SDK Host validation.
+  // Public names/IPs (including Docker published addresses) require an explicit allowlist.
+  const defaultHosts = ["localhost", "127.0.0.1", "[::1]"];
+  if (!["0.0.0.0", "::", "[::]"].includes(runtime.httpHost)) {
+    defaultHosts.push(runtime.httpHost);
+  }
+  const normalizedHosts = (runtime.allowedHosts.length > 0
+    ? runtime.allowedHosts
+    : defaultHosts
+  ).map((h) => {
+    const host = h.trim();
+    if (net.isIP(host) === 6) return `[${host}]`;
+    try {
+      return new URL(host.includes("://") ? host : `http://${host}`).hostname;
+    } catch {
+      throw new Error(`Invalid MCP_ALLOWED_HOSTS entry: ${host}`);
+    }
+  });
 
   const app = createMcpExpressApp({
     host: runtime.httpHost,
@@ -140,12 +150,16 @@ export async function startHttpGateway(
     process.env.MCP_JSON_RESPONSE?.trim().toLowerCase() === "true";
 
   const sessions = new Map<string, ActiveSession>();
+  const statelessCleanups = new Set<() => Promise<void>>();
+  const requestClientId = (req: Request) => req.auth?.clientId ?? "insecure-no-auth";
 
   const trackResponse = (session: ActiveSession, res: Response) => {
     if (!res.socket || res.destroyed) return;
     session.openResponses++;
+    session.responses.add(res);
     session.lastActive = Date.now();
     res.on("close", () => {
+      session.responses.delete(res);
       session.openResponses = Math.max(0, session.openResponses - 1);
       session.lastActive = Date.now();
     });
@@ -169,17 +183,57 @@ export async function startHttpGateway(
   const postHandler: RequestHandler = async (req: Request, res: Response) => {
     try {
       if (statelessMode) {
-        const mcpServer = createMikrotikMcpServer(manager);
+        if (statelessCleanups.size >= MAX_STATELESS_REQUESTS) {
+          res.status(503).json({
+            jsonrpc: "2.0",
+            error: { code: -32000, message: "Too many active stateless requests" },
+            id: null,
+          });
+          return;
+        }
+        let activeTools = 0;
+        let responseClosed = false;
+        const releaseIfIdle = () => {
+          if (responseClosed && activeTools === 0) statelessCleanups.delete(cleanup);
+        };
+        const mcpServer = createMikrotikMcpServer(manager, {
+          onToolStart: () => {
+            // The SDK may finish validation after the HTTP client has gone away.
+            if (responseClosed) throw new Error("Client disconnected before tool execution");
+            activeTools++;
+            return () => {
+              activeTools--;
+              releaseIfIdle();
+            };
+          },
+        });
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: undefined,
           enableJsonResponse,
         });
-        await mcpServer.connect(transport);
-        res.on("close", () => {
-          transport.close().catch(() => {});
-          mcpServer.close().catch(() => {});
-        });
-        await transport.handleRequest(req, res, req.body);
+        let closing: Promise<void> | undefined;
+        const cleanup = () => {
+          responseClosed = true;
+          // Closing the SDK transport alone does not terminate pending JSON responses.
+          if (!res.writableEnded && !res.destroyed) res.destroy();
+          closing ??= (async () => {
+            await transport.close().catch(() => {});
+            await mcpServer.close().catch(() => {});
+            releaseIfIdle();
+          })();
+          return closing;
+        };
+        statelessCleanups.add(cleanup);
+        res.once("close", () => { void cleanup(); });
+        try {
+          await mcpServer.connect(transport);
+          if (!res.destroyed) await transport.handleRequest(req, res, req.body);
+        } catch (error) {
+          await cleanup();
+          throw error;
+        } finally {
+          if (res.writableEnded || res.destroyed) await cleanup();
+        }
         return;
       }
 
@@ -187,7 +241,7 @@ export async function startHttpGateway(
       const sessionId = Array.isArray(rawSid) ? rawSid[0] : rawSid;
       const existing = sessionId ? sessions.get(sessionId) : undefined;
 
-      if (existing) {
+      if (existing && existing.clientId === requestClientId(req)) {
         trackResponse(existing, res);
         await existing.transport.handleRequest(req, res, req.body);
         return;
@@ -212,14 +266,23 @@ export async function startHttpGateway(
             sessions.set(sid, {
               transport,
               openResponses: 0,
+              responses: new Set(),
               createdAt: now,
               lastActive: now,
+              clientId: requestClientId(req),
             });
           },
         });
 
         transport.onclose = () => {
           const sid = transport.sessionId;
+          const session = sid ? sessions.get(sid) : undefined;
+          for (const response of session?.responses ?? []) {
+            // DELETE still needs to send its normal success response after closing.
+            if (response.req.method !== "DELETE" && !response.writableEnded && !response.destroyed) {
+              response.destroy();
+            }
+          }
           if (sid) sessions.delete(sid);
           mcpServer.close().catch(() => {});
         };
@@ -275,7 +338,7 @@ export async function startHttpGateway(
         return;
       }
       const session = sessions.get(sessionId);
-      if (!session) {
+      if (!session || session.clientId !== requestClientId(req)) {
         res.status(404).json({
           jsonrpc: "2.0",
           error: { code: -32001, message: "Session not found" },
@@ -314,7 +377,7 @@ export async function startHttpGateway(
         return;
       }
       const session = sessions.get(sessionId);
-      if (!session) {
+      if (!session || session.clientId !== requestClientId(req)) {
         res.status(404).json({
           jsonrpc: "2.0",
           error: { code: -32001, message: "Session not found" },
@@ -353,6 +416,7 @@ export async function startHttpGateway(
       await session.transport.close().catch(() => {});
     }
     sessions.clear();
+    await Promise.all([...statelessCleanups].map((cleanup) => cleanup()));
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });

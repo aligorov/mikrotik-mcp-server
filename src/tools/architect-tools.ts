@@ -998,7 +998,8 @@ Queries both routers in parallel and checks:
           a: Record<string, unknown>[] | { unavailable: string },
           b: Record<string, unknown>[] | { unavailable: string },
           keyFn: (item: Record<string, unknown>) => string,
-          fingerprintFn?: (item: Record<string, unknown>) => string
+          fingerprintFn?: (item: Record<string, unknown>) => string,
+          compareOrder = false
         ) => {
           if (!Array.isArray(a) || !Array.isArray(b)) {
             return { primary: a, secondary: b };
@@ -1012,28 +1013,61 @@ Queries both routers in parallel and checks:
               sortedKeys.map((k) => [k, item[k] ?? ""])
             );
           };
-          const mapA = new Map(a.map((x) => [keyFn(x), x]));
-          const mapB = new Map(b.map((x) => [keyFn(x), x]));
+          const groupByKey = (items: Record<string, unknown>[]) => {
+            const groups = new Map<string, string[]>();
+            for (const item of items) {
+              const key = keyFn(item);
+              const fingerprints = groups.get(key) ?? [];
+              fingerprints.push(canonical(item));
+              groups.set(key, fingerprints);
+            }
+            return groups;
+          };
+          const mapA = groupByKey(a);
+          const mapB = groupByKey(b);
           const onlyInPrimary: string[] = [];
           const onlyInSecondary: string[] = [];
           const differingFields: string[] = [];
-          for (const [k, va] of mapA.entries()) {
-            const vb = mapB.get(k);
-            if (!vb) {
-              onlyInPrimary.push(k);
-            } else if (canonical(va) !== canonical(vb)) {
-              differingFields.push(k);
+          const appendKeys = (target: string[], key: string, count: number) => {
+            for (let i = 0; i < count && target.length < 30; i++) {
+              target.push(key);
             }
-          }
-          for (const k of mapB.keys()) {
-            if (!mapA.has(k)) onlyInSecondary.push(k);
+          };
+          for (const key of new Set([...mapA.keys(), ...mapB.keys()])) {
+            const fingerprintsA = mapA.get(key) ?? [];
+            const fingerprintsB = mapB.get(key) ?? [];
+            const remainingB = new Map<string, number>();
+            for (const fingerprint of fingerprintsB) {
+              remainingB.set(fingerprint, (remainingB.get(fingerprint) ?? 0) + 1);
+            }
+            // Cancel exact matches first so collisions are independent of input order.
+            let unmatchedA = 0;
+            let unmatchedB = fingerprintsB.length;
+            for (const fingerprint of fingerprintsA) {
+              const count = remainingB.get(fingerprint) ?? 0;
+              if (count > 0) {
+                remainingB.set(fingerprint, count - 1);
+                unmatchedB--;
+              } else {
+                unmatchedA++;
+              }
+            }
+            // Pair remaining records as field drift; excess copies exist on one side only.
+            const differingCount = Math.min(unmatchedA, unmatchedB);
+            appendKeys(differingFields, key, differingCount);
+            appendKeys(onlyInPrimary, key, unmatchedA - differingCount);
+            appendKeys(onlyInSecondary, key, unmatchedB - differingCount);
           }
           return {
             primary_count: a.length,
             secondary_count: b.length,
-            only_in_primary: onlyInPrimary.slice(0, 30),
-            only_in_secondary: onlyInSecondary.slice(0, 30),
-            differing_fields: differingFields.slice(0, 30),
+            only_in_primary: onlyInPrimary,
+            only_in_secondary: onlyInSecondary,
+            differing_fields: differingFields,
+            // Firewall rule order is separate from multiset membership and field drift.
+            ...(compareOrder ? {
+              order_match: a.length === b.length && a.every((item, i) => canonical(item) === canonical(b[i])),
+            } : {}),
           };
         };
 
@@ -1187,7 +1221,13 @@ Queries both routers in parallel and checks:
                 safeSectionQuery(manager, p1.id, item.menu, item.proplist, proto1),
                 safeSectionQuery(manager, p2.id, item.menu, item.proplist, proto2),
               ]);
-              checks[item.section] = diffSet(a, b, item.keyFn);
+              checks[item.section] = diffSet(
+                a,
+                b,
+                item.keyFn,
+                undefined,
+                item.section === "firewall_filter" || item.section === "firewall_nat"
+              );
             })()
           );
         }

@@ -366,30 +366,6 @@ Args:
           );
         }
 
-        if (existing && existing.password.length > 0 && args.password === undefined) {
-          const hostChanged = args.host !== undefined && args.host !== existing.host;
-          const restPortChanged =
-            args.restPort !== undefined && args.restPort !== existing.rest.port;
-          const apiPortChanged =
-            args.apiPort !== undefined && args.apiPort !== existing.api.port;
-          const tlsWeakened =
-            (args.restProtocol === "http" && existing.rest.protocol === "https") ||
-            (args.apiTls === false && existing.api.tls === true) ||
-            (args.restTlsVerify === false && existing.rest.tlsVerify === true) ||
-            (args.apiTlsVerify === false && existing.api.tlsVerify === true);
-
-          if (hostChanged || restPortChanged || apiPortChanged || tlsWeakened) {
-            throw new MikroTikError(
-              `Changing host, port, or disabling TLS on existing router '${args.id}' requires explicitly re-supplying 'password'.`,
-              {
-                routerId: args.id,
-                protocol: "gateway",
-                hint: "This prevents forwarding stored credentials to an unverified or plaintext endpoint.",
-              }
-            );
-          }
-        }
-
         const merged = RouterProfileSchema.parse({
           id: args.id,
           host: args.host ?? existing?.host,
@@ -420,6 +396,30 @@ Args:
                 : existing?.api.timeoutMs ?? 15000,
           },
         });
+
+        if (existing && existing.password.length > 0 && args.password === undefined) {
+          const hostChanged = merged.host !== existing.host;
+          const restPortChanged =
+            resolveRestPort(merged.rest) !== resolveRestPort(existing.rest);
+          const apiPortChanged =
+            resolveApiPort(merged.api) !== resolveApiPort(existing.api);
+          const tlsWeakened =
+            (merged.rest.protocol === "http" && existing.rest.protocol === "https") ||
+            (merged.api.tls === false && existing.api.tls === true) ||
+            (merged.rest.tlsVerify === false && existing.rest.tlsVerify === true) ||
+            (merged.api.tlsVerify === false && existing.api.tlsVerify === true);
+
+          if (hostChanged || restPortChanged || apiPortChanged || tlsWeakened) {
+            throw new MikroTikError(
+              `Changing host, port, or disabling TLS on existing router '${args.id}' requires explicitly re-supplying 'password'.`,
+              {
+                routerId: args.id,
+                protocol: "gateway",
+                hint: "This prevents forwarding stored credentials to an unverified or plaintext endpoint.",
+              }
+            );
+          }
+        }
 
         await manager.invalidateRouter(args.id);
         manager.registry.upsert(merged, args.makeDefault);

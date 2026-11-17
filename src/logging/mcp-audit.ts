@@ -15,7 +15,67 @@ const MAX_OBJECT_KEYS = 25;
 const MAX_DEPTH = 4;
 
 const SENSITIVE_KEY_RE =
-  /password|secret|private[-_]?key|preshared[-_]?key|passphrase|token|api[-_]?key|credential|auth/i;
+  /password|secret|private[-_]?key|preshared[-_]?key|passphrase|token|api[-_]?key|credential|auth|sensitive/i;
+const OPAQUE_KEY_RE =
+  /^(?:script|source|input|contents?|on[-_]?event|(?:up|down|test)[-_]script|file[-_]contents?|script[-_]source)$/i;
+
+/**
+ * Best-effort detection, not a RouterOS/URL/JSON parser. Once a protected
+ * assignment is found, omit the rest: API word values can contain arbitrary
+ * whitespace, quotes and delimiters. Redact before applying length limits.
+ */
+function findProtectedAssignment(value: string): RegExpMatchArray | undefined {
+  const assignments = /(?<![\w.-])["']?([\w.-]+)["']?\s*(?:=|:)\s*/g;
+  for (const match of value.matchAll(assignments)) {
+    if (SENSITIVE_KEY_RE.test(match[1]) || OPAQUE_KEY_RE.test(match[1])) return match;
+  }
+  return undefined;
+}
+
+function redactAuditText(value: string): string {
+  const match = findProtectedAssignment(value);
+  if (match) {
+    value = `${value.slice(0, match.index! + match[0].length)}[REDACTED]`;
+  }
+  value = value
+    .replace(/\b(Bearer|Basic)\s+\S+/gi, "$1 [REDACTED]")
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/]*@/gi, "$1[REDACTED]@");
+  return value;
+}
+
+// Keep known protected strings out of sibling fields and echoed error messages.
+// Traversal has the same bounds as the audit payload, not an exhaustive parser.
+function collectAuditSecrets(
+  value: unknown,
+  secrets: Set<string>,
+  keyName?: string,
+  depth = 0,
+  protectedValue = false
+): void {
+  protectedValue ||= Boolean(
+    keyName && (SENSITIVE_KEY_RE.test(keyName) || OPAQUE_KEY_RE.test(keyName))
+  );
+  if (typeof value === "string") {
+    if (protectedValue && value) secrets.add(value);
+    const assignment = findProtectedAssignment(value);
+    if (assignment) {
+      // API/query words have no quoting grammar: everything after '=' is value.
+      const suffix = value.slice(assignment.index! + assignment[0].length);
+      if (suffix) secrets.add(suffix);
+    }
+    return;
+  }
+  if (!value || typeof value !== "object" || depth >= MAX_DEPTH) return;
+  if (Array.isArray(value)) {
+    for (const item of value.slice(0, MAX_ARRAY_ITEMS)) {
+      collectAuditSecrets(item, secrets, undefined, depth + 1, protectedValue);
+    }
+  } else {
+    for (const [key, item] of Object.entries(value).slice(0, MAX_OBJECT_KEYS)) {
+      collectAuditSecrets(item, secrets, key, depth + 1, protectedValue);
+    }
+  }
+}
 
 export interface McpAuditEntry {
   ts: string;
@@ -51,26 +111,39 @@ export function escapePosixRegex(literal: string): string {
 }
 
 /**
- * Recursively redact credentials and cap payload size for audit entries.
+ * Omit opaque bodies, redact credentials and cap payload size for audit entries.
  */
 export function sanitizeAuditValue(
   value: unknown,
   keyName?: string,
   depth = 0
 ): unknown {
-  if (keyName && SENSITIVE_KEY_RE.test(keyName)) {
+  const secrets = new Set<string>();
+  collectAuditSecrets(value, secrets, keyName, depth);
+  return sanitizeValue(value, keyName, depth, [...secrets].sort((a, b) => b.length - a.length));
+}
+
+function sanitizeValue(
+  value: unknown,
+  keyName: string | undefined,
+  depth: number,
+  secrets: readonly string[]
+): unknown {
+  if (keyName && (SENSITIVE_KEY_RE.test(keyName) || OPAQUE_KEY_RE.test(keyName))) {
     return "[REDACTED]";
   }
   if (value === null || value === undefined) return value;
   if (typeof value === "number" || typeof value === "boolean") return value;
   if (typeof value === "string") {
-    if (keyName === "contents" && value.length > 160) {
-      return `<${Buffer.byteLength(value, "utf8")} bytes>`;
+    let text = value;
+    for (const secret of secrets) {
+      text = text.split(secret).join("[REDACTED]");
     }
-    if (value.length > MAX_STRING_LEN) {
-      return `${value.slice(0, MAX_STRING_LEN)}... (${value.length} chars)`;
+    text = redactAuditText(text);
+    if (text.length > MAX_STRING_LEN) {
+      return `${text.slice(0, MAX_STRING_LEN)}... (${text.length} chars)`;
     }
-    return value;
+    return text;
   }
   if (depth >= MAX_DEPTH) {
     return "[truncated]";
@@ -78,7 +151,7 @@ export function sanitizeAuditValue(
   if (Array.isArray(value)) {
     const sliced = value
       .slice(0, MAX_ARRAY_ITEMS)
-      .map((item) => sanitizeAuditValue(item, undefined, depth + 1));
+      .map((item) => sanitizeValue(item, undefined, depth + 1, secrets));
     if (value.length > MAX_ARRAY_ITEMS) {
       sliced.push(`... (+${value.length - MAX_ARRAY_ITEMS} more)`);
     }
@@ -89,14 +162,14 @@ export function sanitizeAuditValue(
     const entries = Object.entries(value as Record<string, unknown>);
     for (const [k, v] of entries.slice(0, MAX_OBJECT_KEYS)) {
       if (v === undefined) continue;
-      out[k] = sanitizeAuditValue(v, k, depth + 1);
+      out[k] = sanitizeValue(v, k, depth + 1, secrets);
     }
     if (entries.length > MAX_OBJECT_KEYS) {
       out._truncatedKeys = entries.length - MAX_OBJECT_KEYS;
     }
     return out;
   }
-  return String(value);
+  return sanitizeValue(String(value), keyName, depth, secrets);
 }
 
 /**
@@ -139,8 +212,7 @@ export function classifyToolExecution(
     toolName === "mikrotik_ping" ||
     toolName === "mikrotik_traceroute" ||
     toolName === "mikrotik_monitor_traffic" ||
-    toolName === "mikrotik_torch" ||
-    toolName === "mikrotik_export_config"
+    toolName === "mikrotik_torch"
   ) {
     return {
       routerId,
@@ -154,6 +226,19 @@ export function classifyToolExecution(
       mutating: false,
       skipRouterProvisioning: toolName === "mikrotik_list_routers",
       skipRouterMarker: true,
+    };
+  }
+
+  // Even though paging an existing file can be read-only, export normally writes
+  // and removes a router file (or overwrites keep_file). Classify conservatively.
+  if (toolName === "mikrotik_export_config") {
+    return {
+      routerId,
+      action: "export_config",
+      target: typeof args.menu_path === "string" ? args.menu_path : undefined,
+      mutating: true,
+      skipRouterProvisioning: false,
+      skipRouterMarker: false,
     };
   }
 
@@ -452,13 +537,20 @@ export class McpAuditLogger {
     this.failedCooldownUntil.delete(routerId);
   }
 
-  record(entry: McpAuditEntry): void {
-    this.memoryEntries.push(entry);
+  record(entry: McpAuditEntry): McpAuditEntry {
+    // Sanitize here, not just in the MCP wrapper: every caller and both stores
+    // must see the same safe entry, including metadata and echoed errors.
+    const safeEntry = {
+      ...(sanitizeAuditValue(entry) as McpAuditEntry),
+      // This trusted enum must remain queryable even if a body equals "error".
+      status: entry.status,
+    };
+    this.memoryEntries.push(safeEntry);
     if (this.memoryEntries.length > MAX_MEMORY_ENTRIES) {
       this.memoryEntries.splice(0, this.memoryEntries.length - MAX_MEMORY_ENTRIES);
     }
 
-    if (!this.auditLogPath) return;
+    if (!this.auditLogPath) return safeEntry;
 
     try {
       if (!this.dirEnsured) {
@@ -469,15 +561,16 @@ export class McpAuditLogger {
         this.dirEnsured = true;
       }
       this.rotateIfOversized(this.auditLogPath);
-      fs.appendFileSync(this.auditLogPath, `${JSON.stringify(entry)}\n`, {
+      fs.appendFileSync(this.auditLogPath, `${JSON.stringify(safeEntry)}\n`, {
         encoding: "utf8",
         mode: 0o600,
       });
     } catch (err) {
       console.error(
-        `[mikrotik-mcp-server] Failed to write audit log '${this.auditLogPath}': ${err instanceof Error ? err.message : String(err)}`
+        sanitizeAuditValue(`[mikrotik-mcp-server] Failed to write audit log '${this.auditLogPath}': ${err instanceof Error ? err.message : String(err)}`)
       );
     }
+    return safeEntry;
   }
 
   private rotateIfOversized(filePath: string): void {
@@ -580,7 +673,7 @@ export class McpAuditLogger {
       .catch((err) => {
         this.failedCooldownUntil.set(profile.id, Date.now() + FAILURE_COOLDOWN_MS);
         console.error(
-          `[mikrotik-mcp-server] Audit log setup skipped for '${profile.id}': ${err instanceof Error ? err.message : String(err)}`
+          sanitizeAuditValue(`[mikrotik-mcp-server] Audit log setup skipped for '${profile.id}': ${err instanceof Error ? err.message : String(err)}`)
         );
       })
       .finally(() => {
@@ -678,33 +771,60 @@ export class McpAuditLogger {
     const desiredRules = buildRouterMcpLoggingRules(username);
     const profile = manager.registry.resolve(routerId);
     const proto = manager.resolveProtocol(profile, "auto");
-    let addedRules = 0;
+    let changedRules = 0;
 
     for (const rule of desiredRules) {
-      const exists = rulesRes.items.some(
+      const ownedRules = rulesRes.items.filter(
         (existing) =>
           String(existing.action ?? "") === MCP_AUDIT_ACTION_NAME &&
           String(existing.topics ?? "") === rule.topics &&
           String(existing.comment ?? "").startsWith(MCP_AUDIT_COMMENT_PREFIX)
       );
-      if (exists) continue;
+      const params = { ...rule, disabled: "false" };
+      if (ownedRules.length > 0) {
+        for (const existing of ownedRules) {
+          if (
+            existing.regex === rule.regex &&
+            existing.comment === rule.comment &&
+            /^(?:false|no|0)$/i.test(String(existing.disabled ?? "false"))
+          ) continue;
+
+          const id = String(existing[".id"] ?? "");
+          if (!id) throw new Error("Owned MCP logging rule is missing .id");
+          if (proto === "rest") {
+            await manager.getRestClient(routerId).client.patch(
+              `system/logging/${encodeURIComponent(id)}`,
+              { regex: rule.regex, disabled: "false", comment: rule.comment }
+            );
+          } else {
+            await manager.runCommand({
+              routerId,
+              commandPath: "system/logging/set",
+              params: { numbers: id, regex: rule.regex, disabled: "false", comment: rule.comment },
+              protocol: "api",
+            });
+          }
+          changedRules++;
+        }
+        continue;
+      }
 
       if (proto === "rest") {
         await manager
           .getRestClient(routerId)
-          .client.put("system/logging", rule);
+          .client.put("system/logging", params);
       } else {
         await manager.runCommand({
           routerId,
           commandPath: "system/logging/add",
-          params: rule,
+          params,
           protocol: "api",
         });
       }
-      addedRules++;
+      changedRules++;
     }
 
-    if (createdAction || addedRules > 0) {
+    if (createdAction || changedRules > 0) {
       await manager
         .runCommand({
           routerId,
@@ -733,12 +853,14 @@ export class McpAuditLogger {
   ): Promise<void> {
     if (!this.routerLogMarkers) return;
 
+    // Markers deliberately contain metadata only, never full tool arguments.
+    const safe = sanitizeAuditValue(opts) as typeof opts;
     const parts = [
-      `[MCP] tool=${opts.tool}`,
-      `action=${opts.action}`,
-      ...(opts.target ? [`target=${opts.target}`] : []),
-      `status=${opts.status}`,
-      ...(opts.error ? [`err=${opts.error}`] : []),
+      `[MCP] tool=${safe.tool}`,
+      `action=${safe.action}`,
+      ...(safe.target ? [`target=${safe.target}`] : []),
+      `status=${safe.status}`,
+      ...(safe.error ? [`err=${safe.error}`] : []),
     ];
     let message = parts.join(" ").replace(/[\r\n]+/g, " ");
     if (message.length > 240) {

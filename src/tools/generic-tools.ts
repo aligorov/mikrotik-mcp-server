@@ -598,8 +598,8 @@ For multi-page exports, pass keep_file='mcp-export.rsc' on page 1 and read subse
       inputSchema: ExportConfigSchema,
       annotations: {
         readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: true,
+        destructiveHint: true,
+        idempotentHint: false,
         openWorldHint: true,
       },
     },

@@ -1,4 +1,4 @@
-import { afterEach, describe, it } from "node:test";
+import { afterEach, describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -6,10 +6,12 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import tls from "node:tls";
 import { RouterOsBinaryClient } from "../src/clients/binary-client.js";
 import { RouterOsRestClient, buildRestPath } from "../src/clients/rest-client.js";
 import { RouterManager, sortItemsByOrderBy } from "../src/clients/router-manager.js";
 import {
+  type DecodedSentence,
   SentenceStreamParser,
   encodeSentence,
 } from "../src/clients/binary-protocol.js";
@@ -30,6 +32,34 @@ function createTestProfile(
     password: "secret",
     ...overrides,
   });
+}
+
+function mockBinarySocket(t: TestContext) {
+  const socket = new net.Socket();
+  const parser = new SentenceStreamParser();
+  const received: DecodedSentence[] = [];
+  const waiters = new Map<string, (sentence: DecodedSentence) => void>();
+  t.mock.method(socket, "write", (data: Buffer, callback?: (err?: Error) => void) => {
+    for (const sentence of parser.push(data)) {
+      received.push(sentence);
+      waiters.get(sentence.words[0])?.(sentence);
+      waiters.delete(sentence.words[0]);
+    }
+    callback?.();
+    return true;
+  });
+  t.mock.method(socket, "end", () => { socket.destroy(); return socket; });
+  t.after(() => socket.destroy());
+  return {
+    socket,
+    received,
+    reply: (words: string[]) => socket.emit("data", encodeSentence(words)),
+    waitForCommand: (command: string) => new Promise<DecodedSentence>((resolve) => {
+      const existing = received.find((sentence) => sentence.words[0] === command);
+      if (existing) resolve(existing);
+      else waiters.set(command, resolve);
+    }),
+  };
 }
 
 describe("RouterOS Binary & REST clients, Config Registry, and Pagination helpers", () => {
@@ -183,6 +213,124 @@ describe("RouterOS Binary & REST clients, Config Registry, and Pagination helper
     assert.equal(streamRes.items.length, 2);
     assert.equal(streamRes.cancelled, true);
     assert.ok(receivedCommands.some((c) => c.command === "/cancel"));
+  });
+
+  it("RouterOsBinaryClient tags timeout cancellation separately and preserves concurrent responses", async (t) => {
+    const peer = mockBinarySocket(t);
+    t.mock.method(net, "createConnection", (_options: unknown, onConnect: () => void) => {
+      queueMicrotask(onConnect);
+      return peer.socket;
+    });
+    const profile = createTestProfile({ id: "cancel-test", host: "127.0.0.1" });
+    profile.api.tls = false;
+    const client = new RouterOsBinaryClient(profile);
+    closers.push(() => client.close());
+    const connecting = client.connect();
+    await peer.waitForCommand("/login");
+    peer.reply(["!done"]);
+    await connecting;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    const timedOut = assert.rejects(
+      client.execute({ command: "/blocked/print", timeoutMs: 100 }),
+      /timed out after 100ms/
+    );
+    const other = client.execute({ command: "/other/print", timeoutMs: 1000 });
+    const blockedCommand = await peer.waitForCommand("/blocked/print");
+    const otherCommand = await peer.waitForCommand("/other/print");
+    t.mock.timers.tick(100);
+    await timedOut;
+    const cancel = await peer.waitForCommand("/cancel");
+    peer.reply(["!done", "=ret=cancel-ack", ...(cancel.tag ? [`.tag=${cancel.tag}`] : [])]);
+    peer.reply(["!trap", "=category=2", "=message=interrupted", `.tag=${blockedCommand.tag}`]);
+    peer.reply(["!done", `.tag=${blockedCommand.tag}`]);
+    peer.reply(["!re", "=name=other-result", `.tag=${otherCommand.tag}`]);
+    peer.reply(["!done", "=ret=other-done", `.tag=${otherCommand.tag}`]);
+    assert.deepEqual(await other, {
+      items: [{ name: "other-result" }],
+      doneAttributes: { ret: "other-done" },
+      empty: false,
+    });
+    assert.equal(cancel.attributes.tag, blockedCommand.tag);
+    assert.ok(cancel.tag, "The cancellation acknowledgement needs its own .tag");
+    assert.notEqual(cancel.tag, blockedCommand.tag);
+    assert.notEqual(cancel.tag, otherCommand.tag);
+    t.mock.timers.tick(1000);
+    assert.equal(peer.received.filter((s) => s.words[0] === "/cancel").length, 1);
+  });
+
+  it("RouterOsBinaryClient defensively avoids sending a stale timeout cancel on a replacement socket", async (t) => {
+    const peer = mockBinarySocket(t);
+    const replacement = mockBinarySocket(t);
+    t.mock.method(net, "createConnection", (_options: unknown, onConnect: () => void) => {
+      queueMicrotask(onConnect);
+      return peer.socket;
+    });
+    const profile = createTestProfile({ id: "cancel-identity", host: "127.0.0.1" });
+    profile.api.tls = false;
+    const client = new RouterOsBinaryClient(profile);
+    closers.push(() => client.close());
+    const connecting = client.connect();
+    await peer.waitForCommand("/login");
+    peer.reply(["!done"]);
+    await connecting;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const timedOut = assert.rejects(
+      client.execute({ command: "/blocked/print", timeoutMs: 100 }),
+      /timed out/
+    );
+    await peer.waitForCommand("/blocked/print");
+    // Deliberately bypass disconnect cleanup; this tests defense in depth, not a reachable reconnect.
+    (client as unknown as { socket: net.Socket }).socket = replacement.socket;
+    t.mock.timers.tick(100);
+    await timedOut;
+    assert.equal(peer.received.some((s) => s.words[0] === "/cancel"), false);
+    assert.deepEqual(replacement.received, []);
+  });
+
+  it("RouterOsBinaryClient clears disconnected command timers and waits for reconnect authentication", async (t) => {
+    const first = mockBinarySocket(t);
+    const second = mockBinarySocket(t);
+    let connections = 0;
+    t.mock.method(net, "createConnection", (_options: unknown, onConnect: () => void) => {
+      queueMicrotask(onConnect);
+      return connections++ === 0 ? first.socket : second.socket;
+    });
+    const profile = createTestProfile({ id: "reconnect-auth", host: "127.0.0.1" });
+    profile.api.tls = false;
+    const client = new RouterOsBinaryClient(profile);
+    closers.push(() => client.close());
+    const connecting = client.connect();
+    await first.waitForCommand("/login");
+    first.reply(["!done"]);
+    await connecting;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    const disconnected = assert.rejects(
+      client.execute({ command: "/blocked/print", timeoutMs: 100 }),
+      /closed unexpectedly/
+    );
+    await first.waitForCommand("/blocked/print");
+    first.socket.emit("close");
+    await disconnected;
+    assert.equal(client.isConnected(), false);
+
+    const denied = assert.rejects(
+      client.execute({ command: "/must-not-run/print" }),
+      /invalid user name or password/
+    );
+    await second.waitForCommand("/login");
+    // Past the old execute deadline, while the new login is still pending.
+    t.mock.timers.tick(200);
+    await Promise.resolve();
+    assert.equal(client.isConnected(), false);
+    assert.deepEqual(first.received.map((s) => s.words[0]), ["/login", "/blocked/print"]);
+    assert.deepEqual(second.received.map((s) => s.words[0]), ["/login"]);
+    second.reply(["!trap", "=message=invalid user name or password"]);
+    second.reply(["!done"]);
+    await denied;
+    assert.equal(client.isConnected(), false);
+    assert.deepEqual(second.received.map((s) => s.words[0]), ["/login"]);
   });
 
   it("RouterOsBinaryClient supports legacy MD5 challenge-response (=ret=) fallback", async () => {
@@ -424,6 +572,124 @@ describe("RouterOS Binary & REST clients, Config Registry, and Pagination helper
     assert.equal(parsed.has_more, true);
     assert.ok(parsed.count > 0 && parsed.count < 40);
     assert.equal(parsed.next_offset, parsed.count);
+  });
+
+  it("RouterOsRestClient reserves released slots for FIFO waiters rather than new arrivals", async () => {
+    const client = new RouterOsRestClient(createTestProfile({ id: "rest-fifo", host: "127.0.0.1" }));
+    closers.push(async () => client.close());
+    // Exercise the semaphore directly: the HTTP agent's own socket cap can mask barging.
+    const slots = client as unknown as {
+      withSlot: (fn: () => Promise<void>) => Promise<void>;
+      activeRequests: number;
+    };
+    const started: number[] = [];
+    const releases = new Map<number, () => void>();
+    const failure = new Error("synthetic request failure");
+    let running = 0;
+    let peak = 0;
+    const start = (id: number) => slots.withSlot(() => {
+      started.push(id);
+      peak = Math.max(peak, ++running);
+      return new Promise<void>((resolve, reject) => {
+        releases.set(id, () => {
+          releases.delete(id);
+          running--;
+          if (id === 3) reject(failure);
+          else resolve();
+        });
+      });
+    }).catch((err: unknown) => err);
+    const tasks = [0, 1, 2, 3, 4].map(start);
+    assert.deepEqual(started, [0, 1, 2]);
+
+    releases.get(0)!();
+    // This arrival runs after release, but before the awakened waiter's continuation.
+    queueMicrotask(() => tasks.push(start(5)));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const afterHandoff = [...started];
+    const reserved = slots.activeRequests;
+
+    // Drain successes and a queued failure, including any waiter awakened by that failure.
+    while (releases.size > 0) {
+      for (const release of [...releases.values()]) release();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    const outcomes = await Promise.all(tasks);
+    assert.deepEqual(afterHandoff, [0, 1, 2, 3]);
+    assert.equal(reserved, 3);
+    assert.equal(peak, 3);
+    assert.deepEqual(started, [0, 1, 2, 3, 4, 5]);
+    assert.equal(outcomes[3], failure);
+    assert.equal(slots.activeRequests, 0);
+  });
+
+  it("TLS clients fail closed on missing or unreadable configured CA files without leaking paths", async (t) => {
+    const secret = "ca-test-secret";
+    const missingPath = path.join(os.tmpdir(), `${secret}-${crypto.randomUUID()}.pem`);
+    // No network access is allowed even if a regression silently drops the CA.
+    const dial = t.mock.method(tls, "connect", () => { throw new Error("Unexpected TLS dial"); });
+    for (const caCertPath of [missingPath, os.tmpdir()]) {
+      for (const tlsVerify of [true, false]) {
+        const profile = createTestProfile({
+          id: "ca-failure",
+          host: "127.0.0.1",
+          password: secret,
+          rest: { enabled: true, protocol: "https", basePath: "/rest", tlsVerify, caCertPath, timeoutMs: 5000 },
+          api: { enabled: true, tls: true, tlsVerify, caCertPath, timeoutMs: 5000 },
+        });
+        const checkError = (protocol: "rest" | "api") => (err: unknown) => {
+          assert.ok(err instanceof MikroTikError);
+          assert.equal(err.protocol, protocol);
+          assert.match(err.message, /CA certificate/i);
+          assert.equal(err.cause, undefined);
+          const output = err.toActionableString() + JSON.stringify(err);
+          assert.equal(output.includes(secret), false);
+          assert.equal(output.includes(caCertPath), false);
+          return true;
+        };
+        assert.throws(() => new RouterOsRestClient(profile), checkError("rest"));
+        const binary = new RouterOsBinaryClient(profile);
+        closers.push(() => binary.close());
+        await assert.rejects(() => binary.connect(), checkError("api"));
+        assert.equal(binary.isConnected(), false);
+      }
+    }
+    assert.equal(dial.mock.callCount(), 0);
+  });
+
+  it("clients preserve default trust when CA is omitted and ignore CA paths on plaintext transports", async (t) => {
+    const profile = createTestProfile({ id: "ca-optional", host: "127.0.0.1" });
+    const rest = new RouterOsRestClient(profile);
+    closers.push(async () => rest.close());
+    const agent = (rest as unknown as { httpsAgent: { options: tls.ConnectionOptions } }).httpsAgent;
+    assert.equal(agent.options.ca, undefined);
+    assert.equal(agent.options.rejectUnauthorized, true);
+
+    const stopBeforeNetwork = new Error("test stops before network access");
+    const tlsDial = t.mock.method(tls, "connect", (options: tls.ConnectionOptions) => {
+      assert.equal(options.ca, undefined);
+      assert.equal(options.rejectUnauthorized, true);
+      throw stopBeforeNetwork;
+    });
+    const binary = new RouterOsBinaryClient(profile);
+    closers.push(() => binary.close());
+    await assert.rejects(() => binary.connect(), (err) => err === stopBeforeNetwork);
+    assert.equal(tlsDial.mock.callCount(), 1);
+
+    const missingPath = path.join(os.tmpdir(), `missing-${crypto.randomUUID()}.pem`);
+    const plainProfile = createTestProfile({
+      ...profile,
+      rest: { ...profile.rest, protocol: "http", caCertPath: missingPath },
+      api: { ...profile.api, tls: false, caCertPath: missingPath },
+    });
+    const plainRest = new RouterOsRestClient(plainProfile);
+    closers.push(async () => plainRest.close());
+    const tcpDial = t.mock.method(net, "createConnection", () => { throw stopBeforeNetwork; });
+    const plainBinary = new RouterOsBinaryClient(plainProfile);
+    closers.push(() => plainBinary.close());
+    await assert.rejects(() => plainBinary.connect(), (err) => err === stopBeforeNetwork);
+    assert.equal(tcpDial.mock.callCount(), 1);
+    assert.equal(tlsDial.mock.callCount(), 1);
   });
 
   it("RouterOsRestClient caps concurrent requests and retries transient ECONNRESET on GET", async () => {

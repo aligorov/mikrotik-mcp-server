@@ -114,10 +114,18 @@ export class RouterOsRestClient {
     this.baseUrl = `${rest.protocol}://${profile.host}${portSuffix}`;
 
     if (rest.protocol === "https") {
-      const ca =
-        rest.caCertPath && fs.existsSync(rest.caCertPath)
-          ? fs.readFileSync(rest.caCertPath)
-          : undefined;
+      let ca: Buffer | undefined;
+      if (rest.caCertPath !== undefined) {
+        try {
+          ca = fs.readFileSync(rest.caCertPath);
+        } catch {
+          throw new MikroTikError("Unable to read configured REST CA certificate.", {
+            routerId: profile.id,
+            protocol: "rest",
+            hint: "Check rest.caCertPath points to a readable CA certificate file.",
+          });
+        }
+      }
       this.httpsAgent = new https.Agent({
         rejectUnauthorized: rest.tlsVerify,
         ca,
@@ -159,14 +167,16 @@ export class RouterOsRestClient {
       await new Promise<void>((resolve) => {
         this.waitQueue.push(resolve);
       });
+    } else {
+      this.activeRequests++;
     }
-    this.activeRequests++;
     try {
       return await fn();
     } finally {
-      this.activeRequests--;
       const next = this.waitQueue.shift();
+      // Transfer the reserved slot directly; new arrivals must not overtake a waiter.
       if (next) next();
+      else this.activeRequests--;
     }
   }
 

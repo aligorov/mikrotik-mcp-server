@@ -112,10 +112,18 @@ export class RouterOsBinaryClient {
 
       let socket: net.Socket | tls.TLSSocket;
       if (api.tls) {
-        const ca =
-          api.caCertPath && fs.existsSync(api.caCertPath)
-            ? fs.readFileSync(api.caCertPath)
-            : undefined;
+        let ca: Buffer | undefined;
+        if (api.caCertPath !== undefined) {
+          try {
+            ca = fs.readFileSync(api.caCertPath);
+          } catch {
+            throw new MikroTikError("Unable to read configured Binary API CA certificate.", {
+              routerId: this.profile.id,
+              protocol: "api",
+              hint: "Check api.caCertPath points to a readable CA certificate file.",
+            });
+          }
+        }
         socket = tls.connect(
           {
             host: this.profile.host,
@@ -377,9 +385,10 @@ export class RouterOsBinaryClient {
         if (finished) return;
         finished = true;
         this.pendingByTag.delete(tag);
-        // Best effort /cancel on timeout
-        if (this.socket && !this.socket.destroyed) {
-          this.socket.write(encodeSentence(["/cancel", `=tag=${tag}`]));
+        // Best effort /cancel only on the command's socket, with an isolated acknowledgement tag.
+        if (this.socket === socket && !socket.destroyed) {
+          const cancelTag = this.nextTag();
+          socket.write(encodeSentence(["/cancel", `=tag=${tag}`, `.tag=${cancelTag}`]));
         }
         reject(
           new MikroTikError(

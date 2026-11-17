@@ -49,9 +49,10 @@ Copy `.env.example` to `.env` (or pass environment variables / CLI flags):
 - `--stdio` / `MCP_TRANSPORT=stdio` for local stdio MCP hosts
 - **HTTP Security**:
   - `MCP_BEARER_TOKEN` or comma-separated `MCP_BEARER_TOKENS` (required in HTTP mode unless `MCP_ALLOW_INSECURE_NO_AUTH=true`)
-  - `MCP_ALLOWED_HOSTS` (portless hostnames for Host header validation)
+  - `MCP_ALLOWED_HOSTS` (comma-separated, portless hostnames/IPs for Host validation). Defaults to loopback hosts plus a concrete bind address; binding `0.0.0.0`/`::` does **not** disable validation. For Docker or a reverse proxy, set e.g. `MCP_ALLOWED_HOSTS=mcp.example.com,127.0.0.1` (keep `127.0.0.1` for the container healthcheck).
   - `MCP_ALLOWED_ORIGINS` (allowed browser `Origin` headers)
-  - `MCP_SESSION_MODE=stateful|stateless`, `MCP_JSON_RESPONSE=true|false`
+  - `MCP_SESSION_MODE=stateful|stateless`, `MCP_JSON_RESPONSE=true|false`. Stateful sessions belong to their initializing token; stateless mode admits at most 100 active requests (excess requests receive HTTP 503). All configured tokens still have the same router-admin privileges.
+  - The gateway serves plain HTTP: use an HTTPS reverse proxy for remote connections; Bearer authentication alone does not encrypt traffic.
 - **MCP Audit Logging** (enabled by default in the container image):
   - `MCP_AUDIT_LOG_PATH` (default `/app/data/mcp-audit.jsonl` in container): rotated structured JSONL audit trail with redacted credentials
   - `MIKROTIK_ROUTER_AUDIT_LOG=true`: idempotently provisions a dedicated `mcpdisk` target (`/system/logging/action` on mounted non-NAND disk when present, e.g. `file--volume/mcpaudit`) and `[MCP-LOG]` rules (`/system/logging` capturing config changes by the MCP user, warnings, and errors while excluding `!account` login noise)
@@ -88,6 +89,10 @@ routers:
 Alternatives:
 - `MIKROTIK_ROUTERS_JSON`: inline JSON array of router profiles or `{ defaultRouter, routers: { ... } }` map.
 - Single-router quick fallback: `MIKROTIK_HOST`, `MIKROTIK_USERNAME`, `MIKROTIK_PASSWORD`, `MIKROTIK_TLS_VERIFY`, `MIKROTIK_REST_PROTOCOL`, `MIKROTIK_API_TLS`, etc.
+
+### Container permissions
+
+The image runs as UID/GID `10001:10001`, not root. `/app/data` must be writable by this user (audit log and generated Bearer token); mounted CA/config files must be readable. Inventory persistence additionally requires write access to the chosen config file. Existing root-owned bind mounts need an operator-approved ownership/ACL migration before upgrading; the entrypoint does not recursively change ownership. Fresh image directories are prepared at build time.
 
 ### Start Server
 
