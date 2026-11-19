@@ -22,7 +22,7 @@ import {
   interpolateEnvPlaceholders,
   loadGatewayRuntimeConfig,
 } from "../src/config/loader.js";
-import { buildPaginatedResult, buildUrlPathWithId } from "../src/tools/helpers.js";
+import { buildPaginatedResult, buildSingleResult, buildUrlPathWithId } from "../src/tools/helpers.js";
 
 function createTestProfile(
   overrides: Partial<RouterProfile> & { id: string; host: string }
@@ -572,6 +572,24 @@ describe("RouterOS Binary & REST clients, Config Registry, and Pagination helper
     assert.equal(parsed.has_more, true);
     assert.ok(parsed.count > 0 && parsed.count < 40);
     assert.equal(parsed.next_offset, parsed.count);
+  });
+
+  it("buildSingleResult gracefully truncates oversized single outputs without error", () => {
+    const hugeText = "A".repeat(50000);
+    const res = buildSingleResult({
+      title: "Huge Command",
+      router: "r1",
+      protocol: "rest",
+      data: hugeText,
+      responseFormat: "markdown",
+      maxBytes: 1000,
+    });
+
+    assert.equal(res.isError, undefined);
+    assert.ok(res.content[0]);
+    const text = (res.content[0] as { text: string }).text;
+    assert.ok(text.includes("[OUTPUT TRUNCATED:"));
+    assert.ok(Buffer.byteLength(text, "utf8") <= 1000);
   });
 
   it("RouterOsRestClient reserves released slots for FIFO waiters rather than new arrivals", async () => {

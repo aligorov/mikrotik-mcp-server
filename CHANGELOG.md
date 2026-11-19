@@ -2,7 +2,24 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
-## [1.1.3] - 2026-11-17
+## [1.2.0] - 2026-11-20
+
+### Added
+- **Native RouterOS 7.18+ Safe Mode Controller (`mikrotik_safe_mode`)**:
+  - Implements native `/safe-mode` commands (`status`, `take on-error=unroll`, `release`, `unroll`) via both REST and Binary API without relying on shell hacks or temporary schedulers.
+- **Transactional Safe Mode in `mikrotik_execute_script`**:
+  - Added `safe_mode: true` parameter to wrap inline script execution in native RouterOS 7.18+ `:onerror` + `/safe-mode/take on-error=unroll ... /safe-mode/release` with automatic `/safe-mode/unroll` on any script failure.
+- **Dedicated QoS & Queues Tool (`mikrotik_manage_queues`)**:
+  - Inspect and configure RouterOS 7.24+ QoS: `/queue/type` (CAKE parameters: `cake-bandwidth`, `cake-diffserv`, `cake-flowmode`, `cake-nat`, `cake-rtt`, `cake-ack-filter`, plus PCQ, FQ-CoDel, RED, PFIFO), `/queue/tree` (HTB), `/queue/simple`, and `/queue/interface`.
+- **Extended Netwatch 2.0 Controls (`mikrotik_diagnostics`)**:
+  - Added `netwatch_set`, `netwatch_enable`, and `netwatch_disable` actions with full property update support.
+- **Storage Health & NAND Flash Wear Monitoring in `mikrotik_router_snapshot`**:
+  - Expanded `/system/resource` queries to include `free-hdd-space`, `total-hdd-space`, `write-sect-since-reboot`, `write-sect-total`, and `bad-blocks`.
+  - Added automated `storage_health` calculation and critical warnings for low disk space (<15%), NAND sector write wear, or bad blocks.
+- **Graceful Truncation for Responses >32KB**:
+  - Replaced hard `throw Error` on responses exceeding `MAX_RESPONSE_BYTES` with a clean UTF-8 bounded cut and informative truncation notice, keeping LLM reasoning loops uninterrupted.
+- **Router Parameter Tolerance**:
+  - Added support for `router_id` and `routerId` aliases across key tool schemas.
 
 ### Added
 - Dynamic MCP server `instructions` (`buildServerInstructions`) guiding clients immediately when `0` routers are configured or summarizing active routers and safety workflow.

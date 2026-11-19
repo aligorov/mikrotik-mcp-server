@@ -11,6 +11,8 @@ import {
   ProtocolSchema,
   ResponseFormatSchema,
   RouterParamSchema,
+  RouterParamShape,
+  resolveRouterParam,
   buildPaginatedResult,
   buildSingleResult,
   buildUrlPathWithId,
@@ -420,7 +422,7 @@ Useful when REST (www/www-ssl) is disabled or for commands that require Binary A
 
   const ExecuteScriptSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       mode: z
         .enum(["inline", "saved_script"])
         .default("inline")
@@ -429,6 +431,10 @@ Useful when REST (www/www-ssl) is disabled or for commands that require Binary A
         .string()
         .min(1)
         .describe("RouterOS script text (for 'inline') or script name / .id (for 'saved_script')"),
+      safe_mode: z
+        .boolean()
+        .default(false)
+        .describe("When true: wraps inline execution in RouterOS 7.18+ /safe-mode (/safe-mode/take on-error=unroll ... /safe-mode/release) with automatic unroll on failure"),
       as_string: z
         .boolean()
         .default(true)
@@ -448,7 +454,8 @@ Useful when REST (www/www-ssl) is disabled or for commands that require Binary A
       title: "Execute RouterOS Script",
       description: `Run inline RouterOS scripting commands via /execute or trigger a saved script under /system/script.
 
-Set as_string=false for long-running scripts (>60s) to run asynchronously without hitting the REST 60s ceiling.`,
+Set as_string=false for long-running scripts (>60s) to run asynchronously without hitting the REST 60s ceiling.
+Set safe_mode=true to wrap inline script execution in native RouterOS 7.18+ /safe-mode with automatic rollback on error.`,
       inputSchema: ExecuteScriptSchema,
       annotations: {
         readOnlyHint: false,
@@ -459,8 +466,9 @@ Set as_string=false for long-running scripts (>60s) to run asynchronously withou
     },
     async (args) =>
       runToolSafely(async () => {
+        const targetRouter = resolveRouterParam(args);
         if (args.mode === "saved_script") {
-          const profile = manager.registry.resolve(args.router);
+          const profile = manager.registry.resolve(targetRouter);
           const proto = manager.resolveProtocol(profile, args.protocol);
           // Resolve .id from script name (or use explicit .id) so both REST and Binary API target reliably
           let scriptTarget = args.script.trim();
@@ -499,8 +507,13 @@ Set as_string=false for long-running scripts (>60s) to run asynchronously withou
           });
         }
 
+        let finalScript = args.script;
+        if (args.safe_mode) {
+          finalScript = `:onerror safeErr in={\n  /safe-mode/take on-error=unroll\n  ${args.script}\n  /safe-mode/release\n} do={\n  /safe-mode/unroll\n  :error ("Execution failed and safe-mode was unrolled: " . $safeErr)\n}`;
+        }
+
         const params: Record<string, unknown> = {
-          script: args.script,
+          script: finalScript,
         };
         if (args.as_string) {
           params["as-string"] = "";
@@ -514,7 +527,7 @@ Set as_string=false for long-running scripts (>60s) to run asynchronously withou
         }
 
         const res = await manager.runCommand({
-          routerId: args.router,
+          routerId: targetRouter,
           commandPath: "execute",
           params,
           protocol: args.protocol,
@@ -540,6 +553,104 @@ Set as_string=false for long-running scripts (>60s) to run asynchronously withou
           router: res.routerId,
           protocol: res.protocol,
           data: res.data,
+          responseFormat: args.response_format,
+        });
+      })
+  );
+
+  const SafeModeSchema = z
+    .object({
+      ...RouterParamShape,
+      action: z
+        .enum(["status", "take", "release", "unroll"])
+        .default("status")
+        .describe("Safe mode operation: 'status' (view session), 'take' (enter safe mode with on-error=unroll), 'release' (commit changes), 'unroll' (revert changes)"),
+      on_error: z
+        .enum(["unroll", "abort", "ask", "release"])
+        .default("unroll")
+        .describe("Behavior if error occurs while in safe mode (for 'take', default 'unroll')"),
+      protocol: ProtocolSchema,
+      response_format: ResponseFormatSchema,
+    })
+    .strict();
+
+  server.registerTool(
+    "mikrotik_safe_mode",
+    {
+      title: "RouterOS 7.18+ Safe Mode Controller",
+      description: `Inspect or control RouterOS 7.18+ native Safe Mode (/safe-mode).
+Take safe mode sessions before making risky network or firewall changes; release to commit or unroll to revert all changes immediately.`,
+      inputSchema: SafeModeSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      runToolSafely(async () => {
+        const targetRouter = resolveRouterParam(args);
+        const profile = manager.registry.resolve(targetRouter);
+        const proto = manager.resolveProtocol(profile, args.protocol);
+
+        if (args.action === "status") {
+          const res = await manager.runCommand({
+            routerId: profile.id,
+            commandPath: "safe-mode/print",
+            protocol: proto,
+          });
+          return buildSingleResult({
+            title: `Safe Mode Status (${profile.id})`,
+            router: profile.id,
+            protocol: proto,
+            data: res.data,
+            responseFormat: args.response_format,
+          });
+        }
+
+        if (args.action === "take") {
+          const res = await manager.runCommand({
+            routerId: profile.id,
+            commandPath: "safe-mode/take",
+            params: { "on-error": args.on_error },
+            protocol: proto,
+          });
+          return buildSingleResult({
+            title: `Take Safe Mode (${profile.id})`,
+            router: profile.id,
+            protocol: proto,
+            data: { taken: true, "on-error": args.on_error, response: res.data },
+            responseFormat: args.response_format,
+          });
+        }
+
+        if (args.action === "release") {
+          const res = await manager.runCommand({
+            routerId: profile.id,
+            commandPath: "safe-mode/release",
+            protocol: proto,
+          });
+          return buildSingleResult({
+            title: `Release Safe Mode (${profile.id})`,
+            router: profile.id,
+            protocol: proto,
+            data: { released: true, response: res.data },
+            responseFormat: args.response_format,
+          });
+        }
+
+        // unroll
+        const res = await manager.runCommand({
+          routerId: profile.id,
+          commandPath: "safe-mode/unroll",
+          protocol: proto,
+        });
+        return buildSingleResult({
+          title: `Unroll Safe Mode (${profile.id})`,
+          router: profile.id,
+          protocol: proto,
+          data: { unrolled: true, response: res.data },
           responseFormat: args.response_format,
         });
       })

@@ -323,7 +323,10 @@ export function registerDiagnosticTools(
           "neighbors",
           "netwatch_list",
           "netwatch_add",
+          "netwatch_set",
           "netwatch_remove",
+          "netwatch_enable",
+          "netwatch_disable",
           "dns_lookup",
           "ip_scan",
           "mac_scan",
@@ -411,6 +414,25 @@ export function registerDiagnosticTools(
               responseFormat: args.response_format,
             });
           }
+          case "netwatch_set": {
+            if (!args.target) throw new Error("'target' (.id) is required for netwatch_set.");
+            const res = await manager.runCommand({
+              routerId: args.router,
+              commandPath: "tool/netwatch/set",
+              params: {
+                numbers: args.target,
+                ...(args.params ?? {}),
+              },
+              protocol: args.protocol,
+            });
+            return buildSingleResult({
+              title: `Updated Netwatch Probe ${args.target}`,
+              router: res.routerId,
+              protocol: res.protocol,
+              data: res.data,
+              responseFormat: args.response_format,
+            });
+          }
           case "netwatch_remove": {
             if (!args.target) throw new Error("'target' (.id) is required for netwatch_remove.");
             const res = await manager.runCommand({
@@ -421,6 +443,38 @@ export function registerDiagnosticTools(
             });
             return buildSingleResult({
               title: `Removed Netwatch Probe ${args.target}`,
+              router: res.routerId,
+              protocol: res.protocol,
+              data: res.data,
+              responseFormat: args.response_format,
+            });
+          }
+          case "netwatch_enable": {
+            if (!args.target) throw new Error("'target' (.id) is required for netwatch_enable.");
+            const res = await manager.runCommand({
+              routerId: args.router,
+              commandPath: "tool/netwatch/enable",
+              params: { numbers: args.target },
+              protocol: args.protocol,
+            });
+            return buildSingleResult({
+              title: `Enabled Netwatch Probe ${args.target}`,
+              router: res.routerId,
+              protocol: res.protocol,
+              data: res.data,
+              responseFormat: args.response_format,
+            });
+          }
+          case "netwatch_disable": {
+            if (!args.target) throw new Error("'target' (.id) is required for netwatch_disable.");
+            const res = await manager.runCommand({
+              routerId: args.router,
+              commandPath: "tool/netwatch/disable",
+              params: { numbers: args.target },
+              protocol: args.protocol,
+            });
+            return buildSingleResult({
+              title: `Disabled Netwatch Probe ${args.target}`,
               router: res.routerId,
               protocol: res.protocol,
               data: res.data,

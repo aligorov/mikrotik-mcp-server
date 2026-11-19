@@ -1,6 +1,6 @@
 # MikroTik MCP Tools Reference
 
-The `mikrotik-mcp-gateway` exposes 35 tools across network management, security, and diagnostics:
+The `mikrotik-mcp-gateway` exposes 37 tools across network management, security, and diagnostics:
 
 ## Diagnostics & Telemetry
 - `mikrotik_ping`: ICMP latency and loss testing.
@@ -10,7 +10,8 @@ The `mikrotik-mcp-gateway` exposes 35 tools across network management, security,
 - `mikrotik_diagnostics`: High-level system health and CPU load.
 
 ## Architecture & Fleet Management
-- `mikrotik_router_snapshot`: Full configuration snapshot of interfaces, routes, firewall, and services.
+- `mikrotik_safe_mode`: RouterOS 7.18+ native Safe Mode controller (`status`, `take`, `release`, `unroll`).
+- `mikrotik_router_snapshot`: Full configuration snapshot of interfaces, storage health & NAND wear, routes, firewall, and services.
 - `mikrotik_fleet_overview`: High-level inventory status across multiple routers.
 - `mikrotik_compare_routers`: Detect configuration drift, VRRP parity, and firewall differences.
 - `mikrotik_validate_script`: Pre-flight `/console/inspect` syntax validator.
@@ -26,5 +27,6 @@ The `mikrotik-mcp-gateway` exposes 35 tools across network management, security,
 - `mikrotik_manage_interface`: Configure Ethernet, Bridge, VLAN, VRRP, bonding.
 - `mikrotik_manage_ip`: IP address, pool, and ARP management.
 - `mikrotik_manage_routing`: Routing tables, static routes, OSPF, and BGP sessions.
+- `mikrotik_manage_queues`: QoS, CAKE, PCQ, and HTB queue trees.
 - `mikrotik_manage_wireguard`: WireGuard peers, keys, and listening ports.
 - `mikrotik_manage_wifi`: Wi-Fi interfaces, CAPsMAN, and access points.

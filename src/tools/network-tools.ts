@@ -10,6 +10,8 @@ import {
   ProtocolSchema,
   ResponseFormatSchema,
   RouterParamSchema,
+  RouterParamShape,
+  resolveRouterParam,
   buildPaginatedResult,
   buildSingleResult,
   executeCrudAction,
@@ -487,6 +489,75 @@ export function registerNetworkTools(
           menuPath: meta.menu,
           singleton: meta.singleton,
           titlePrefix: `DHCP/DNS (${args.target})`,
+          action: args.action,
+          id: args.id,
+          params: args.params,
+          filterParams: args.filter,
+          proplist: args.proplist,
+          orderBy: args.order_by,
+          protocol: args.protocol,
+          limit: args.limit,
+          offset: args.offset,
+          responseFormat: args.response_format,
+        });
+      })
+  );
+
+  const ManageQueuesSchema = z
+    .object({
+      ...RouterParamShape,
+      target: z
+        .enum(["queue_type", "queue_tree", "queue_simple", "queue_interface"])
+        .describe(
+          "Queue subsystem menu: 'queue_type' (/queue/type - cake/pcq/fq-codel/red/pfifo), 'queue_tree' (/queue/tree - HTB parent/limit/priority), 'queue_simple' (/queue/simple - target/max-limit), 'queue_interface' (/queue/interface)"
+        ),
+      action: z
+        .enum(["list", "add", "set", "remove", "enable", "disable"])
+        .describe("CRUD action to perform"),
+      id: z.string().optional().describe("Item .id or name"),
+      params: AnyParamsRecordSchema.describe(
+        "Queue parameters (for queue_type: kind, cake-*, pcq-*, etc.; for tree/simple: name, parent, max-limit, limit-at, queue, packet-mark, priority)"
+      ),
+      filter: FilterRecordSchema.describe("Exact key=value filters for list"),
+      proplist: ProplistParamSchema,
+      order_by: OrderByParamSchema,
+      protocol: ProtocolSchema,
+      ...PaginationShape,
+      response_format: ResponseFormatSchema,
+    })
+    .strict();
+
+  server.registerTool(
+    "mikrotik_manage_queues",
+    {
+      title: "Manage RouterOS 7 Queues, CAKE, PCQ & HTB Trees",
+      description: `Inspect and configure RouterOS 7.24+ Quality of Service (QoS):
+  - Queue Types (/queue/type): kind=cake (flowmode, diffserv, nat, ack-filter), pcq, fq-codel, red, pfifo.
+  - Queue Trees (/queue/tree): hierarchical HTB token bucket shaping on interfaces or global.
+  - Simple Queues (/queue/simple): per-target bandwidth limits and burst.
+  - Interface Queues (/queue/interface): assign queue types directly to hardware interfaces.`,
+      inputSchema: ManageQueuesSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      runToolSafely(async () => {
+        const targetRouter = resolveRouterParam(args);
+        const menuMap: Record<string, string> = {
+          queue_type: "queue/type",
+          queue_tree: "queue/tree",
+          queue_simple: "queue/simple",
+          queue_interface: "queue/interface",
+        };
+
+        return executeCrudAction(manager, {
+          routerId: targetRouter,
+          menuPath: menuMap[args.target],
+          titlePrefix: `Manage ${args.target}`,
           action: args.action,
           id: args.id,
           params: args.params,

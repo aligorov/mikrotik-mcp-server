@@ -23,6 +23,20 @@ export const RouterParamSchema = z
   .optional()
   .describe("Target router profile ID (omit to use default router; see mikrotik_list_routers)");
 
+export const RouterParamShape = {
+  router: RouterParamSchema,
+  router_id: RouterParamSchema.describe("Alias for 'router'"),
+  routerId: RouterParamSchema.describe("Alias for 'router'"),
+};
+
+export function resolveRouterParam(args: {
+  router?: string;
+  router_id?: string;
+  routerId?: string;
+}): string | undefined {
+  return args.router ?? args.router_id ?? args.routerId;
+}
+
 export const ProplistParamSchema = z
   .union([z.array(z.string().min(1)).max(100), z.string().min(1)])
   .optional()
@@ -288,10 +302,18 @@ export function buildSingleResult(opts: {
   }
 
   if (utf8Bytes(text) > maxBytes) {
-    return toolErrorResult(
-      `Error: Response for '${opts.title}' (${utf8Bytes(text)} bytes) exceeds the ${maxBytes}-byte limit. ` +
-        `Narrow your query using 'proplist' or pagination.`
-    );
+    const totalBytes = utf8Bytes(text);
+    const notice = `\n\n> [OUTPUT TRUNCATED: Response (${totalBytes} bytes) exceeded ${maxBytes}-byte budget. Truncated to fit LLM context. Use 'proplist', offset/limit pagination, or narrower command.]`;
+    const noticeBytes = utf8Bytes(notice);
+    const targetBytes = Math.max(0, maxBytes - noticeBytes);
+
+    const buf = Buffer.from(text, "utf8");
+    let safeEnd = targetBytes;
+    while (safeEnd > 0 && (buf[safeEnd] & 0xc0) === 0x80) {
+      safeEnd--;
+    }
+    const truncated = buf.subarray(0, safeEnd).toString("utf8");
+    return toolTextResult(truncated + notice);
   }
 
   return toolTextResult(text);

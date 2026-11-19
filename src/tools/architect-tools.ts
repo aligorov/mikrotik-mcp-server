@@ -115,7 +115,20 @@ routing policies, scripts, or router-to-router links:
             manager,
             profile.id,
             "system/resource",
-            ["version", "board-name", "architecture-name", "uptime", "cpu-load", "free-memory", "total-memory"],
+            [
+              "version",
+              "board-name",
+              "architecture-name",
+              "uptime",
+              "cpu-load",
+              "free-memory",
+              "total-memory",
+              "free-hdd-space",
+              "total-hdd-space",
+              "write-sect-since-reboot",
+              "write-sect-total",
+              "bad-blocks",
+            ],
             proto
           ),
           safeSectionQuery(
@@ -192,9 +205,42 @@ routing policies, scripts, or router-to-router links:
             : Promise.resolve([]),
         ]);
 
+        const resObj = (Array.isArray(resource) ? resource[0] : resource) as Record<string, unknown> | undefined;
+        let storageHealth: Record<string, unknown> | undefined;
+        if (resObj && resObj["free-hdd-space"] !== undefined && resObj["total-hdd-space"] !== undefined) {
+          const freeBytes = Number(resObj["free-hdd-space"]);
+          const totalBytes = Number(resObj["total-hdd-space"]);
+          const freeMb = Number((freeBytes / (1024 * 1024)).toFixed(1));
+          const totalMb = Number((totalBytes / (1024 * 1024)).toFixed(1));
+          const percentFree = totalBytes > 0 ? Number(((freeBytes / totalBytes) * 100).toFixed(1)) : 0;
+          const badBlocks = Number(resObj["bad-blocks"] ?? 0);
+          const writeSectTotal = Number(resObj["write-sect-total"] ?? 0);
+
+          const warnings: string[] = [];
+          if (percentFree < 15) {
+            warnings.push(`Low internal storage: ${percentFree}% (${freeMb} MB free of ${totalMb} MB).`);
+          }
+          if (badBlocks > 0) {
+            warnings.push(`Detected ${badBlocks}% bad blocks on NAND flash.`);
+          }
+          if (writeSectTotal > 10000000) {
+            warnings.push(`High NAND sector write count (${writeSectTotal}). Ensure container data is mounted on external storage.`);
+          }
+
+          storageHealth = {
+            free_hdd_mb: freeMb,
+            total_hdd_mb: totalMb,
+            percent_free: percentFree,
+            write_sect_total: writeSectTotal,
+            bad_blocks: badBlocks,
+            warnings: warnings.length > 0 ? warnings : undefined,
+          };
+        }
+
         const snapshot: Record<string, unknown> = {
           identity: Array.isArray(identity) ? identity[0] : identity,
-          resource: Array.isArray(resource) ? resource[0] : resource,
+          resource: resObj,
+          storage_health: storageHealth,
           interfaces,
           ip_addresses: ipAddresses,
           ipv6_addresses: ipv6Addresses,

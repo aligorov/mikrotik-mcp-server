@@ -143,23 +143,24 @@ node dist/index.js --stdio --config ./routers.yaml
 
 ## Capabilities Overview
 
-### 35 MCP Tools
+### 37 MCP Tools
 - **Gateway & Multi-Router Profiles**: `mikrotik_list_routers`, `mikrotik_test_connection`, `mikrotik_manage_router_profile`
-- **Architecture, HA Clustering, Scripting & Logs**:
-  - `mikrotik_router_snapshot` — compact full-config & state loader (system, interfaces, VLANs/bridges, IPs, routes/BGP/OSPF, firewall, NAT, DHCP/DNS, WireGuard/Wi-Fi, VRRP, scripts, error logs)
+- **Architecture, HA Clustering, Safe Mode, Scripting & Logs**:
+  - `mikrotik_safe_mode` — RouterOS 7.18+ native Safe Mode controller (`status`, `take on-error=unroll`, `release`, `unroll`)
+  - `mikrotik_router_snapshot` — compact full-config & state loader (system, storage health & NAND wear, interfaces, VLANs/bridges, IPs, routes/BGP/OSPF, firewall, NAT, DHCP/DNS, WireGuard/Wi-Fi, VRRP, scripts, error logs)
   - `mikrotik_fleet_overview` — cross-router health & interconnect map
   - `mikrotik_compare_routers` — side-by-side ROS version, VRRP, conntrack sync, IP, firewall, NAT, DHCP, DNS, WireGuard, and script parity checker
   - `mikrotik_validate_script` — live `/console/inspect request=error` syntax validation before applying
   - `mikrotik_watch_logs` — real-time Binary API `/log/listen` stream with `/cancel`
   - `mikrotik_analyze_logs` — single-router or fleet log aggregation and pattern triage
   - `mikrotik_manage_logging` — `/system/logging` & `/system/logging/action`
-- **Universal Protocol & Export Primitives**: `mikrotik_console_inspect`, `mikrotik_rest_request`, `mikrotik_api_command`, `mikrotik_execute_script`, `mikrotik_export_config` (chunked `/export` + `/file/read` > 60 KiB + temp cleanup), `mikrotik_item_action`
+- **Universal Protocol & Export Primitives**: `mikrotik_console_inspect`, `mikrotik_rest_request`, `mikrotik_api_command`, `mikrotik_execute_script` (with optional `safe_mode=true` auto-rollback wrapper), `mikrotik_export_config` (chunked `/export` + `/file/read` > 60 KiB + temp cleanup), `mikrotik_item_action`
 - **System, Services, Users, Files & Backups**: `mikrotik_system_info`, `mikrotik_get_logs`, `mikrotik_manage_services_and_users`, `mikrotik_manage_files_and_backups`
-- **Networking, VRRP, Routing, DHCP & DNS**: `mikrotik_list_interfaces`, `mikrotik_manage_interface` (Ethernet, Bridge, VLAN, VRRP, bonding, list), `mikrotik_manage_ip`, `mikrotik_manage_routing`, `mikrotik_manage_dhcp_dns`
+- **Networking, VRRP, Routing, Queues/QoS, DHCP & DNS**: `mikrotik_list_interfaces`, `mikrotik_manage_interface` (Ethernet, Bridge, VLAN, VRRP, bonding, list), `mikrotik_manage_ip`, `mikrotik_manage_routing`, `mikrotik_manage_queues` (`/queue/type` with CAKE/PCQ/FQ-CoDel, `/queue/tree` HTB, `/queue/simple`, `/queue/interface`), `mikrotik_manage_dhcp_dns`
 - **Firewall & Conntrack**: `mikrotik_manage_firewall` (IPv4/IPv6 filter, NAT, mangle, raw, address-list, connection, connection-tracking, `move`, `reset_counters`)
 - **VPN & Wi-Fi**: `mikrotik_manage_wireguard`, `mikrotik_manage_wifi`, `mikrotik_manage_ppp_ipsec`
 - **RouterOS 7.24+ Apps, Containers & Disks**: `mikrotik_manage_containers_and_apps` (`/app` including `update`/`cleanup`, `/container` including `start`/`stop`, envs, mounts, `/disk`)
-- **Diagnostics & Live Telemetry**: `mikrotik_ping`, `mikrotik_traceroute`, `mikrotik_monitor_traffic`, `mikrotik_torch`, `mikrotik_diagnostics`
+- **Diagnostics & Live Telemetry**: `mikrotik_ping`, `mikrotik_traceroute`, `mikrotik_monitor_traffic`, `mikrotik_torch`, `mikrotik_diagnostics` (Netwatch list/add/set/remove/enable/disable, neighbors, cable-test, scans, DNS lookup)
 
 ### 4 MCP Resources
 - `mikrotik://routers` — sanitized configured router profiles
