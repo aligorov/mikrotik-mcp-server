@@ -194,11 +194,26 @@ function computeLineOps(oldLines: string[], newLines: string[]): DiffOp[] {
 export function computeUnifiedDiff(
   oldRsc: string,
   newRsc: string,
-  fromLabel: string,
-  toLabel: string,
-  contextLines = 3,
-  maxOutputChars = 22000
+  fromLabelOrOpts?: string | { fromLabel?: string; toLabel?: string; contextLines?: number; maxOutputChars?: number },
+  toLabelParam?: string,
+  contextLinesParam = 3,
+  maxOutputCharsParam = 22000
 ): DiffResult {
+  let fromLabel = "from";
+  let toLabel = "to";
+  let contextLines = contextLinesParam;
+  let maxOutputChars = maxOutputCharsParam;
+
+  if (typeof fromLabelOrOpts === "object" && fromLabelOrOpts !== null) {
+    fromLabel = fromLabelOrOpts.fromLabel ?? "from";
+    toLabel = fromLabelOrOpts.toLabel ?? "to";
+    if (typeof fromLabelOrOpts.contextLines === "number") contextLines = fromLabelOrOpts.contextLines;
+    if (typeof fromLabelOrOpts.maxOutputChars === "number") maxOutputChars = fromLabelOrOpts.maxOutputChars;
+  } else if (typeof fromLabelOrOpts === "string") {
+    fromLabel = fromLabelOrOpts;
+    toLabel = toLabelParam ?? "to";
+  }
+
   const normOld = normalizeRscForDiff(oldRsc);
   const normNew = normalizeRscForDiff(newRsc);
   if (normOld === normNew) {

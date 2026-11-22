@@ -199,11 +199,43 @@ describe("MikroTik Gateway v2.0: Snapshots, Watcher, Security & Dashboard", () =
       const roOverview = (await roRes.json()) as { accessMode: string };
       assert.equal(roOverview.accessMode, "readonly");
 
-      // 4. Snapshots API
+      // 4. Snapshots API (List, View, Download, Delete)
+      const testSnap = manager.snapshotStore.saveSnapshot({
+        routerId: "r1",
+        rsc: "/interface bridge add name=br1\n",
+        label: "test-snap",
+      });
+
       const snapsRes = await fetch(`${base}/api/dashboard/snapshots`, {
         headers: { Authorization: "Bearer test-admin-token" },
       });
       assert.equal(snapsRes.status, 200);
+      const snapsData = (await snapsRes.json()) as { snapshots: Array<{ id: string }> };
+      assert.ok(snapsData.snapshots.some((s) => s.id === testSnap.id));
+
+      const viewRes = await fetch(`${base}/api/dashboard/snapshots/r1/${encodeURIComponent(testSnap.id)}/view`, {
+        headers: { Authorization: "Bearer test-admin-token" },
+      });
+      assert.equal(viewRes.status, 200);
+      const viewData = (await viewRes.json()) as { meta: { id: string }; rsc: string };
+      assert.equal(viewData.meta.id, testSnap.id);
+      assert.ok(viewData.rsc.includes("name=br1"));
+
+      const downloadRes = await fetch(`${base}/api/dashboard/snapshots/r1/${encodeURIComponent(testSnap.id)}/download`, {
+        headers: { Authorization: "Bearer test-admin-token" },
+      });
+      assert.equal(downloadRes.status, 200);
+      assert.ok(downloadRes.headers.get("content-disposition")?.includes(".rsc"));
+      const rscText = await downloadRes.text();
+      assert.ok(rscText.includes("name=br1"));
+
+      const delRes = await fetch(`${base}/api/dashboard/snapshots/r1/${encodeURIComponent(testSnap.id)}`, {
+        method: "DELETE",
+        headers: { Authorization: "Bearer test-admin-token" },
+      });
+      assert.equal(delRes.status, 200);
+      const delData = (await delRes.json()) as { ok: boolean };
+      assert.equal(delData.ok, true);
     } finally {
       await gateway.close();
     }

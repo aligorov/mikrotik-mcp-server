@@ -35,6 +35,18 @@ export interface TopologyNode {
   tier?: number;
   sub?: string;
   detail?: string;
+  snmp?: {
+    enabled: boolean;
+    community?: string;
+    version?: string;
+    engineId?: string;
+  };
+  traffic?: {
+    rxBytes?: number;
+    txBytes?: number;
+    rxFormatted?: string;
+    txFormatted?: string;
+  };
 }
 
 export type TopologyEdgeKind =
@@ -56,6 +68,12 @@ export interface TopologyEdge {
   label: string;
   healthy: boolean;
   detail?: string;
+  traffic?: {
+    rxBytes?: number;
+    txBytes?: number;
+    rxFormatted?: string;
+    txFormatted?: string;
+  };
 }
 
 export interface FleetTopologyReport {
@@ -77,6 +95,14 @@ function stripCidr(raw: unknown): string | undefined {
   const s = String(raw).trim();
   if (!s) return undefined;
   return s.includes("/") ? s.split("/")[0].trim() : s;
+}
+
+function formatBytes(raw: unknown): string {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (isNaN(n) || n <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const i = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
+  return `${(n / Math.pow(1024, i)).toFixed(1)} ${units[i]}`;
 }
 
 function mermaidId(raw: string): string {
@@ -154,6 +180,8 @@ export async function buildFleetTopology(
     bgp: Record<string, unknown>[];
     ospf: Record<string, unknown>[];
     neighbors: Record<string, unknown>[];
+    snmp: Record<string, unknown>[];
+    snmpCommunity: Record<string, unknown>[];
   }
 
   const collected: CollectedRouter[] = await Promise.all(
@@ -183,6 +211,8 @@ export async function buildFleetTopology(
           bgp: [],
           ospf: [],
           neighbors: [],
+          snmp: [],
+          snmpCommunity: [],
         };
       }
 
@@ -213,6 +243,8 @@ export async function buildFleetTopology(
           bgp: [],
           ospf: [],
           neighbors: [],
+          snmp: [],
+          snmpCommunity: [],
         };
       }
 
@@ -230,9 +262,11 @@ export async function buildFleetTopology(
         vrrp,
         bgp,
         ospf,
+        snmp,
+        snmpCommunity,
       ] = await Promise.all([
         querySafe(manager, profile.id, "ip/address", ["address", "network", "interface", "disabled"], proto),
-        querySafe(manager, profile.id, "interface", ["name", "type", "running", "comment", "disabled"], proto),
+        querySafe(manager, profile.id, "interface", ["name", "type", "running", "comment", "disabled", "rx-byte", "tx-byte", "mac-address", "actual-mtu"], proto),
         querySafe(manager, profile.id, "interface/bridge", ["name", "disabled"], proto),
         querySafe(manager, profile.id, "interface/bridge/port", ["interface", "bridge", "pvid", "disabled"], proto),
         querySafe(manager, profile.id, "interface/vlan", ["name", "vlan-id", "interface", "comment", "disabled"], proto),
@@ -256,6 +290,8 @@ export async function buildFleetTopology(
         ),
         querySafe(manager, profile.id, "routing/bgp/session", ["name", "remote.address", "remote.as", "established"], proto),
         querySafe(manager, profile.id, "routing/ospf/neighbor", ["address", "router-id", "state"], proto),
+        querySafe(manager, profile.id, "snmp", ["enabled", "trap-community", "trap-version", "engine-id"], proto),
+        querySafe(manager, profile.id, "snmp/community", ["name", "addresses", "read-access", "write-access"], proto),
       ]);
 
       const ips = new Set<string>([profile.host]);
@@ -292,6 +328,8 @@ export async function buildFleetTopology(
         bgp,
         ospf,
         neighbors,
+        snmp,
+        snmpCommunity,
       };
     })
   );
@@ -346,6 +384,11 @@ export async function buildFleetTopology(
     }
 
     // 1. Managed Router Node
+    const snmpActive = isTrue(r.snmp[0]?.enabled);
+    const snmpComm = r.snmpCommunity[0]?.name ? String(r.snmpCommunity[0].name) : (r.snmp[0]?.["trap-community"] ? String(r.snmp[0]["trap-community"]) : undefined);
+    const snmpVer = r.snmp[0]?.["trap-version"] ? String(r.snmp[0]["trap-version"]) : undefined;
+    const snmpEngine = r.snmp[0]?.["engine-id"] ? String(r.snmp[0]["engine-id"]) : undefined;
+
     nodesMap.set(r.id, {
       id: r.id,
       label: r.identity && r.identity !== r.id ? `${r.identity} (${r.id})` : r.identity || r.id,
@@ -358,7 +401,17 @@ export async function buildFleetTopology(
       version: r.version,
       reachable: true,
       subnets: r.subnets,
-      detail: [r.board, r.version].filter(Boolean).join(" • ") || r.host,
+      snmp: {
+        enabled: snmpActive,
+        community: snmpComm,
+        version: snmpVer,
+        engineId: snmpEngine,
+      },
+      detail: [
+        r.board,
+        r.version,
+        snmpActive ? `SNMP v${snmpVer || "2c"}` : undefined,
+      ].filter(Boolean).join(" • ") || r.host,
     });
 
     const ifaceMap = new Map<string, Record<string, unknown>>();
@@ -388,6 +441,16 @@ export async function buildFleetTopology(
           if (!ifaceName) ifaceName = rawGw;
           const comm = ifaceMap.get(ifaceName)?.comment ? String(ifaceMap.get(ifaceName)?.comment) : "";
           const wanId = `wan_${r.id}_${gwIp.replace(/[^a-zA-Z0-9_]/g, "_") || "default"}`;
+          const ifaceObj = ifaceMap.get(ifaceName);
+          const rxB = Number(ifaceObj?.["rx-byte"] ?? 0);
+          const txB = Number(ifaceObj?.["tx-byte"] ?? 0);
+          const traffic = (rxB > 0 || txB > 0) ? {
+            rxBytes: rxB,
+            txBytes: txB,
+            rxFormatted: formatBytes(rxB),
+            txFormatted: formatBytes(txB),
+          } : undefined;
+
           nodesMap.set(wanId, {
             id: wanId,
             label: `Internet / ISP (${gwIp || "Default"})`,
@@ -395,14 +458,16 @@ export async function buildFleetTopology(
             group: "wan",
             tier: 0,
             reachable: true,
-            detail: `via ${ifaceName}${comm ? ` [${comm}]` : ""}`,
+            detail: `via ${ifaceName}${comm ? ` [${comm}]` : ""}${traffic ? ` • ${traffic.rxFormatted} Rx / ${traffic.txFormatted} Tx` : ""}`,
+            traffic,
           });
           addEdge({
             from: wanId,
             to: r.id,
             kind: "wan",
-            label: `${ifaceName}${comm ? ` [${comm}]` : ""}`.trim(),
+            label: `${ifaceName}${comm ? ` [${comm}]` : ""}${traffic ? ` (${traffic.rxFormatted} Rx / ${traffic.txFormatted} Tx)` : ""}`.trim(),
             healthy: true,
+            traffic,
           });
         }
       }
@@ -695,6 +760,15 @@ export async function buildFleetTopology(
         ) {
           const isRunning = isTrue(p.running);
           const portId = `port_${r.id}_${pName}`;
+          const rxB = Number(p["rx-byte"] ?? 0);
+          const txB = Number(p["tx-byte"] ?? 0);
+          const traffic = (rxB > 0 || txB > 0) ? {
+            rxBytes: rxB,
+            txBytes: txB,
+            rxFormatted: formatBytes(rxB),
+            txFormatted: formatBytes(txB),
+          } : undefined;
+
           nodesMap.set(portId, {
             id: portId,
             label: `${pName} [${pComm}]`,
@@ -702,7 +776,8 @@ export async function buildFleetTopology(
             group: "device",
             tier: 3,
             reachable: isRunning,
-            detail: isRunning ? "Link UP" : "Link DOWN",
+            detail: `${isRunning ? "Link UP" : "Link DOWN"}${traffic ? ` • ${traffic.rxFormatted} Rx / ${traffic.txFormatted} Tx` : ""}`,
+            traffic,
           });
           const bPort = r.bridgePorts.find((bp) => String(bp.interface) === pName);
           const edgeFrom = bPort ? `br_${r.id}_${bPort.bridge}` : r.id;
@@ -710,8 +785,9 @@ export async function buildFleetTopology(
             from: edgeFrom,
             to: portId,
             kind: "port",
-            label: pName,
+            label: `${pName}${traffic ? ` (${traffic.rxFormatted} / ${traffic.txFormatted})` : ""}`,
             healthy: isRunning,
+            traffic,
           });
         }
       }
