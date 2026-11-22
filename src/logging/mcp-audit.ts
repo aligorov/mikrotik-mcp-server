@@ -235,6 +235,70 @@ export function classifyToolExecution(
     };
   }
 
+  if (toolName === "mikrotik_discover_routers") {
+    const mutating = Boolean(args.auto_register);
+    const isFleetCall = Boolean(args.all_routers);
+    return {
+      routerId: isFleetCall ? "fleet" : routerId,
+      multiRouter: isFleetCall || undefined,
+      action: mutating ? "discover_register" : "discover",
+      target: args.probe ? "probe" : "passive",
+      mutating,
+      skipRouterProvisioning: true,
+      skipRouterMarker: true,
+      skipRouterLock: true,
+    };
+  }
+
+  if (toolName === "mikrotik_config_snapshots") {
+    const action = String(args.action ?? "list");
+    const isFleetCall =
+      Boolean(args.all_routers) ||
+      Boolean(args.tag) ||
+      (Array.isArray(args.routers) && args.routers.length > 0);
+    const isLiveDiff =
+      action === "diff" &&
+      (args.to_snapshot === undefined || args.to_snapshot === "live");
+    const mutating =
+      action === "capture" || action === "delete" || isLiveDiff;
+    return {
+      routerId: isFleetCall ? "fleet" : routerId,
+      multiRouter: isFleetCall || undefined,
+      action: `snapshot:${action}`,
+      target:
+        typeof args.snapshot_id === "string"
+          ? args.snapshot_id
+          : typeof args.label === "string"
+            ? args.label
+            : undefined,
+      mutating,
+      skipRouterProvisioning: action !== "capture" && !isLiveDiff,
+      skipRouterMarker: true,
+      skipRouterLock: action === "delete" || isFleetCall,
+    };
+  }
+
+  if (toolName === "mikrotik_fleet_incidents") {
+    const action = String(args.action ?? "list");
+    const mutating = new Set([
+      "acknowledge",
+      "resolve",
+      "clear",
+      "configure",
+    ]).has(action);
+    return {
+      routerId: routerId ?? "fleet",
+      multiRouter: true,
+      action: `incidents:${action}`,
+      target:
+        typeof args.incident_id === "string" ? args.incident_id : undefined,
+      mutating,
+      skipRouterProvisioning: true,
+      skipRouterMarker: true,
+      skipRouterLock: true,
+    };
+  }
+
   if (
     toolName === "mikrotik_list_routers" ||
     toolName === "mikrotik_test_connection" ||
@@ -251,14 +315,23 @@ export function classifyToolExecution(
     toolName === "mikrotik_ping" ||
     toolName === "mikrotik_traceroute" ||
     toolName === "mikrotik_monitor_traffic" ||
-    toolName === "mikrotik_torch"
+    toolName === "mikrotik_torch" ||
+    toolName === "mikrotik_security_audit" ||
+    toolName === "mikrotik_fleet_diff" ||
+    toolName === "mikrotik_fleet_updates" ||
+    toolName === "mikrotik_topology_map"
   ) {
     const isFleetCall =
       toolName === "mikrotik_fleet_overview" ||
       toolName === "mikrotik_compare_routers" ||
+      toolName === "mikrotik_fleet_diff" ||
+      toolName === "mikrotik_fleet_updates" ||
+      toolName === "mikrotik_topology_map" ||
       (toolName === "mikrotik_analyze_logs" && Boolean(args.all_routers)) ||
-      (toolName === "mikrotik_test_connection" &&
+      ((toolName === "mikrotik_test_connection" ||
+        toolName === "mikrotik_security_audit") &&
         (Boolean(args.all_routers) ||
+          Boolean(args.tag) ||
           (Array.isArray(args.routers) && args.routers.length > 0)));
     const effectiveRouterId =
       toolName === "mikrotik_compare_routers" &&
@@ -345,6 +418,7 @@ export function classifyToolExecution(
       "netwatch_remove",
       "netwatch_enable",
       "netwatch_disable",
+      "poe_set",
     ]).has(tool);
     return {
       routerId,
@@ -431,6 +505,42 @@ export function classifyToolExecution(
     skipRouterProvisioning: isLoggingTool,
     skipRouterMarker: !mutating || isLoggingTool,
   };
+}
+
+const POWER_CMD_RE = /(?:^|\/|\s)system(?:\/|\s+)(?:reboot|shutdown)\b/i;
+
+/**
+ * Detect router reboot/shutdown attempts for `MCP_DENY_POWER_ACTIONS=true`.
+ */
+export function isPowerActionInvocation(
+  toolName: string,
+  rawArgs: Record<string, unknown> | undefined
+): boolean {
+  const args = rawArgs ?? {};
+  if (toolName === "mikrotik_manage_files_and_backups") {
+    const action = String(args.action ?? "").toLowerCase();
+    return action === "reboot" || action === "shutdown";
+  }
+  if (toolName === "mikrotik_rest_request") {
+    return POWER_CMD_RE.test(String(args.path ?? ""));
+  }
+  if (toolName === "mikrotik_api_command") {
+    return POWER_CMD_RE.test(String(args.command ?? ""));
+  }
+  if (toolName === "mikrotik_execute_script") {
+    return POWER_CMD_RE.test(String(args.script ?? ""));
+  }
+  if (toolName === "mikrotik_fleet_execute") {
+    if (Boolean(args.dry_run)) return false;
+    if (POWER_CMD_RE.test(String(args.script ?? ""))) return true;
+    const perRouter = args.per_router_scripts;
+    if (perRouter && typeof perRouter === "object") {
+      for (const s of Object.values(perRouter as Record<string, unknown>)) {
+        if (POWER_CMD_RE.test(String(s ?? ""))) return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**

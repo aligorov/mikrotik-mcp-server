@@ -33,6 +33,7 @@ docker buildx build \
   -t "$IMAGE:$VERSION" \
   -t "$IMAGE:$MINOR" \
   -t "$IMAGE:$MAJOR" \
+  -t "$IMAGE:latest" \
   ${PUSH_FLAG:+$PUSH_FLAG} \
   "$ROOT_DIR"
 

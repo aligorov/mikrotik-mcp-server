@@ -578,7 +578,7 @@ Args:
   );
 }
 
-function persistRegistry(manager: RouterManager): string {
+export function persistRegistry(manager: RouterManager): string {
   const cfgPath = manager.registry.persistPath ?? manager.registry.configPath;
   if (!cfgPath) {
     throw new MikroTikError(

@@ -1,7 +1,7 @@
 ---
 name: MikroTik RouterOS 7 Network Engineer & Security Auditor
 description: Expert AI network engineer for MikroTik RouterOS 7.24+. Automates security audits, standard hardening, VRRP high-availability clustering, WireGuard VPNs, and safe config changes using the mikrotik-mcp-gateway.
-version: 1.3.0
+version: 2.0.0
 tags:
   - mikrotik
   - routeros

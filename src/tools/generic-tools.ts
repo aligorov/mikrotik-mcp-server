@@ -157,6 +157,99 @@ export async function readRouterFileChunk(
   };
 }
 
+/**
+ * Export full (or submenu) RouterOS configuration as `.rsc` text by writing an ephemeral
+ * file on the router, reading it in chunks via `/file/read`, and removing the temporary file.
+ */
+export async function exportFullRouterConfig(
+  manager: RouterManager,
+  opts: {
+    routerId?: string;
+    menuPath?: string;
+    compact?: boolean;
+    terse?: boolean;
+    showSensitive?: boolean;
+    protocol?: "auto" | "rest" | "api";
+    maxTotalBytes?: number;
+  }
+): Promise<{
+  routerId: string;
+  protocol: "rest" | "api";
+  rsc: string;
+  truncated: boolean;
+}> {
+  const profile = manager.registry.resolve(opts.routerId);
+  const proto = manager.resolveProtocol(profile, opts.protocol ?? "auto");
+  const tempName = `mcp-tmp-snap-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}.rsc`;
+  const exportCmd = opts.menuPath ? `${cleanMenuPath(opts.menuPath)}/export` : "export";
+  const maxTotal = opts.maxTotalBytes ?? 512 * 1024;
+  const exportParams: Record<string, unknown> = { file: tempName };
+  if (opts.compact !== false) exportParams.compact = "";
+  if (opts.terse) exportParams.terse = "";
+  if (opts.showSensitive) exportParams["show-sensitive"] = "";
+
+  await manager.runCommand({
+    routerId: profile.id,
+    commandPath: exportCmd,
+    params: exportParams,
+    protocol: proto,
+    timeoutMs: 60000,
+  });
+
+  try {
+    const parts: string[] = [];
+    let offset = 0;
+    let truncated = false;
+    const chunkSize = 24576;
+
+    for (let guard = 0; guard < 64; guard++) {
+      const chunk = await readRouterFileChunk(manager, {
+        routerId: profile.id,
+        fileName: tempName,
+        offset,
+        chunkSize,
+        protocol: proto,
+      });
+      if (chunk.data) {
+        parts.push(chunk.data);
+      }
+      if (!chunk.hasMore || chunk.nextOffset === null || chunk.bytesRead === 0) {
+        break;
+      }
+      offset = chunk.nextOffset;
+      if (offset >= maxTotal) {
+        truncated = true;
+        break;
+      }
+    }
+
+    return {
+      routerId: profile.id,
+      protocol: proto,
+      rsc: parts.join(""),
+      truncated,
+    };
+  } finally {
+    try {
+      const found = await findRouterFileMeta(manager, {
+        routerId: profile.id,
+        fileName: tempName,
+        protocol: proto,
+      });
+      if (found.meta?.[".id"]) {
+        await manager.runCommand({
+          routerId: profile.id,
+          commandPath: "file/remove",
+          params: { numbers: String(found.meta[".id"]) },
+          protocol: proto,
+        });
+      }
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+}
+
 export function registerGenericTools(
   server: McpServer,
   manager: RouterManager

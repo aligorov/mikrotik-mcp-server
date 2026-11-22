@@ -10,6 +10,7 @@ import {
   resolveRouterParam,
   buildPaginatedResult,
   buildSingleResult,
+  createProgressReporter,
   runToolSafely,
 } from "./helpers.js";
 
@@ -332,14 +333,20 @@ export function registerDiagnosticTools(
           "ip_scan",
           "mac_scan",
           "cable_test",
+          "sfp_ddm",
+          "poe_status",
+          "poe_set",
+          "cpu_profile",
+          "top_connections",
+          "switch_info",
         ])
         .describe("Diagnostic operation"),
       target: z
         .string()
         .optional()
-        .describe("Hostname (dns_lookup), interface (ip_scan/mac_scan/cable_test), CIDR/range, or netwatch .id"),
+        .describe("Hostname (dns_lookup), interface (ip_scan/mac_scan/cable_test/sfp_ddm/poe_*), CIDR/range, or netwatch .id"),
       params: AnyParamsRecordSchema.describe(
-        "Additional tool-specific parameters (e.g. server for dns_lookup, address-range for ip_scan, host/type for netwatch_add)"
+        "Additional tool-specific parameters (e.g. server for dns_lookup, address-range for ip_scan, duration_sec for cpu_profile, top_n/family for top_connections, poe-out for poe_set)"
       ),
       protocol: ProtocolSchema,
       ...PaginationShape,
@@ -350,8 +357,8 @@ export function registerDiagnosticTools(
   server.registerTool(
     "mikrotik_diagnostics",
     {
-      title: "Network Discovery & Diagnostics",
-      description: `Run RouterOS diagnostics: LLDP/CDP/MNDP neighbor discovery (/ip/neighbor), Netwatch probes (/tool/netwatch), DNS lookup, IP/MAC scan, and Ethernet cable-test.`,
+      title: "Network, Hardware & Performance Diagnostics",
+      description: `Run RouterOS diagnostics: LLDP/CDP/MNDP neighbor discovery (/ip/neighbor), Netwatch probes (/tool/netwatch), DNS lookup, IP/MAC scan, Ethernet cable-test, SFP optical DDM & link telemetry ('sfp_ddm'), PoE-out monitoring & control ('poe_status', 'poe_set'), real-time CPU profiler ('cpu_profile' via Binary API /tool/profile), aggregated top firewall connections ('top_connections'), and switch/L3HW offloading info ('switch_info').`,
       inputSchema: DiagnosticsSchema,
       annotations: {
         readOnlyHint: false,
@@ -360,8 +367,9 @@ export function registerDiagnosticTools(
         openWorldHint: true,
       },
     },
-    async (args) =>
+    async (args, extra) =>
       runToolSafely(async () => {
+        const progress = createProgressReporter(extra);
         switch (args.tool) {
           case "neighbors": {
             const res = await manager.queryMenu({
@@ -592,6 +600,321 @@ export function registerDiagnosticTools(
               router: res.routerId,
               protocol: res.protocol,
               data: res.data,
+              responseFormat: args.response_format,
+            });
+          }
+          case "sfp_ddm": {
+            const routerId = resolveRouterParam(args);
+            let numbers = args.target?.trim();
+            if (!numbers) {
+              const ethRes = await manager.queryMenu({
+                routerId,
+                menuPath: "interface/ethernet",
+                proplist: [".id", "name", "disabled"],
+                protocol: args.protocol,
+              });
+              numbers = ethRes.items
+                .filter((i) => String(i.disabled ?? "false") !== "true")
+                .map((i) => String(i.name ?? i[".id"] ?? ""))
+                .filter(Boolean)
+                .join(",");
+            }
+            if (!numbers) {
+              throw new Error("No active Ethernet/SFP interfaces found to monitor.");
+            }
+            const res = await manager.runCommand({
+              routerId,
+              commandPath: "interface/ethernet/monitor",
+              params: { numbers, once: "" },
+              protocol: args.protocol,
+            });
+            const rows = Array.isArray(res.data)
+              ? (res.data as Record<string, unknown>[])
+              : [res.data as Record<string, unknown>];
+            const warnings: string[] = [];
+            for (const row of rows) {
+              const ifName = String(row.name ?? "port");
+              const temp = Number(row["sfp-temperature"]);
+              if (Number.isFinite(temp) && temp >= 70) {
+                warnings.push(`${ifName}: High SFP temperature (${temp}°C)`);
+              }
+              const rxPower = Number(row["sfp-rx-power"]);
+              if (Number.isFinite(rxPower) && rxPower < -20) {
+                warnings.push(`${ifName}: Weak SFP Rx optical power (${rxPower} dBm)`);
+              }
+              if (String(row["sfp-rx-loss"] ?? "") === "true") {
+                warnings.push(`${ifName}: SFP Rx Loss of Signal (LOS)`);
+              }
+            }
+            return buildSingleResult({
+              title: `Ethernet & SFP DDM Telemetry (${args.target ?? "all active"})`,
+              router: res.routerId,
+              protocol: res.protocol,
+              data: {
+                interfaces: rows,
+                ...(warnings.length > 0 ? { warnings } : {}),
+              },
+              responseFormat: args.response_format,
+            });
+          }
+          case "poe_status": {
+            const routerId = resolveRouterParam(args);
+            const poeList = await manager.queryMenu({
+              routerId,
+              menuPath: "interface/ethernet/poe",
+              protocol: args.protocol,
+            });
+            const targetNames =
+              args.target?.trim() ||
+              poeList.items
+                .map((i) => String(i.name ?? i[".id"] ?? ""))
+                .filter(Boolean)
+                .join(",");
+            let liveMonitor: unknown = [];
+            if (targetNames) {
+              try {
+                const mon = await manager.runCommand({
+                  routerId: poeList.routerId,
+                  commandPath: "interface/ethernet/poe/monitor",
+                  params: { numbers: targetNames, once: "" },
+                  protocol: poeList.protocol,
+                });
+                liveMonitor = mon.data;
+              } catch {
+                liveMonitor = { unavailable: "PoE monitor not supported on this board" };
+              }
+            }
+            return buildSingleResult({
+              title: `PoE-Out Status (${args.target ?? "all"})`,
+              router: poeList.routerId,
+              protocol: poeList.protocol,
+              data: {
+                config: poeList.items,
+                live_monitor: liveMonitor,
+              },
+              responseFormat: args.response_format,
+            });
+          }
+          case "poe_set": {
+            if (!args.target) throw new Error("'target' (ethernet interface) is required for poe_set.");
+            const res = await manager.runCommand({
+              routerId: resolveRouterParam(args),
+              commandPath: "interface/ethernet/poe/set",
+              params: {
+                numbers: args.target,
+                ...(args.params ?? {}),
+              },
+              protocol: args.protocol,
+            });
+            return buildSingleResult({
+              title: `Updated PoE Settings (${args.target})`,
+              router: res.routerId,
+              protocol: res.protocol,
+              data: res.data,
+              responseFormat: args.response_format,
+            });
+          }
+          case "cpu_profile": {
+            const durationSec = Math.max(
+              1,
+              Math.min(10, Number(args.params?.duration_sec ?? 3))
+            );
+            await progress.report(0, durationSec, `Profiling CPU for ${durationSec}s...`);
+            const streamParams: Record<string, string | number | boolean | undefined> = {};
+            if (args.params?.cpu !== undefined) {
+              streamParams.cpu = String(args.params.cpu);
+            }
+            const res = await manager.streamBinary(resolveRouterParam(args), {
+              command: "/tool/profile",
+              params: streamParams,
+              durationMs: durationSec * 1000,
+              maxItems: 400,
+            });
+            await progress.report(durationSec, durationSec, "Aggregating CPU profile...");
+
+            const byProcess = new Map<
+              string,
+              { samples: number; sumUsage: number; maxUsage: number }
+            >();
+            for (const row of res.items) {
+              const proc = String(row.name ?? "unknown");
+              const usage = Number.parseFloat(String(row.usage ?? "0").replace("%", ""));
+              if (!Number.isFinite(usage)) continue;
+              const prev = byProcess.get(proc) ?? { samples: 0, sumUsage: 0, maxUsage: 0 };
+              prev.samples++;
+              prev.sumUsage += usage;
+              if (usage > prev.maxUsage) prev.maxUsage = usage;
+              byProcess.set(proc, prev);
+            }
+
+            const ranked = Array.from(byProcess.entries())
+              .map(([name, stat]) => ({
+                name,
+                avg_cpu_pct: Number((stat.sumUsage / stat.samples).toFixed(2)),
+                max_cpu_pct: Number(stat.maxUsage.toFixed(2)),
+                samples: stat.samples,
+              }))
+              .sort((a, b) => b.avg_cpu_pct - a.avg_cpu_pct);
+
+            return buildSingleResult({
+              title: `CPU Profiler (${durationSec}s, ${res.items.length} samples)`,
+              router: res.routerId,
+              protocol: "api",
+              data: {
+                duration_sec: durationSec,
+                total_samples: res.items.length,
+                top_consumers: ranked.slice(0, 25),
+              },
+              responseFormat: args.response_format,
+            });
+          }
+          case "top_connections": {
+            const family =
+              String(args.params?.family ?? "ip").toLowerCase() === "ipv6"
+                ? "ipv6"
+                : "ip";
+            const topN = Math.max(
+              5,
+              Math.min(50, Number(args.params?.top_n ?? 15))
+            );
+            const res = await manager.queryMenu({
+              routerId: resolveRouterParam(args),
+              menuPath: `${family}/firewall/connection`,
+              proplist: [
+                "protocol",
+                "src-address",
+                "dst-address",
+                "orig-bytes",
+                "repl-bytes",
+                "orig-packets",
+                "repl-packets",
+                "connection-mark",
+                "fasttrack",
+              ],
+              protocol: args.protocol,
+            });
+
+            const stripPort = (addr: string): string => {
+              if (!addr) return "unknown";
+              if (addr.startsWith("[")) {
+                const close = addr.indexOf("]");
+                return close > 0 ? addr.slice(1, close) : addr;
+              }
+              const parts = addr.split(":");
+              return parts.length === 2 ? parts[0] : addr;
+            };
+            const extractPort = (addr: string): string => {
+              if (!addr) return "-";
+              if (addr.startsWith("[")) {
+                const close = addr.indexOf("]:");
+                return close > 0 ? addr.slice(close + 2) : "-";
+              }
+              const parts = addr.split(":");
+              return parts.length === 2 ? parts[1] : "-";
+            };
+
+            const bySrc = new Map<string, { connections: number; bytes: number }>();
+            const byService = new Map<string, { connections: number; bytes: number }>();
+            const flows: Array<{
+              protocol: string;
+              src: string;
+              dst: string;
+              total_bytes: number;
+              fasttrack: boolean;
+            }> = [];
+
+            let totalBytes = 0;
+            let fasttrackCount = 0;
+
+            for (const c of res.items) {
+              const proto = String(c.protocol ?? "unknown");
+              const srcRaw = String(c["src-address"] ?? "");
+              const dstRaw = String(c["dst-address"] ?? "");
+              const ob = Number(c["orig-bytes"] ?? 0);
+              const rb = Number(c["repl-bytes"] ?? 0);
+              const bytes = (Number.isFinite(ob) ? ob : 0) + (Number.isFinite(rb) ? rb : 0);
+              const ft = String(c.fasttrack ?? "false") === "true";
+              totalBytes += bytes;
+              if (ft) fasttrackCount++;
+
+              const srcIp = stripPort(srcRaw);
+              const sEntry = bySrc.get(srcIp) ?? { connections: 0, bytes: 0 };
+              sEntry.connections++;
+              sEntry.bytes += bytes;
+              bySrc.set(srcIp, sEntry);
+
+              const dstPort = extractPort(dstRaw);
+              const svcKey = `${proto}/${dstPort}`;
+              const svcEntry = byService.get(svcKey) ?? { connections: 0, bytes: 0 };
+              svcEntry.connections++;
+              svcEntry.bytes += bytes;
+              byService.set(svcKey, svcEntry);
+
+              flows.push({
+                protocol: proto,
+                src: srcRaw,
+                dst: dstRaw,
+                total_bytes: bytes,
+                fasttrack: ft,
+              });
+            }
+
+            const topFlows = flows
+              .sort((a, b) => b.total_bytes - a.total_bytes)
+              .slice(0, topN);
+            const topSourcesByBytes = Array.from(bySrc.entries())
+              .map(([src_ip, stat]) => ({ src_ip, ...stat }))
+              .sort((a, b) => b.bytes - a.bytes)
+              .slice(0, topN);
+            const topSourcesByCount = Array.from(bySrc.entries())
+              .map(([src_ip, stat]) => ({ src_ip, ...stat }))
+              .sort((a, b) => b.connections - a.connections)
+              .slice(0, topN);
+            const topServices = Array.from(byService.entries())
+              .map(([service, stat]) => ({ service, ...stat }))
+              .sort((a, b) => b.bytes - a.bytes)
+              .slice(0, topN);
+
+            return buildSingleResult({
+              title: `Top Firewall Connections (${family.toUpperCase()}, ${res.items.length} active)`,
+              router: res.routerId,
+              protocol: res.protocol,
+              data: {
+                family,
+                total_connections: res.items.length,
+                fasttrack_connections: fasttrackCount,
+                total_bytes: totalBytes,
+                top_flows_by_bytes: topFlows,
+                top_sources_by_bytes: topSourcesByBytes,
+                top_sources_by_conn_count: topSourcesByCount,
+                top_services: topServices,
+              },
+              responseFormat: args.response_format,
+            });
+          }
+          case "switch_info": {
+            const routerId = resolveRouterParam(args);
+            const [chips, ports] = await Promise.all([
+              manager.queryMenu({
+                routerId,
+                menuPath: "interface/ethernet/switch",
+                protocol: args.protocol,
+              }),
+              manager.queryMenu({
+                routerId,
+                menuPath: "interface/ethernet/switch/port",
+                proplist: [".id", "name", "switch", "l3-hw-offloading", "vlan-mode", "default-vlan-id"],
+                protocol: args.protocol,
+              }),
+            ]);
+            return buildSingleResult({
+              title: "Switch Chips & L3HW Offloading",
+              router: chips.routerId,
+              protocol: chips.protocol,
+              data: {
+                switches: chips.items,
+                ports: ports.items,
+              },
               responseFormat: args.response_format,
             });
           }

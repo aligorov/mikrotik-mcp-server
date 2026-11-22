@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { RouterManager } from "../clients/router-manager.js";
+import { exportFullRouterConfig } from "./generic-tools.js";
 import {
   AnyParamsRecordSchema,
   MAX_RESPONSE_BYTES,
@@ -11,6 +12,7 @@ import {
   RouterParamShape,
   buildPaginatedResult,
   buildSingleResult,
+  createProgressReporter,
   executeCrudAction,
   resolveRouterParam,
   runToolSafely,
@@ -1339,11 +1341,38 @@ Queries both routers in parallel and checks:
         .min(1)
         .max(32768)
         .optional()
-        .describe("Shared RouterOS script to execute on every target router"),
+        .describe("Shared RouterOS script (supports template placeholders: {{router.id}}, {{router.host}}, {{router.tags}}, {{vars.<key>}})"),
       per_router_scripts: z
         .record(z.string().min(1).max(64), z.string().min(1).max(32768))
         .optional()
         .describe("Optional map { routerId: script } for coordinated asymmetric parallel configuration (e.g. WireGuard peers, BGP, VRRP master/backup)"),
+      per_router_vars: z
+        .record(
+          z.string().min(1).max(64),
+          z.record(z.string().min(1), z.union([z.string(), z.number(), z.boolean()]))
+        )
+        .optional()
+        .describe("Optional template variables per router { routerId: { key: value } } substituted into {{vars.key}} before validation"),
+      canary_router: z
+        .string()
+        .min(1)
+        .max(64)
+        .optional()
+        .describe("Canary rollout: execute and verify on this router FIRST; abort remaining routers if the canary fails"),
+      snapshot_before: z
+        .boolean()
+        .default(false)
+        .describe("Capture local .rsc config snapshots of all target routers before applying changes (Config Time-Machine)"),
+      verify_after: z
+        .boolean()
+        .default(false)
+        .describe("Run a post-flight /system/identity reachability check on each router after script execution"),
+      verify_ping: z
+        .string()
+        .min(1)
+        .max(128)
+        .optional()
+        .describe("Optional IP/hostname to /ping (count=2) from each router after execution to verify connectivity"),
       validate_first: z
         .boolean()
         .default(true)
@@ -1376,17 +1405,15 @@ Queries both routers in parallel and checks:
   server.registerTool(
     "mikrotik_fleet_execute",
     {
-      title: "Parallel Multi-Router Script Execution (Pre-Flight Validated)",
-      description: `Execute RouterOS configuration scripts across 2 or more MikroTik routers in parallel (or sequentially) with pre-flight syntax validation and per-router Safe Mode rollback.
+      title: "Parallel Multi-Router Script Execution (Canary, Templates, Snapshots & Pre-Flight)",
+      description: `Execute RouterOS configuration scripts across 2 or more MikroTik routers in parallel (or sequentially) with template variables, canary rollout, pre-change snapshots, pre-flight syntax validation, post-flight checks, and per-router Safe Mode rollback.
 
-Supports BOTH:
-  - Identical rollout across N routers via 'script' + ('routers' | 'tag' | 'all_routers=true')
-  - Coordinated asymmetric parallel setup via 'per_router_scripts' (e.g. WireGuard/BGP/VRRP peers where each router gets its own script in a single parallel batch)
-
-Safety workflow:
-  1. Verifies every target router profile exists before touching any device.
-  2. When validate_first=true (default) or dry_run=true, validates syntax via /console/inspect request=error on ALL target routers in parallel; if ANY router fails validation, aborts the entire batch with zero mutations.
-  3. Runs each router under a per-router mutation lock with optional RouterOS 7.18+ /safe-mode rollback and per-router audit logging.`,
+Supports:
+  - Identical or templated rollout via 'script' + 'per_router_vars' ({{router.id}}, {{router.host}}, {{vars.key}})
+  - Coordinated asymmetric setup via 'per_router_scripts' (WireGuard/BGP/VRRP peers)
+  - Canary rollout ('canary_router') — executes & verifies on 1 router first before touching the rest
+  - Pre-change snapshots ('snapshot_before=true') into /app/data/snapshots
+  - Post-flight checks ('verify_after=true', 'verify_ping="1.1.1.1"')`,
       inputSchema: FleetExecuteSchema,
       annotations: {
         readOnlyHint: false,
@@ -1395,8 +1422,9 @@ Safety workflow:
         openWorldHint: true,
       },
     },
-    async (args) =>
+    async (args, extra) =>
       runToolSafely(async () => {
+        const progress = createProgressReporter(extra);
         if (!args.script && (!args.per_router_scripts || Object.keys(args.per_router_scripts).length === 0)) {
           throw new Error("Provide 'script' and/or 'per_router_scripts'.");
         }
@@ -1432,18 +1460,57 @@ Safety workflow:
           );
         }
 
+        if (args.canary_router && !targetIds.includes(args.canary_router)) {
+          throw new Error(
+            `canary_router '${args.canary_router}' must be included in the target routers (${targetIds.join(", ")}).`
+          );
+        }
+
+        const renderTemplate = (
+          rawScript: string,
+          profile: ReturnType<typeof manager.registry.resolve>,
+          vars?: Record<string, string | number | boolean>
+        ): string => {
+          return rawScript.replace(
+            /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g,
+            (_match, key: string) => {
+              if (key === "router.id") return profile.id;
+              if (key === "router.host") return profile.host;
+              if (key === "router.tags") return profile.tags.join(",");
+              if (key.startsWith("vars.")) {
+                const varKey = key.slice(5);
+                if (vars && Object.prototype.hasOwnProperty.call(vars, varKey)) {
+                  return String(vars[varKey]);
+                }
+                throw new Error(
+                  `Unresolved template variable '{{${key}}}' for router '${profile.id}'. Provide it in 'per_router_vars.${profile.id}.${varKey}'.`
+                );
+              }
+              return _match;
+            }
+          );
+        };
+
         const plan = targetIds.map((id) => {
-          const script = args.per_router_scripts?.[id] ?? args.script;
-          if (!script) {
+          const rawScript = args.per_router_scripts?.[id] ?? args.script;
+          if (!rawScript) {
             throw new Error(
               `No script specified for router '${id}' (not in 'per_router_scripts' and no shared 'script' fallback).`
             );
           }
+          const profile = manager.registry.resolve(id);
+          const script = renderTemplate(rawScript, profile, args.per_router_vars?.[id]);
           return {
-            profile: manager.registry.resolve(id),
+            profile,
             script,
           };
         });
+
+        const totalSteps =
+          plan.length * (args.validate_first || args.dry_run ? 1 : 0) +
+          (args.snapshot_before && !args.dry_run ? plan.length : 0) +
+          (args.dry_run ? 0 : plan.length);
+        let progressCount = 0;
 
         // Phase 1: Parallel pre-flight validation across all targets
         const validationResults: Array<{
@@ -1454,6 +1521,7 @@ Safety workflow:
         }> = [];
 
         if (args.validate_first || args.dry_run) {
+          await progress.report(progressCount, totalSteps, "Phase 1: Validating syntax across targets...");
           const checks = await Promise.all(
             plan.map(async ({ profile, script }) => {
               try {
@@ -1473,12 +1541,16 @@ Safety workflow:
                       e.message !== undefined ||
                       Object.keys(e).length > 0)
                 );
+                progressCount++;
+                await progress.report(progressCount, totalSteps, `Validated ${profile.id}`);
                 return {
                   router: profile.id,
                   valid: filteredErrors.length === 0,
                   errors: filteredErrors,
                 };
               } catch (err) {
+                progressCount++;
+                await progress.report(progressCount, totalSteps, `Validation error on ${profile.id}`);
                 return {
                   router: profile.id,
                   valid: false,
@@ -1517,6 +1589,31 @@ Safety workflow:
             return toolErrorResult(
               `Pre-flight validation failed — aborted fleet execution with ZERO routers modified. Details: ${failedList}`
             );
+          }
+        }
+
+        // Phase 1.5: Optional pre-change snapshots
+        const preSnapshots: Record<string, string> = {};
+        if (args.snapshot_before) {
+          await progress.report(progressCount, totalSteps, "Capturing pre-change config snapshots...");
+          const snapResults = await Promise.all(
+            plan.map(async ({ profile }) => {
+              const exported = await exportFullRouterConfig(manager, {
+                routerId: profile.id,
+                protocol: args.protocol,
+              });
+              const meta = manager.snapshotStore.saveSnapshot({
+                routerId: profile.id,
+                rsc: exported.rsc,
+                label: "pre-fleet-execute",
+              });
+              progressCount++;
+              await progress.report(progressCount, totalSteps, `Snapshotted ${profile.id}`);
+              return { id: profile.id, snapshotId: meta.id };
+            })
+          );
+          for (const s of snapResults) {
+            preSnapshots[s.id] = s.snapshotId;
           }
         }
 
@@ -1560,22 +1657,70 @@ Safety workflow:
                 throw new Error(`RouterOS /execute failed: ${retText}`);
               }
 
+              // Optional post-flight verification
+              let verification: Record<string, unknown> | undefined;
+              if (args.verify_after || args.verify_ping) {
+                verification = {};
+                if (args.verify_after) {
+                  const idRes = await manager.queryMenu({
+                    routerId: profile.id,
+                    menuPath: "system/identity",
+                    proplist: ["name"],
+                    protocol: args.protocol,
+                  });
+                  verification.reachable = true;
+                  verification.identity = idRes.items[0]?.name;
+                }
+                if (args.verify_ping) {
+                  const pingRes = await manager.runCommand({
+                    routerId: profile.id,
+                    commandPath: "ping",
+                    params: { address: args.verify_ping, count: 2 },
+                    protocol: args.protocol,
+                    timeoutMs: 15000,
+                  });
+                  const rows = Array.isArray(pingRes.data)
+                    ? (pingRes.data as Record<string, unknown>[])
+                    : [pingRes.data as Record<string, unknown>];
+                  const received = rows.some(
+                    (r) =>
+                      Number(r.received ?? 0) > 0 ||
+                      (r.time !== undefined && String(r.status ?? "") !== "timeout")
+                  );
+                  verification.ping_target = args.verify_ping;
+                  verification.ping_ok = received;
+                  if (!received) {
+                    throw new Error(
+                      `Post-flight verify_ping to '${args.verify_ping}' failed (0 replies) on '${profile.id}'.`
+                    );
+                  }
+                }
+              }
+
+              progressCount++;
+              await progress.report(progressCount, totalSteps, `Applied on ${profile.id}`);
+
               return {
                 router: profile.id,
                 protocol: res.protocol,
                 status: "ok",
                 durationMs: Date.now() - startedAt,
                 safe_mode: args.safe_mode,
+                ...(preSnapshots[profile.id] ? { pre_snapshot_id: preSnapshots[profile.id] } : {}),
+                ...(verification ? { verification } : {}),
                 output: res.data,
               };
             } catch (err) {
               status = "error";
               errorText = err instanceof Error ? err.message : String(err);
+              progressCount++;
+              await progress.report(progressCount, totalSteps, `Failed on ${profile.id}`);
               return {
                 router: profile.id,
                 status: "error",
                 durationMs: Date.now() - startedAt,
                 safe_mode: args.safe_mode,
+                ...(preSnapshots[profile.id] ? { pre_snapshot_id: preSnapshots[profile.id] } : {}),
                 error: errorText,
               };
             } finally {
@@ -1605,24 +1750,51 @@ Safety workflow:
         };
 
         const executionResults: Record<string, unknown>[] = [];
-        if (args.execution_mode === "parallel") {
-          const settled = await Promise.all(plan.map((item) => runSingleTarget(item)));
-          executionResults.push(...settled);
-        } else {
-          let stopped = false;
-          for (const item of plan) {
-            if (stopped) {
+        let remainingPlan = plan;
+        let canaryAborted = false;
+
+        // Canary Phase (optional): execute & verify canary_router first
+        if (args.canary_router) {
+          const canaryItem = plan.find((p) => p.profile.id === args.canary_router)!;
+          remainingPlan = plan.filter((p) => p.profile.id !== args.canary_router);
+          await progress.report(progressCount, totalSteps, `Canary: executing on ${canaryItem.profile.id}...`);
+          const canaryRes = await runSingleTarget(canaryItem);
+          canaryRes.canary = true;
+          executionResults.push(canaryRes);
+          if (canaryRes.status !== "ok") {
+            canaryAborted = true;
+            for (const item of remainingPlan) {
               executionResults.push({
                 router: item.profile.id,
                 status: "skipped",
-                reason: "Skipped due to stop_on_error after prior router failure",
+                reason: `Skipped because canary_router '${args.canary_router}' failed`,
               });
-              continue;
             }
-            const res = await runSingleTarget(item);
-            executionResults.push(res);
-            if (args.stop_on_error && res.status === "error") {
-              stopped = true;
+          }
+        }
+
+        if (!canaryAborted && remainingPlan.length > 0) {
+          if (args.execution_mode === "parallel") {
+            const settled = await Promise.all(
+              remainingPlan.map((item) => runSingleTarget(item))
+            );
+            executionResults.push(...settled);
+          } else {
+            let stopped = false;
+            for (const item of remainingPlan) {
+              if (stopped) {
+                executionResults.push({
+                  router: item.profile.id,
+                  status: "skipped",
+                  reason: "Skipped due to stop_on_error after prior router failure",
+                });
+                continue;
+              }
+              const res = await runSingleTarget(item);
+              executionResults.push(res);
+              if (args.stop_on_error && res.status === "error") {
+                stopped = true;
+              }
             }
           }
         }
@@ -1632,13 +1804,15 @@ Safety workflow:
         const skipped = executionResults.filter((r) => r.status === "skipped").length;
 
         return buildSingleResult({
-          title: `Fleet Execution (${succeeded}/${plan.length} succeeded${failed ? `, ${failed} failed` : ""}${skipped ? `, ${skipped} skipped` : ""})`,
+          title: `Fleet Execution (${succeeded}/${plan.length} succeeded${failed ? `, ${failed} failed` : ""}${skipped ? `, ${skipped} skipped` : ""}${canaryAborted ? " — canary aborted" : ""})`,
           router: "fleet",
           protocol: "gateway",
           data: {
             execution_mode: args.execution_mode,
             safe_mode: args.safe_mode,
             validated_before_run: args.validate_first,
+            ...(args.canary_router ? { canary_router: args.canary_router, canary_aborted: canaryAborted } : {}),
+            ...(args.snapshot_before ? { pre_snapshots: preSnapshots } : {}),
             total: plan.length,
             succeeded,
             failed,

@@ -9,6 +9,7 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { GatewayRuntimeConfig } from "../config/schema.js";
 import { RouterManager } from "../clients/router-manager.js";
 import { SERVER_NAME, SERVER_VERSION, createMikrotikMcpServer } from "./mcp-factory.js";
+import { mountDashboardRoutes } from "./dashboard.js";
 
 interface ActiveSession {
   transport: StreamableHTTPServerTransport;
@@ -17,6 +18,7 @@ interface ActiveSession {
   createdAt: number;
   lastActive: number;
   clientId: string;
+  accessMode: "admin" | "readonly";
 }
 
 export interface HttpGatewayHandle {
@@ -105,7 +107,11 @@ function buildHostValidationPolicy(runtime: GatewayRuntimeConfig): HostValidatio
       continue;
     }
     if (entry === "*") {
-      if (runtime.allowInsecureNoAuth && runtime.bearerTokens.length === 0) {
+      if (
+        runtime.allowInsecureNoAuth &&
+        (runtime.bearerTokens ?? []).length === 0 &&
+        (runtime.readOnlyTokens ?? []).length === 0
+      ) {
         throw new Error(
           "Refusing wildcard MCP_ALLOWED_HOSTS=* when Bearer auth is disabled (MCP_ALLOW_INSECURE_NO_AUTH=true)."
         );
@@ -200,9 +206,15 @@ export async function startHttpGateway(
   runtime: GatewayRuntimeConfig,
   manager: RouterManager
 ): Promise<HttpGatewayHandle> {
-  if (!runtime.allowInsecureNoAuth && runtime.bearerTokens.length === 0) {
+  const adminTokens = runtime.bearerTokens ?? [];
+  const readOnlyTokens = runtime.readOnlyTokens ?? [];
+  if (
+    !runtime.allowInsecureNoAuth &&
+    adminTokens.length === 0 &&
+    readOnlyTokens.length === 0
+  ) {
     throw new Error(
-      "Refusing to start HTTP gateway without Bearer auth: set MCP_BEARER_TOKEN (or MCP_BEARER_TOKENS), " +
+      "Refusing to start HTTP gateway without Bearer auth: set MCP_BEARER_TOKEN (or MCP_BEARER_TOKENS / MCP_READONLY_TOKENS), " +
         "or explicitly set MCP_ALLOW_INSECURE_NO_AUTH=true for isolated local testing."
     );
   }
@@ -229,27 +241,47 @@ export async function startHttpGateway(
   });
 
   const authMiddlewares: RequestHandler[] = [];
-  if (runtime.bearerTokens.length > 0) {
-    const allowedDigests = runtime.bearerTokens.map(sha256Digest);
+  const adminDigests = adminTokens.map(sha256Digest);
+  const readOnlyDigests = readOnlyTokens.map(sha256Digest);
+  const authRequired = adminDigests.length > 0 || readOnlyDigests.length > 0;
+
+  if (authRequired) {
     authMiddlewares.push(
       requireBearerAuth({
         verifier: {
           verifyAccessToken: async (token: string) => {
-            const matchedIdx = constantTimeTokenMatch(token, allowedDigests);
-            if (matchedIdx < 0) {
-              throw new InvalidTokenError("Invalid bearer token");
+            const adminIdx = constantTimeTokenMatch(token, adminDigests);
+            if (adminIdx >= 0) {
+              return {
+                token,
+                clientId: `gateway-admin-${adminIdx + 1}`,
+                scopes: ["mikrotik:admin"],
+                expiresAt: Math.floor(Date.now() / 1000) + 3600,
+              };
             }
-            return {
-              token,
-              clientId: `gateway-client-${matchedIdx + 1}`,
-              scopes: ["mikrotik:admin"],
-              expiresAt: Math.floor(Date.now() / 1000) + 3600,
-            };
+            const roIdx = constantTimeTokenMatch(token, readOnlyDigests);
+            if (roIdx >= 0) {
+              return {
+                token,
+                clientId: `gateway-ro-${roIdx + 1}`,
+                scopes: ["mikrotik:read"],
+                expiresAt: Math.floor(Date.now() / 1000) + 3600,
+              };
+            }
+            throw new InvalidTokenError("Invalid bearer token");
           },
         },
       })
     );
   }
+
+  const resolveAccessMode = (req: Request): "admin" | "readonly" => {
+    if (runtime.readOnlyMode) return "readonly";
+    const scopes = req.auth?.scopes ?? [];
+    if (scopes.includes("mikrotik:admin")) return "admin";
+    if (scopes.includes("mikrotik:read")) return "readonly";
+    return runtime.readOnlyMode ? "readonly" : "admin";
+  };
 
   const statelessMode =
     process.env.MCP_SESSION_MODE?.trim().toLowerCase() === "stateless";
@@ -303,7 +335,10 @@ export async function startHttpGateway(
         const releaseIfIdle = () => {
           if (responseClosed && activeTools === 0) statelessCleanups.delete(cleanup);
         };
+        const accessMode = resolveAccessMode(req);
         const mcpServer = createMikrotikMcpServer(manager, {
+          accessMode,
+          denyPowerActions: runtime.denyPowerActions,
           onToolStart: () => {
             // The SDK may finish validation after the HTTP client has gone away.
             if (responseClosed) throw new Error("Client disconnected before tool execution");
@@ -364,7 +399,11 @@ export async function startHttpGateway(
           return;
         }
 
-        const mcpServer = createMikrotikMcpServer(manager);
+        const accessMode = resolveAccessMode(req);
+        const mcpServer = createMikrotikMcpServer(manager, {
+          accessMode,
+          denyPowerActions: runtime.denyPowerActions,
+        });
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => crypto.randomUUID(),
           enableJsonResponse,
@@ -377,6 +416,7 @@ export async function startHttpGateway(
               createdAt: now,
               lastActive: now,
               clientId: requestClientId(req),
+              accessMode,
             });
           },
         });
@@ -509,6 +549,10 @@ export async function startHttpGateway(
   app.post(runtime.httpPath, ...authMiddlewares, postHandler);
   app.get(runtime.httpPath, ...authMiddlewares, getHandler);
   app.delete(runtime.httpPath, ...authMiddlewares, deleteHandler);
+
+  if (runtime.dashboardEnabled !== false) {
+    mountDashboardRoutes(app, manager, authMiddlewares, runtime.readOnlyMode);
+  }
 
   const server = await new Promise<HttpServer>((resolve, reject) => {
     const httpServer = app.listen(runtime.httpPort, runtime.httpHost, () => {

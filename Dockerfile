@@ -16,11 +16,11 @@ RUN APP_VERSION="$(node -p "require('./package.json').version")" && \
 
 FROM alpine:3.20
 
-ARG APP_VERSION=1.3.0
+ARG APP_VERSION=2.0.0
 
 LABEL org.opencontainers.image.source="https://github.com/aligorov/routeros-aligorov" \
       org.opencontainers.image.version="${APP_VERSION}" \
-      org.opencontainers.image.description="Multi-Router MCP Gateway for MikroTik RouterOS 7.24+"
+      org.opencontainers.image.description="Multi-Router MCP Gateway for MikroTik RouterOS 7.24+ (v2.0 Fleet Edition)"
 
 WORKDIR /app
 ENV NODE_ENV=production \
@@ -29,6 +29,7 @@ ENV NODE_ENV=production \
     MCP_PORT=3000 \
     MCP_PATH=/mcp \
     MCP_AUDIT_LOG_PATH=/app/data/mcp-audit.jsonl \
+    MCP_SNAPSHOT_DIR=/app/data/snapshots \
     MIKROTIK_ROUTER_AUDIT_LOG=true \
     MIKROTIK_ROUTER_LOG_MARKERS=true \
     TZ=UTC
@@ -36,9 +37,9 @@ ENV NODE_ENV=production \
 RUN apk add --no-cache nodejs ca-certificates && \
     addgroup -S -g 10001 mcp && \
     adduser -S -D -H -u 10001 -G mcp mcp && \
-    mkdir -p /app/dist /app/config /app/data && \
-    chown mcp:mcp /app/config /app/data && \
-    chmod 700 /app/data
+    mkdir -p /app/dist /app/config /app/data /app/data/snapshots && \
+    chown -R mcp:mcp /app/config /app/data && \
+    chmod 700 /app/data /app/data/snapshots
 
 COPY --from=builder /build/index.cjs /app/dist/index.cjs
 COPY docker/entrypoint.sh /entrypoint.sh

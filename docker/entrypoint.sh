@@ -4,9 +4,12 @@ set -eu
 mkdir -p /app/config /app/data
 chmod 700 /app/data 2>/dev/null || true
 
-# 0. Container audit logging defaults
+# 0. Container audit & snapshot storage defaults
 if [ -z "${MCP_AUDIT_LOG_PATH:-}" ]; then
     export MCP_AUDIT_LOG_PATH=/app/data/mcp-audit.jsonl
+fi
+if [ -z "${MCP_SNAPSHOT_DIR:-}" ]; then
+    export MCP_SNAPSHOT_DIR=/app/data/snapshots
 fi
 if [ -z "${MIKROTIK_ROUTER_AUDIT_LOG:-}" ]; then
     export MIKROTIK_ROUTER_AUDIT_LOG=true
@@ -88,11 +91,22 @@ expand_auto_hosts() {
     GW_IP="$2"
     DEFAULT_ID="${MIKROTIK_ROUTER_ID:-local-router}"
     RAW_LIST="$RAW_LIST" GW_IP="$GW_IP" DEFAULT_ID="$DEFAULT_ID" node -e '
-      const raw = (process.env.RAW_LIST || "").split(/[,;\n]/).map((s) => s.trim()).filter(Boolean);
+      const rawStr = process.env.RAW_LIST || "";
+      const raw = [];
+      let cur = "", depth = 0;
+      for (const ch of rawStr) {
+        if (ch === "[") { depth++; cur += ch; }
+        else if (ch === "]") { depth = Math.max(0, depth - 1); cur += ch; }
+        else if ((ch === "," || ch === ";" || ch === "\n") && depth === 0) {
+          if (cur.trim()) raw.push(cur.trim());
+          cur = "";
+        } else { cur += ch; }
+      }
+      if (cur.trim()) raw.push(cur.trim());
       const gw = process.env.GW_IP || "";
       const defaultId = process.env.DEFAULT_ID || "local-router";
       const multi = raw.length > 1;
-      const autoRe = /^(([a-zA-Z0-9._-]+)=)?(https?:\/\/)?auto(:(\d+))?$/i;
+      const autoRe = /^(([a-zA-Z0-9._-]+)=)?(https?:\/\/)?auto(:(\d+))?(\[[a-zA-Z0-9._-]+(?:,[a-zA-Z0-9._-]+)*\])?$/i;
       const out = [];
       for (const token of raw) {
         const m = autoRe.exec(token);
@@ -107,14 +121,15 @@ expand_auto_hosts() {
         const explicitPrefix = m[1] || "";
         const scheme = m[3] || "";
         const portPart = m[4] || "";
+        const tagPart = m[6] || "";
         const prefix = explicitPrefix || (multi ? `${defaultId}=` : "");
-        out.push(`${prefix}${scheme}${gw}${portPart}`);
+        out.push(`${prefix}${scheme}${gw}${portPart}${tagPart}`);
       }
       process.stdout.write(out.join(","));
     '
 }
 
-if printf '%s,%s' "${MIKROTIK_HOST:-}" "${MIKROTIK_HOSTS:-}" | grep -Eiq '(^|[,;])[[:space:]]*([A-Za-z0-9._-]+=)?(https?://)?auto(:[0-9]+)?([[:space:]]*([,;]|$))'; then
+if printf '%s,%s' "${MIKROTIK_HOST:-}" "${MIKROTIK_HOSTS:-}" | grep -Eiq '(^|[,;])[[:space:]]*([A-Za-z0-9._-]+=)?(https?://)?auto(:[0-9]+)?(\[[A-Za-z0-9._,-]+\])?([[:space:]]*([,;]|$))'; then
     DETECTED_GW="$(detect_gateway_ip)"
     if [ -n "$DETECTED_GW" ]; then
         printf '[entrypoint] Auto-detected MikroTik gateway host: %s\n' "$DETECTED_GW" >&2

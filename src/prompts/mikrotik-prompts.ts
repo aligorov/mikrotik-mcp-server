@@ -7,7 +7,7 @@ export function registerMikrotikPrompts(server: McpServer): void {
     {
       title: "Design & Implement RouterOS Solution with Full Config Context",
       description:
-        "Workflow prompt: load the complete router context before designing and applying any RouterOS 7.24+ configuration changes",
+        "Workflow prompt: load complete router context, capture a local snapshot, validate syntax, and apply safely",
       argsSchema: {
         router: z.string().optional().describe("Target router profile ID"),
         goal: z.string().describe("What solution/feature to design and implement"),
@@ -24,11 +24,11 @@ export function registerMikrotikPrompts(server: McpServer): void {
               `Goal: ${goal}`,
               "",
               "Follow this exact RouterOS 7.24+ engineering workflow:",
-              "1. Call `mikrotik_router_snapshot` (and `mikrotik_export_config` if deep config inspection is needed) to understand ALL existing interfaces, bridges/VLANs, IP/routing tables, firewall chains/lists, WireGuard/VPNs, DNS/DHCP, scripts, and recent problem logs.",
-              "2. If using unfamiliar or RouterOS 7.24+ specific menus, call `mikrotik_console_inspect` (`request=syntax`) to verify exact parameter names on the live device.",
-              "3. Design a solution that fits cleanly into the existing addressing, interface lists, firewall structure, and routing marks without breaking management access.",
+              "1. Call `mikrotik_router_snapshot` (and `mikrotik_export_config` if deep inspection is needed) to understand ALL existing interfaces, bridges/VLANs, IP/routing tables, firewall chains/lists, WireGuard/VPNs, ZeroTier, QoS queues, DNS/DHCP, scripts, and recent problem logs.",
+              "2. Capture a pre-change local snapshot via `mikrotik_config_snapshots(action='capture', label='pre-change')` so exact line-by-line diffs can be reviewed afterward.",
+              "3. If using unfamiliar or ROS 7.24+ specific menus, call `mikrotik_console_inspect(request='syntax')` to verify exact parameter names on the live device.",
               "4. Validate any RouterOS commands/scripts via `mikrotik_validate_script` before applying.",
-              "5. Apply changes using the domain tools (or `mikrotik_rest_request` / `mikrotik_api_command`), verify logs (`mikrotik_get_logs`) and connectivity (`mikrotik_ping` / `mikrotik_monitor_traffic`).",
+              "5. Apply changes using domain tools or `mikrotik_execute_script(safe_mode=true)` (or persistent Binary API `mikrotik_safe_mode`), then verify with `mikrotik_config_snapshots(action='diff')`, `mikrotik_get_logs`, and `mikrotik_ping`.",
             ].join("\n"),
           },
         },
@@ -41,7 +41,7 @@ export function registerMikrotikPrompts(server: McpServer): void {
     {
       title: "Interconnect Multiple MikroTik Routers",
       description:
-        "Workflow prompt for designing and verifying multi-router links (WireGuard, IPsec, GRE, BGP/OSPF, routing, firewall)",
+        "Workflow prompt for designing, applying in parallel, and verifying multi-router links (WireGuard, ZeroTier, IPsec, BGP/OSPF, VRRP)",
       argsSchema: {
         routers: z.string().describe("Comma-separated router IDs to interconnect"),
         topology: z
@@ -60,10 +60,11 @@ export function registerMikrotikPrompts(server: McpServer): void {
               `Requested topology: ${topology}`,
               "",
               "Workflow:",
-              "1. Call `mikrotik_fleet_overview` with `include_interconnects=true` to map all existing subnets, WAN IPs, WireGuard ports/keys, BGP ASNs, and OSPF instances across the routers.",
+              "1. Call `mikrotik_topology_map` and `mikrotik_fleet_overview(include_interconnects=true)` to map all existing subnets, WAN IPs, WireGuard ports/keys, BGP ASNs, OSPF instances, and VRRP pairs.",
               "2. Call `mikrotik_router_snapshot` on each participating router to check firewall input/forward rules, interface lists, NAT exemptions, and MTU.",
-              "3. Plan non-overlapping tunnel /30 or /31 subnets, firewall accept rules (e.g. UDP listen-port on input, tunnel traffic on forward, NAT bypass if needed), and routing (static or BGP/OSPF).",
-              "4. Configure all routers consistently, then verify handshakes/sessions (`mikrotik_manage_wireguard` / `mikrotik_manage_routing`), end-to-end reachability (`mikrotik_ping`), and logs (`mikrotik_analyze_logs`).",
+              "3. Capture pre-change snapshots (`mikrotik_config_snapshots(action='capture', routers=[...])`).",
+              "4. Plan non-overlapping tunnel /30 or /31 subnets, firewall accept rules, NAT bypass, and routing. Validate asymmetric scripts across all targets in one shot using `mikrotik_fleet_execute(per_router_scripts=..., dry_run=true)`.",
+              "5. Apply with `mikrotik_fleet_execute(per_router_scripts=..., safe_mode=true, verify_after=true)`, then re-run `mikrotik_topology_map` and `mikrotik_ping` to verify handshakes and end-to-end reachability.",
             ].join("\n"),
           },
         },
@@ -74,9 +75,9 @@ export function registerMikrotikPrompts(server: McpServer): void {
   server.registerPrompt(
     "triage-logs-and-remediate",
     {
-      title: "Monitor & Triage Logs, Root-Cause & Remediate",
+      title: "Monitor & Triage Logs, Incidents, Root-Cause & Remediate",
       description:
-        "Workflow prompt for log monitoring, pattern analysis, root-cause inspection, and applying fixes",
+        "Workflow prompt for incident sweep, log pattern analysis, hardware/CPU/traffic profiling, and remediation",
       argsSchema: {
         router: z.string().optional().describe("Router ID (or 'fleet' for all routers)"),
         symptom: z.string().optional().describe("Observed symptom or incident description"),
@@ -90,13 +91,13 @@ export function registerMikrotikPrompts(server: McpServer): void {
             type: "text",
             text: [
               `Target: ${router ?? "all configured routers"}`,
-              `Symptom: ${symptom ?? "General health and error log audit"}`,
+              `Symptom: ${symptom ?? "General health, incidents, and error log audit"}`,
               "",
               "Workflow:",
-              "1. Run `mikrotik_analyze_logs` (set `all_routers=true` for fleet triage) to identify recurring errors, warnings, auth failures, link flaps, BGP/OSPF drops, or script permission errors.",
-              "2. If actively reproducing an issue, run `mikrotik_watch_logs` (Binary API `/log/listen`) and/or `mikrotik_torch` / `mikrotik_monitor_traffic`.",
-              "3. Cross-reference findings against live config (`mikrotik_router_snapshot` or relevant domain tool).",
-              "4. Propose and apply the fix (updating config, firewall, routing, or logging rules via `mikrotik_manage_logging`), then verify the error stops recurring in `mikrotik_watch_logs`.",
+              "1. Run `mikrotik_fleet_incidents(action='check_now')` and `mikrotik_analyze_logs(all_routers=true)` to identify open incidents, recurring errors, auth failures, link flaps, BGP/OSPF drops, or script permission errors.",
+              "2. For performance/link symptoms, run `mikrotik_diagnostics(tool='cpu_profile')`, `mikrotik_diagnostics(tool='top_connections')`, `mikrotik_diagnostics(tool='sfp_ddm')`, `mikrotik_watch_logs`, or `mikrotik_torch`.",
+              "3. Cross-reference findings against live config (`mikrotik_router_snapshot` or `mikrotik_config_snapshots(action='diff')` to see recent config edits).",
+              "4. Apply the fix safely (using Safe Mode), then confirm in `mikrotik_watch_logs` and resolve the incident via `mikrotik_fleet_incidents`.",
             ].join("\n"),
           },
         },
@@ -129,7 +130,7 @@ export function registerMikrotikPrompts(server: McpServer): void {
               "1. Inspect the router first with `mikrotik_router_snapshot` so interface names, address lists, comments, and existing scripts/schedulers match reality.",
               "2. Write clean RouterOS 7.24+ script syntax using `:local`, `:onerror err in={...} do={...}`, `:retry`, and idempotent `[find where ...]` checks.",
               "3. Validate the exact script via `mikrotik_validate_script` against the target router BEFORE saving or running it.",
-              "4. Save via `mikrotik_manage_files_and_backups` (`action='upsert_script'` and optionally `upsert_scheduler`), test execution, and confirm in `mikrotik_get_logs`.",
+              "4. Save via `mikrotik_manage_files_and_backups(action='upsert_script')` (or deploy fleet-wide via `mikrotik_fleet_execute(dry_run=true)`), test execution with `safe_mode=true`, and confirm in `mikrotik_get_logs`.",
             ].join("\n"),
           },
         },
@@ -164,11 +165,91 @@ export function registerMikrotikPrompts(server: McpServer): void {
               `Requirements: ${requirements ?? "Full HA VRRP + connection tracking sync + config parity/sync"}`,
               "",
               "Follow this exact RouterOS 7.24+ VRRP HA Cluster workflow:",
-              "1. Run `mikrotik_compare_routers` and `mikrotik_router_snapshot` on BOTH routers (`primary_router` and `secondary_router`) to understand their complete configs, ROS versions, interfaces, VLANs, IP addresses, firewall, NAT, DHCP, DNS, routing, and scripts.",
-              "2. Identify conflicts or improvements: check RouterOS version parity, physical/VLAN interface symmetry, per-node base IPs vs `/32` VIPs on VRRP interfaces, and input firewall rules allowing VRRP (IP protocol `112`, `224.0.0.18` / `FF02::12`) + conntrack sync (UDP `8275`).",
-              "3. Configure `/ip/firewall/connection/tracking` (`enabled=yes`) on BOTH nodes, configure VRRP interfaces with `group-authority=self` on the lead VRRP and `group-authority=<lead-vrrp>` on followers for atomic failover, and enable `sync-connection-tracking=yes` ONLY on that lead group-authority VRRP interface (with explicit `remote-address` over the sync link).",
-              "4. Synchronize firewall filter/NAT/address-lists, DHCP/DNS/routes/scripts cleanly (and optionally install an automated ROS 7.24+ config-sync script validated with `mikrotik_validate_script`).",
-              "5. Verify with `mikrotik_compare_routers`, `mikrotik_manage_interface` (`target='vrrp'`), `mikrotik_watch_logs`, and `mikrotik_ping`.",
+              "1. Run `mikrotik_compare_routers`, `mikrotik_fleet_updates`, and `mikrotik_security_audit` on BOTH routers to verify RouterOS version parity, firmware parity, VRRP configuration, and firewall rules.",
+              "2. Capture pre-change snapshots of both nodes with `mikrotik_config_snapshots(action='capture', routers=[...], label='pre-vrrp')`.",
+              "3. Ensure `/ip/firewall/connection/tracking` (`enabled=yes`) on BOTH nodes, configure VRRP interfaces with `group-authority=self` on the lead VRRP and `group-authority=<lead-vrrp>` on followers, and enable `sync-connection-tracking=yes` ONLY on that lead VRRP interface (with `remote-address` over the sync link and firewall input allow for protocol 112 + UDP 8275).",
+              "4. Generate and validate sync changes via `mikrotik_fleet_diff(baseline_router=..., generate_sync_script=true)` and apply with `mikrotik_fleet_execute(safe_mode=true, verify_after=true)`.",
+              "5. Verify parity with `mikrotik_compare_routers`, `mikrotik_topology_map`, and `mikrotik_watch_logs`.",
+            ].join("\n"),
+          },
+        },
+      ],
+    })
+  );
+
+  server.registerPrompt(
+    "audit-fleet-security",
+    {
+      title: "Full Fleet Security Hardening, Firmware & Drift Audit",
+      description:
+        "End-to-end workflow prompt for auditing security posture, RouterOS/firmware parity, topology health, and config drift across all routers",
+      argsSchema: {
+        baseline_router: z
+          .string()
+          .optional()
+          .describe("Optional golden reference router ID for N-way fleet drift comparison"),
+        tag: z
+          .string()
+          .optional()
+          .describe("Optional router tag to scope the audit"),
+      },
+    },
+    async ({ baseline_router, tag }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: [
+              `Scope: ${tag ? `routers with tag '${tag}'` : "entire configured MikroTik fleet"}`,
+              `Baseline router: ${baseline_router ?? "(auto-select highest-scoring router if comparing drift)"}`,
+              "",
+              "Follow this Fleet Audit & Hardening workflow:",
+              "1. Run `mikrotik_test_connection(all_routers=true)` and `mikrotik_security_audit(all_routers=true)` (or filtered by `tag`) to score every router and list all critical/high/medium security & storage findings.",
+              "2. Run `mikrotik_fleet_updates` to inspect RouterOS version skew and pending RouterBOARD firmware upgrades.",
+              "3. Run `mikrotik_topology_map` to verify all WireGuard, VRRP, BGP, and OSPF links are healthy.",
+              "4. If 2+ routers are active, run `mikrotik_fleet_diff(baseline_router=..., generate_sync_script=true)` to identify firewall/DNS/address-list/NTP/script drift.",
+              "5. Present a prioritized remediation plan (Critical -> High -> Medium) and, once approved by the user, execute safely with `mikrotik_fleet_execute(snapshot_before=true, dry_run=true)` followed by canary rollout.",
+            ].join("\n"),
+          },
+        },
+      ],
+    })
+  );
+
+  server.registerPrompt(
+    "fleet-rollout-safe",
+    {
+      title: "Safe Canary Fleet Configuration Rollout",
+      description:
+        "Production-grade rollout workflow: pre-change snapshots -> dry-run syntax check -> canary router -> parallel rollout -> post-flight diff",
+      argsSchema: {
+        canary_router: z.string().describe("First router ID to test the change on before rolling out to the rest"),
+        target_description: z.string().describe("Target routers or tag (e.g. 'all_routers' or tag='branch')"),
+        change: z.string().describe("Configuration change to deploy across the fleet"),
+      },
+    },
+    async ({ canary_router, target_description, change }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: [
+              `Canary router: ${canary_router}`,
+              `Targets: ${target_description}`,
+              `Requested change: ${change}`,
+              "",
+              "Follow this exact production rollout workflow:",
+              "1. Inspect current state via `mikrotik_fleet_overview` (and `mikrotik_router_snapshot` on the canary) to ensure scripts are idempotent and won't lock out management access.",
+              "2. Write a shared templated script (`{{router.id}}`, `{{vars.xxx}}`) or `per_router_scripts` map.",
+              "3. Validate syntax across ALL target routers with zero mutations: `mikrotik_fleet_execute(..., dry_run=true)`.",
+              "4. Execute with full safeguards: `mikrotik_fleet_execute(..., canary_router='" +
+                canary_router +
+                "', snapshot_before=true, safe_mode=true, verify_after=true)`.",
+              "5. Review exact config changes with `mikrotik_config_snapshots(action='diff', router='" +
+                canary_router +
+                "', from_snapshot='latest', to_snapshot='live')` and verify fleet health via `mikrotik_fleet_incidents(action='check_now')`.",
             ].join("\n"),
           },
         },

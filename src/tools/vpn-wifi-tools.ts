@@ -11,6 +11,7 @@ import {
   ResponseFormatSchema,
   RouterParamShape,
   resolveRouterParam,
+  buildSingleResult,
   executeCrudAction,
   runToolSafely,
 } from "./helpers.js";
@@ -215,6 +216,108 @@ export function registerVpnAndWifiTools(
           menuPath: meta.menu,
           singleton: meta.singleton,
           titlePrefix: `VPN (${args.target})`,
+          action: args.action,
+          id: args.id,
+          params: args.params,
+          filterParams: args.filter,
+          proplist: args.proplist,
+          orderBy: args.order_by,
+          protocol: args.protocol,
+          limit: args.limit,
+          offset: args.offset,
+          responseFormat: args.response_format,
+        });
+      })
+  );
+
+  const ManageCloudZeroTierSchema = z
+    .object({
+      ...RouterParamShape,
+      target: z
+        .enum([
+          "cloud",
+          "bth_users",
+          "zerotier",
+          "zerotier_interface",
+          "zerotier_controller",
+          "zerotier_controller_member",
+        ])
+        .describe(
+          "Subsystems: 'cloud' (/ip/cloud DDNS & Back-to-Home), 'bth_users' (/ip/cloud/back-to-home-users), 'zerotier' (/zerotier instance), 'zerotier_interface' (/zerotier/interface), 'zerotier_controller' (/zerotier/controller), 'zerotier_controller_member' (/zerotier/controller/member)"
+        ),
+      action: z
+        .enum([
+          "list",
+          "add",
+          "set",
+          "remove",
+          "enable",
+          "disable",
+          "force_update",
+        ])
+        .default("list")
+        .describe("CRUD action, or 'force_update' on target='cloud' (/ip/cloud/force-update)"),
+      id: z.string().optional().describe("Item .id or name"),
+      params: AnyParamsRecordSchema.describe(
+        "Properties for add/set (e.g. ddns-enabled, back-to-home-vpn, network, instance, allow-default, allow-managed, authorized)"
+      ),
+      filter: FilterRecordSchema,
+      proplist: ProplistParamSchema,
+      order_by: OrderByParamSchema,
+      protocol: ProtocolSchema,
+      ...PaginationShape,
+      response_format: ResponseFormatSchema,
+    })
+    .strict();
+
+  server.registerTool(
+    "mikrotik_manage_cloud_and_zerotier",
+    {
+      title: "Manage MikroTik IP Cloud, Back-to-Home (BTH) & ZeroTier",
+      description: `Inspect and configure RouterOS 7.24+ IP Cloud DDNS / Back-to-Home VPN (/ip/cloud, /ip/cloud/back-to-home-users, force-update) and ZeroTier SD-WAN overlays (/zerotier, /zerotier/interface, /zerotier/controller, /zerotier/controller/member).`,
+      inputSchema: ManageCloudZeroTierSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      runToolSafely(async () => {
+        if (args.action === "force_update") {
+          if (args.target !== "cloud") {
+            throw new Error("action='force_update' is only supported for target='cloud'.");
+          }
+          const res = await manager.runCommand({
+            routerId: resolveRouterParam(args),
+            commandPath: "ip/cloud/force-update",
+            params: {},
+            protocol: args.protocol,
+          });
+          return buildSingleResult({
+            title: "IP Cloud Force Update",
+            router: res.routerId,
+            protocol: res.protocol,
+            data: res.data,
+            responseFormat: args.response_format,
+          });
+        }
+
+        const menuMap: Record<string, { menu: string; singleton?: boolean }> = {
+          cloud: { menu: "ip/cloud", singleton: true },
+          bth_users: { menu: "ip/cloud/back-to-home-users" },
+          zerotier: { menu: "zerotier" },
+          zerotier_interface: { menu: "zerotier/interface" },
+          zerotier_controller: { menu: "zerotier/controller" },
+          zerotier_controller_member: { menu: "zerotier/controller/member" },
+        };
+        const meta = menuMap[args.target];
+        return executeCrudAction(manager, {
+          routerId: resolveRouterParam(args),
+          menuPath: meta.menu,
+          singleton: meta.singleton,
+          titlePrefix: `Cloud/ZeroTier (${args.target})`,
           action: args.action,
           id: args.id,
           params: args.params,

@@ -97,9 +97,69 @@ export function toolErrorResult(message: string): CallToolResult {
   };
 }
 
-export function toolTextResult(text: string): CallToolResult {
+export function toolTextResult(
+  text: string,
+  structuredContent?: Record<string, unknown>
+): CallToolResult {
+  if (structuredContent) {
+    return {
+      content: [{ type: "text", text }],
+      structuredContent,
+    };
+  }
   return {
     content: [{ type: "text", text }],
+  };
+}
+
+export interface ProgressReporter {
+  readonly enabled: boolean;
+  report(progress: number, total?: number, message?: string): Promise<void>;
+}
+
+/**
+ * Create a best-effort MCP `notifications/progress` reporter from tool handler `extra`.
+ */
+export function createProgressReporter(extra: unknown): ProgressReporter {
+  const ctx = extra as
+    | {
+        _meta?: { progressToken?: string | number };
+        sendNotification?: (notification: {
+          method: "notifications/progress";
+          params: {
+            progressToken: string | number;
+            progress: number;
+            total?: number;
+            message?: string;
+          };
+        }) => Promise<void>;
+      }
+    | undefined;
+  const token = ctx?._meta?.progressToken;
+  const send = ctx?.sendNotification;
+  if (token === undefined || typeof send !== "function") {
+    return {
+      enabled: false,
+      report: async () => {},
+    };
+  }
+  return {
+    enabled: true,
+    report: async (progress: number, total?: number, message?: string) => {
+      try {
+        await send({
+          method: "notifications/progress",
+          params: {
+            progressToken: token,
+            progress,
+            ...(total !== undefined ? { total } : {}),
+            ...(message ? { message } : {}),
+          },
+        });
+      } catch {
+        // Best-effort: never fail a tool call because a client dropped progress streaming
+      }
+    },
   };
 }
 
@@ -200,10 +260,16 @@ export function buildPaginatedResult(opts: {
       opts.responseFormat === "json"
         ? JSON.stringify(emptyEnv, null, 2)
         : renderItemsMarkdown(opts.title, emptyEnv);
-    return toolTextResult(text);
+    return toolTextResult(
+      text,
+      emptyEnv as unknown as Record<string, unknown>
+    );
   }
 
-  const renderForCount = (count: number, truncatedForSize: boolean): string => {
+  const buildEnvelope = (
+    count: number,
+    truncatedForSize: boolean
+  ): { env: PaginatedResponseEnvelope; text: string } => {
     const subset = slice.slice(0, count);
     const nextIdx = opts.offset + subset.length;
     const hasMore = nextIdx < total;
@@ -219,14 +285,20 @@ export function buildPaginatedResult(opts: {
       truncated_for_size: truncatedForSize,
       items: subset,
     };
-    return opts.responseFormat === "json"
-      ? JSON.stringify(env, null, 2)
-      : renderItemsMarkdown(opts.title, env);
+    const text =
+      opts.responseFormat === "json"
+        ? JSON.stringify(env, null, 2)
+        : renderItemsMarkdown(opts.title, env);
+    return { env, text };
   };
 
-  const fullText = renderForCount(slice.length, false);
-  if (utf8Bytes(fullText) <= maxBytes) {
-    return toolTextResult(fullText);
+  const full = buildEnvelope(slice.length, false);
+  if (utf8Bytes(full.text) <= maxBytes) {
+    const structured =
+      utf8Bytes(JSON.stringify(full.env)) <= maxBytes
+        ? (full.env as unknown as Record<string, unknown>)
+        : undefined;
+    return toolTextResult(full.text, structured);
   }
 
   // Binary search the largest whole-item count that fits within maxBytes
@@ -234,13 +306,15 @@ export function buildPaginatedResult(opts: {
   let hi = slice.length - 1;
   let bestCount = 0;
   let bestText = "";
+  let bestEnv: PaginatedResponseEnvelope | undefined;
 
   while (lo <= hi) {
     const mid = Math.floor((lo + hi) / 2);
-    const candidate = renderForCount(mid, true);
-    if (utf8Bytes(candidate) <= maxBytes) {
+    const candidate = buildEnvelope(mid, true);
+    if (utf8Bytes(candidate.text) <= maxBytes) {
       bestCount = mid;
-      bestText = candidate;
+      bestText = candidate.text;
+      bestEnv = candidate.env;
       lo = mid + 1;
     } else {
       hi = mid - 1;
@@ -254,7 +328,11 @@ export function buildPaginatedResult(opts: {
     );
   }
 
-  return toolTextResult(bestText);
+  const structured =
+    bestEnv && utf8Bytes(JSON.stringify(bestEnv)) <= maxBytes
+      ? (bestEnv as unknown as Record<string, unknown>)
+      : undefined;
+  return toolTextResult(bestText, structured);
 }
 
 /**
@@ -316,7 +394,12 @@ export function buildSingleResult(opts: {
     return toolTextResult(truncated + notice);
   }
 
-  return toolTextResult(text);
+  const serializedJson = JSON.stringify(payload);
+  const structured =
+    utf8Bytes(serializedJson) <= maxBytes
+      ? (JSON.parse(serializedJson) as Record<string, unknown>)
+      : undefined;
+  return toolTextResult(text, structured);
 }
 
 /**

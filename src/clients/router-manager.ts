@@ -1,9 +1,12 @@
+import path from "node:path";
 import { RouterProfile } from "../config/schema.js";
 import { RouterRegistry } from "../config/loader.js";
 import { RouterOsRestClient } from "./rest-client.js";
 import { RouterOsBinaryClient, ApiStreamOptions } from "./binary-client.js";
 import { MikroTikError } from "./errors.js";
 import { McpAuditLogger, McpAuditLoggerConfig } from "../logging/mcp-audit.js";
+import { ConfigSnapshotStore } from "../snapshots/snapshot-store.js";
+import { FleetWatcher, FleetWatcherConfig } from "../monitoring/fleet-watcher.js";
 
 /**
  * Fallback client-side sorter matching RouterOS 7.24+ `order-by` syntax
@@ -63,26 +66,40 @@ export interface QueryMenuOptions {
   protocol?: RequestedProtocol;
 }
 
+export interface RouterManagerOptions extends Partial<McpAuditLoggerConfig> {
+  snapshotDir?: string;
+  watcher?: Partial<FleetWatcherConfig>;
+}
+
 /**
  * Coordinates multi-router REST + Binary API clients, transport routing, and lifecycle cleanup.
  */
 export class RouterManager {
   readonly registry: RouterRegistry;
   readonly auditLogger: McpAuditLogger;
+  readonly snapshotStore: ConfigSnapshotStore;
+  readonly fleetWatcher: FleetWatcher;
   private readonly restClients = new Map<string, RouterOsRestClient>();
   private readonly binaryClients = new Map<string, RouterOsBinaryClient>();
   private readonly mutationLocks = new Map<string, Promise<void>>();
 
   constructor(
     registry: RouterRegistry,
-    auditConfig?: Partial<McpAuditLoggerConfig>
+    options?: RouterManagerOptions
   ) {
     this.registry = registry;
     this.auditLogger = new McpAuditLogger({
-      auditLogPath: auditConfig?.auditLogPath,
-      routerAuditLog: auditConfig?.routerAuditLog ?? false,
-      routerLogMarkers: auditConfig?.routerLogMarkers ?? false,
+      auditLogPath: options?.auditLogPath,
+      routerAuditLog: options?.routerAuditLog ?? false,
+      routerLogMarkers: options?.routerLogMarkers ?? false,
     });
+    const defaultSnapshotDir =
+      options?.snapshotDir ??
+      (options?.auditLogPath
+        ? path.join(path.dirname(options.auditLogPath), "snapshots")
+        : undefined);
+    this.snapshotStore = new ConfigSnapshotStore(defaultSnapshotDir);
+    this.fleetWatcher = new FleetWatcher(this, options?.watcher);
   }
 
   /**
@@ -418,6 +435,7 @@ export class RouterManager {
   }
 
   async closeAll(): Promise<void> {
+    this.fleetWatcher.stop();
     const closings = Array.from(this.binaryClients.values()).map((c) =>
       c.close()
     );

@@ -56,7 +56,10 @@ Info:
 
   let shuttingDown = false;
   if (runtime.transport === "stdio") {
-    const server = createMikrotikMcpServer(manager);
+    const server = createMikrotikMcpServer(manager, {
+      accessMode: runtime.readOnlyMode ? "readonly" : "admin",
+      denyPowerActions: runtime.denyPowerActions,
+    });
     const transport = new StdioServerTransport();
     await server.connect(transport);
     console.error(

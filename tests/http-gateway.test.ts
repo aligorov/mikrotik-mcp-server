@@ -477,7 +477,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
       });
       assert.equal(response.status, 404, method);
       assert.equal((await response.json() as { error: { message: string } }).error.message, "Session not found");
-      assert.equal((await client.listTools()).tools.length, 38);
+      assert.equal((await client.listTools()).tools.length, 46);
     }
     const deleted = await fetch(url, {
       method: "DELETE", headers: { Authorization: "Bearer owner-token", "Mcp-Session-Id": transport.sessionId! },
@@ -811,7 +811,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
 
     // 1. Discover tools, resources, prompts
     const toolsList = await client.listTools();
-    assert.equal(toolsList.tools.length, 38);
+    assert.equal(toolsList.tools.length, 46);
     const toolNames = new Set(toolsList.tools.map((t) => t.name));
     assert.ok(toolNames.has("mikrotik_router_snapshot"));
     assert.ok(toolNames.has("mikrotik_compare_routers"));
@@ -820,9 +820,17 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
     assert.ok(toolNames.has("mikrotik_manage_containers_and_apps"));
     assert.ok(toolNames.has("mikrotik_safe_mode"));
     assert.ok(toolNames.has("mikrotik_manage_queues"));
+    assert.ok(toolNames.has("mikrotik_security_audit"));
+    assert.ok(toolNames.has("mikrotik_discover_routers"));
+    assert.ok(toolNames.has("mikrotik_config_snapshots"));
+    assert.ok(toolNames.has("mikrotik_fleet_diff"));
+    assert.ok(toolNames.has("mikrotik_fleet_updates"));
+    assert.ok(toolNames.has("mikrotik_topology_map"));
+    assert.ok(toolNames.has("mikrotik_fleet_incidents"));
+    assert.ok(toolNames.has("mikrotik_manage_cloud_and_zerotier"));
 
     const resList = await client.listResources();
-    assert.equal(resList.resources.length, 4);
+    assert.equal(resList.resources.length, 10);
     const vrrpDoc = await client.readResource({ uri: "mikrotik://docs/ros7-vrrp-ha-guide" });
     assert.ok(
       vrrpDoc.contents[0] &&
@@ -831,7 +839,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
     );
 
     const promptsList = await client.listPrompts();
-    assert.equal(promptsList.prompts.length, 5);
+    assert.equal(promptsList.prompts.length, 7);
 
     // 2. Test connectivity over BOTH REST & Binary API
     const connRes = await client.callTool({
@@ -1139,7 +1147,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
     cleanups.push(() => client.close());
 
     const tools = await client.listTools();
-    assert.equal(tools.tools.length, 38);
+    assert.equal(tools.tools.length, 46);
 
     const routersRes = await client.callTool({
       name: "mikrotik_list_routers",

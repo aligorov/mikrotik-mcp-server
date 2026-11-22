@@ -2,7 +2,10 @@ import fs from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { RouterManager } from "../clients/router-manager.js";
-import { classifyToolExecution } from "../logging/mcp-audit.js";
+import {
+  classifyToolExecution,
+  isPowerActionInvocation,
+} from "../logging/mcp-audit.js";
 import { registerGatewayTools } from "../tools/gateway-tools.js";
 import { registerGenericTools } from "../tools/generic-tools.js";
 import { registerSystemTools } from "../tools/system-tools.js";
@@ -12,8 +15,15 @@ import { registerVpnAndWifiTools } from "../tools/vpn-wifi-tools.js";
 import { registerContainerAndAppTools } from "../tools/container-app-tools.js";
 import { registerDiagnosticTools } from "../tools/diagnostic-tools.js";
 import { registerArchitectTools } from "../tools/architect-tools.js";
+import { registerSecurityAuditTools } from "../tools/security-audit-tools.js";
+import { registerDiscoveryTools } from "../tools/discovery-tools.js";
+import { registerSnapshotTools } from "../tools/snapshot-tools.js";
+import { registerFleetTools } from "../tools/fleet-tools.js";
+import { registerTopologyTools } from "../tools/topology-tools.js";
+import { registerMonitoringTools } from "../tools/monitoring-tools.js";
 import { registerMikrotikResources } from "../resources/mikrotik-resources.js";
 import { registerMikrotikPrompts } from "../prompts/mikrotik-prompts.js";
+import { toolErrorResult } from "../tools/helpers.js";
 
 export const SERVER_NAME = "mikrotik-mcp-gateway";
 
@@ -31,7 +41,7 @@ function resolveServerVersion(): string {
   } catch {
     // Fallback when running as a standalone bundle without package.json nearby
   }
-  return "1.3.0";
+  return "2.0.0";
 }
 
 export const SERVER_VERSION = resolveServerVersion();
@@ -45,9 +55,11 @@ function extractResultErrorText(result: CallToolResult | undefined): string | un
   return "Tool returned error";
 }
 
-interface ToolLifecycle {
+export interface ToolLifecycle {
   // Return a completion callback; it runs after the actual tool and its audit finish.
   onToolStart?: () => () => void;
+  accessMode?: "admin" | "readonly";
+  denyPowerActions?: boolean;
 }
 
 function installAuditToolWrapper(server: McpServer, manager: RouterManager, lifecycle: ToolLifecycle): void {
@@ -65,7 +77,7 @@ function installAuditToolWrapper(server: McpServer, manager: RouterManager, life
     const wrappedCb = async (...cbArgs: unknown[]): Promise<CallToolResult> => {
       const startedAt = Date.now();
       const rawArgs =
-        cbArgs.length >= 2 && cbArgs[0] && typeof cbArgs[0] === "object"
+        cbArgs.length >= 1 && cbArgs[0] && typeof cbArgs[0] === "object"
           ? (cbArgs[0] as Record<string, unknown>)
           : undefined;
       const cls = classifyToolExecution(name, rawArgs);
@@ -77,6 +89,47 @@ function installAuditToolWrapper(server: McpServer, manager: RouterManager, life
         } catch {
           // Ignore when no default router is set
         }
+      }
+
+      // Gateway Policy Gate: Read-Only session enforcement
+      if (lifecycle.accessMode === "readonly" && cls.mutating) {
+        const denyMsg =
+          "Access denied: this MCP session is read-only (MCP_READONLY_MODE or read-only Bearer token). " +
+          `Tool '${name}' (action='${cls.action}') requires admin scope.`;
+        manager.auditLogger.record({
+          ts: new Date().toISOString(),
+          router: resolvedRouter,
+          protocol: typeof rawArgs?.protocol === "string" ? rawArgs.protocol : undefined,
+          tool: name,
+          action: cls.action,
+          target: cls.target,
+          mutating: true,
+          status: "error",
+          durationMs: Date.now() - startedAt,
+          args: rawArgs,
+          error: denyMsg,
+        });
+        return toolErrorResult(denyMsg);
+      }
+
+      // Gateway Policy Gate: Power action (reboot/shutdown) protection
+      if (lifecycle.denyPowerActions && isPowerActionInvocation(name, rawArgs)) {
+        const denyMsg =
+          "Access denied: router reboot/shutdown power actions are blocked by gateway policy (MCP_DENY_POWER_ACTIONS=true).";
+        manager.auditLogger.record({
+          ts: new Date().toISOString(),
+          router: resolvedRouter,
+          protocol: typeof rawArgs?.protocol === "string" ? rawArgs.protocol : undefined,
+          tool: name,
+          action: cls.action,
+          target: cls.target,
+          mutating: true,
+          status: "error",
+          durationMs: Date.now() - startedAt,
+          args: rawArgs,
+          error: denyMsg,
+        });
+        return toolErrorResult(denyMsg);
       }
 
       const executeTool = async (): Promise<CallToolResult> => {
@@ -172,14 +225,21 @@ function installAuditToolWrapper(server: McpServer, manager: RouterManager, life
   }) as typeof server.registerTool;
 }
 
-function buildServerInstructions(manager: RouterManager): string {
+function buildServerInstructions(
+  manager: RouterManager,
+  accessMode: "admin" | "readonly" = "admin"
+): string {
+  const modeBanner =
+    accessMode === "readonly"
+      ? " [READ-ONLY SESSION: only inspection, audits, topology, and non-mutating diagnostics are allowed]"
+      : "";
   const profiles = manager.registry.list();
   if (profiles.length === 0) {
     return [
-      "MikroTik RouterOS 7.24+ MCP Gateway is connected, but 0 routers are configured.",
+      `MikroTik RouterOS 7.24+ MCP Gateway v${SERVER_VERSION} is connected, but 0 routers are configured.${modeBanner}`,
       "Proactively offer the user these connection options:",
       "1. Connect right now in chat: ask for router host/IP, username, password, and whether SSL (www-ssl 443 / api-ssl 8729) or plaintext (www 80 / api 8728) is enabled, then register via `mikrotik_manage_router_profile`.",
-      "2. Single router via MCP config `env`: set MIKROTIK_HOST, MIKROTIK_USERNAME, MIKROTIK_PASSWORD (add MIKROTIK_REST_PROTOCOL=http and MIKROTIK_API_TLS=false if SSL is disabled).",
+      "2. Single or multi-router via MCP config `env`: set MIKROTIK_HOST (e.g. `core=auto[ha],branch=10.10.20.1[branch]`), MIKROTIK_USERNAME, MIKROTIK_PASSWORD.",
       "3. Multi-router inventory via YAML: pass `--config /path/to/routers.yaml`.",
       "Call `mikrotik_list_routers` anytime to show full setup instructions and RouterOS commands.",
     ].join("\n");
@@ -188,10 +248,10 @@ function buildServerInstructions(manager: RouterManager): string {
   const defaultId = manager.registry.getDefaultRouterId();
   const routerIds = profiles.map((p) => p.id).join(", ");
   return [
-    `MikroTik RouterOS 7.24+ MCP Gateway (${profiles.length} router(s): ${routerIds}${defaultId ? `; default: ${defaultId}` : "; no default — pass explicit 'router' parameter"}).`,
+    `MikroTik RouterOS 7.24+ MCP Gateway v${SERVER_VERSION} (${profiles.length} router(s): ${routerIds}${defaultId ? `; default: ${defaultId}` : "; no default — pass explicit 'router' parameter"}).${modeBanner}`,
     profiles.length >= 2
-      ? "Multi-router fleet active: use `mikrotik_test_connection` (with `all_routers=true`), `mikrotik_fleet_overview`, `mikrotik_compare_routers`, and `mikrotik_fleet_execute` for parallel multi-router validation and configuration."
-      : "Call `mikrotik_test_connection` or `mikrotik_router_snapshot` before making changes, and validate scripts with `mikrotik_validate_script`.",
+      ? "Multi-router fleet active: use `mikrotik_security_audit`, `mikrotik_topology_map`, `mikrotik_fleet_overview`, `mikrotik_fleet_diff`, `mikrotik_fleet_updates`, `mikrotik_config_snapshots`, `mikrotik_fleet_incidents`, and `mikrotik_fleet_execute` (with canary/templates/pre-snapshots/safe_mode)."
+      : "Use `mikrotik_security_audit`, `mikrotik_router_snapshot`, `mikrotik_config_snapshots`, and `mikrotik_discover_routers` before making changes, and validate scripts via `mikrotik_validate_script`.",
   ].join("\n");
 }
 
@@ -209,7 +269,7 @@ export function createMikrotikMcpServer(manager: RouterManager, lifecycle: ToolL
       capabilities: {
         logging: {},
       },
-      instructions: buildServerInstructions(manager),
+      instructions: buildServerInstructions(manager, lifecycle.accessMode ?? "admin"),
     }
   );
 
@@ -217,6 +277,12 @@ export function createMikrotikMcpServer(manager: RouterManager, lifecycle: ToolL
 
   registerGatewayTools(server, manager);
   registerArchitectTools(server, manager);
+  registerSecurityAuditTools(server, manager);
+  registerDiscoveryTools(server, manager);
+  registerSnapshotTools(server, manager);
+  registerFleetTools(server, manager);
+  registerTopologyTools(server, manager);
+  registerMonitoringTools(server, manager);
   registerGenericTools(server, manager);
   registerSystemTools(server, manager);
   registerNetworkTools(server, manager);

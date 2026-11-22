@@ -113,6 +113,16 @@ export function loadGatewayRuntimeConfig(
   const bearerTokens = Array.from(
     new Set([...(singleToken ? [singleToken] : []), ...multiTokens])
   );
+  const readOnlyTokens = Array.from(
+    new Set(parseListEnv(process.env.MCP_READONLY_TOKENS))
+  );
+  const readOnlyMode =
+    argv.includes("--read-only") ||
+    parseBooleanEnv(process.env.MCP_READONLY_MODE, false);
+  const denyPowerActions = parseBooleanEnv(
+    process.env.MCP_DENY_POWER_ACTIONS,
+    false
+  );
 
   const allowInsecureNoAuth = parseBooleanEnv(
     process.env.MCP_ALLOW_INSECURE_NO_AUTH,
@@ -141,6 +151,21 @@ export function loadGatewayRuntimeConfig(
     process.env.MIKROTIK_ROUTER_LOG_MARKERS,
     routerAuditLog
   );
+  const snapshotDir =
+    getFlagValue("--snapshot-dir") ??
+    (process.env.MCP_SNAPSHOT_DIR?.trim() || undefined);
+  const watchEnabled = parseBooleanEnv(process.env.MCP_WATCH_ENABLED, false);
+  const watchIntervalSec = Math.max(
+    15,
+    parseOptionalIntEnv(process.env.MCP_WATCH_INTERVAL_SEC) ?? 60
+  );
+  const alertWebhookUrl = process.env.MCP_ALERT_WEBHOOK_URL?.trim() || undefined;
+  const alertWebhookSecret =
+    process.env.MCP_ALERT_WEBHOOK_SECRET?.trim() || undefined;
+  const dashboardEnabled = parseBooleanEnv(
+    process.env.MCP_DASHBOARD_ENABLED,
+    true
+  );
 
   return {
     transport,
@@ -148,6 +173,9 @@ export function loadGatewayRuntimeConfig(
     httpPort,
     httpPath,
     bearerTokens,
+    readOnlyTokens,
+    readOnlyMode,
+    denyPowerActions,
     allowInsecureNoAuth,
     allowedHosts,
     allowedOrigins,
@@ -157,6 +185,12 @@ export function loadGatewayRuntimeConfig(
     auditLogPath,
     routerAuditLog,
     routerLogMarkers,
+    snapshotDir,
+    watchEnabled,
+    watchIntervalSec,
+    alertWebhookUrl,
+    alertWebhookSecret,
+    dashboardEnabled,
   };
 }
 
@@ -238,6 +272,32 @@ interface ParsedEnvHostEntry {
   host: string;
   restProtocol?: "http" | "https";
   restPort?: number;
+  tags: string[];
+}
+
+function splitEnvHostEntries(raw: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let bracketDepth = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "[") {
+      bracketDepth++;
+      current += ch;
+    } else if (ch === "]") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      current += ch;
+    } else if ((ch === "," || ch === ";" || ch === "\n") && bracketDepth === 0) {
+      const trimmed = current.trim();
+      if (trimmed) out.push(trimmed);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  const tail = current.trim();
+  if (tail) out.push(tail);
+  return out;
 }
 
 function sanitizeDerivedRouterId(host: string): string {
@@ -252,11 +312,25 @@ function sanitizeDerivedRouterId(host: string): string {
 function parseSingleEnvHostToken(token: string): ParsedEnvHostEntry {
   let explicitId: string | undefined;
   let target = token.trim();
+  const tags: string[] = [];
 
   const namedMatch = /^([a-zA-Z0-9._-]+)=(.+)$/.exec(target);
   if (namedMatch) {
     explicitId = namedMatch[1].trim();
     target = namedMatch[2].trim();
+  }
+
+  // Optional trailing inline tags: e.g. core=10.0.0.1[ha,core] or [2001:db8::1]:443[ipv6]
+  // Requires non-empty target before '[' and no ':' inside brackets (never collides with IPv6 literals).
+  const tagsMatch = /^(.+?)\[([a-zA-Z0-9._-]+(?:,[a-zA-Z0-9._-]+)*)\]$/.exec(target);
+  if (tagsMatch) {
+    target = tagsMatch[1].trim();
+    for (const tag of tagsMatch[2].split(",")) {
+      const cleanTag = tag.trim().slice(0, 40);
+      if (cleanTag && !tags.includes(cleanTag)) {
+        tags.push(cleanTag);
+      }
+    }
   }
 
   if (!target) {
@@ -277,17 +351,17 @@ function parseSingleEnvHostToken(token: string): ParsedEnvHostEntry {
     const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
     const restProtocol = parsed.protocol === "http:" ? "http" : "https";
     const restPort = parsed.port ? Number.parseInt(parsed.port, 10) : undefined;
-    return { explicitId, host: hostname, restProtocol, restPort };
+    return { explicitId, host: hostname, restProtocol, restPort, tags };
   }
 
   const bracketIpv6 = /^\[([^\]]+)\](?::(\d+))?$/.exec(target);
   if (bracketIpv6) {
     const restPort = bracketIpv6[2] ? Number.parseInt(bracketIpv6[2], 10) : undefined;
-    return { explicitId, host: bracketIpv6[1], restPort };
+    return { explicitId, host: bracketIpv6[1], restPort, tags };
   }
 
   if (net.isIP(target) === 6) {
-    return { explicitId, host: target };
+    return { explicitId, host: target, tags };
   }
 
   const hostPort = /^([^:]+):(\d+)$/.exec(target);
@@ -296,19 +370,18 @@ function parseSingleEnvHostToken(token: string): ParsedEnvHostEntry {
       explicitId,
       host: hostPort[1].trim(),
       restPort: Number.parseInt(hostPort[2], 10),
+      tags,
     };
   }
 
-  return { explicitId, host: target };
+  return { explicitId, host: target, tags };
 }
 
 function loadProfilesFromEnvHosts(): RouterProfile[] {
   const rawTokens = [
-    ...(process.env.MIKROTIK_HOST ? process.env.MIKROTIK_HOST.split(/[,;\n]/) : []),
-    ...(process.env.MIKROTIK_HOSTS ? process.env.MIKROTIK_HOSTS.split(/[,;\n]/) : []),
-  ]
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+    ...(process.env.MIKROTIK_HOST ? splitEnvHostEntries(process.env.MIKROTIK_HOST) : []),
+    ...(process.env.MIKROTIK_HOSTS ? splitEnvHostEntries(process.env.MIKROTIK_HOSTS) : []),
+  ];
 
   if (rawTokens.length === 0) return [];
 
@@ -371,7 +444,7 @@ function loadProfilesFromEnvHosts(): RouterProfile[] {
           rawTokens.length === 1
             ? "Configured via MIKROTIK_HOST environment variables"
             : "Configured via MIKROTIK_HOST / MIKROTIK_HOSTS environment list",
-        tags: ["env"],
+        tags: Array.from(new Set(["env", ...parsed.tags])),
         transportPreference,
         username,
         password,

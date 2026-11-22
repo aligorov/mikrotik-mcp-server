@@ -2,6 +2,60 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [2.0.0] - 2026-11-22
+
+### Added (Stage 1: Core Hardening & Discovery)
+- **Deep Security Audit & Hardening Engine (`mikrotik_security_audit`)**:
+  - Full automated audit returning a 0–100 hardening score and comprehensive posture report across 10+ critical vectors: weak/default admin credentials, unencrypted legacy management services (Telnet/FTP/HTTP/WinBox/MAC-Telnet), API/REST TLS enforcement, brute-force & port-scan RAW firewall filters, DNS open-resolver protection, default MNDP/CDP/LLDP neighbor exposure, RouterBOOT firmware parity (`upgrade-firmware` vs `current-firmware`), unprotected NTP/SNMP, unprotected WAN interfaces, and NAND bad blocks.
+  - Generates ready-to-execute, copy-pasteable RouterOS remediation commands for each detected finding.
+- **Automated Router Discovery & Provisioning (`mikrotik_discover_routers`)**:
+  - Multi-vector scanner discovering neighboring and connected MikroTik devices across MNDP/CDP/LLDP neighbor tables, WireGuard peer endpoints & allowed IPs, active OSPF neighbors, BGP sessions, and DHCP server leases.
+  - Non-destructive automated probing (`probe=true`) and one-click gateway profile registration (`auto_register=true`).
+- **Granular Security Controls & Role-Based Access Control**:
+  - Read-only tokens (`MCP_READONLY_TOKENS`) issuing `mikrotik:read` scope: blocks all mutating tool calls while allowing discovery, monitoring, audits, and diagnostics.
+  - Global read-only mode (`MCP_READONLY_MODE=true` / `--read-only`).
+  - Power action protection (`MCP_DENY_POWER_ACTIONS=true`): blocks accidental router reboot and shutdown actions.
+- **ZeroTier & Cloud Orchestrator (`mikrotik_manage_cloud_and_zerotier`)**:
+  - Manage MikroTik Cloud DDNS (`/ip/cloud`), Back-To-Home VPN (`/ip/cloud/back-to-home-vpn`), WireGuard Cloud proxy, and ZeroTier networks/peers (`/zerotier`, `/zerotier/interface`, `/zerotier/peer`).
+- **Extended Hardware & Network Diagnostics (`mikrotik_diagnostics`)**:
+  - `sfp_ddm`: SFP/SFP+ optical diagnostic monitoring (Tx/Rx optical power, bias current, voltage, temperature, wavelength).
+  - `poe_status` & `poe_set`: PoE-out monitoring and remote port power toggling (`auto`, `forced-on`, `off`, `power-cycle`).
+  - `cpu_profile`: Real-time multi-core CPU profiling via Binary API streaming (`/tool/profile`).
+  - `top_connections`: Connection tracking top talkers sorted by byte/packet count with protocol and address filtering.
+  - `switch_info`: Switch chip hardware capabilities, L3HW offload stats, and port VLAN configuration.
+
+### Added (Stage 2: Fleet Config Time-Machine & Rollout Orchestrator)
+- **Fleet Config Time-Machine (`mikrotik_config_snapshots`)**:
+  - Atomic local `.rsc` export storage (`/app/data/snapshots` / `MCP_SNAPSHOT_DIR`) with configurable retention and automatic pruning.
+  - High-performance unified diff algorithm with automatic RouterOS timestamp/software-id banner stripping (`normalizeRscForDiff`).
+  - Supports snapshot-to-snapshot and snapshot-to-live diffing, instant rollback script generation, and SHA-256 change detection.
+- **Safe Staged Rollout in `mikrotik_fleet_execute`**:
+  - Canary deployment support (`canary_router`): runs change on canary router first, tests health, and halts before touching the rest of the fleet if canary fails.
+  - Dynamic template interpolation: supports `{{router.id}}`, `{{router.host}}`, `{{vars.xxx}}` in shared rollout scripts.
+  - Automatic pre-change snapshot (`snapshot_before=true`).
+  - Post-flight verification (`verify_after` script or `verify_ping`).
+- **Fleet Configuration Diffing (`mikrotik_fleet_diff`)**:
+  - N-way multiset comparison of interfaces, IP addresses, firewall filters, NAT, routing, and services across all fleet routers against a golden baseline router, generating an idempotent `.rsc` synchronization script.
+- **Fleet Update & Parity Matrix (`mikrotik_fleet_updates`)**:
+  - Cross-fleet RouterOS channel checks, installed vs latest version matrix, RouterBOOT firmware alignment, and staged fleet upgrade workflows.
+
+### Added (Stage 3: Observability, Incident Management & UI)
+- **Live Network Topology Map (`mikrotik_topology_map`)**:
+  - Correlates WireGuard peers, VRRP virtual router IDs, BGP autonomous systems, OSPF areas, and MNDP neighbors into an interactive topology graph returned in both Mermaid flowchart format and structured JSON graph format.
+- **Proactive Fleet Health Watcher (`FleetWatcher` & `mikrotik_fleet_incidents`)**:
+  - Continuous background monitoring loop (`MCP_WATCH_ENABLED=true`, `MCP_WATCH_INTERVAL_SEC=60`).
+  - Detects unreachable routers, high CPU (>90%), memory exhaustion (<15%), storage/flash wear, stale WireGuard handshakes (>180s), VRRP state flips, and BGP session drops.
+  - Incident lifecycle management (`open`, `acknowledged`, `resolved`) with automatic resolution upon recovery and webhook alert dispatch with cooldown.
+- **Built-in Web Dashboard (`/dashboard`)**:
+  - Dark-mode, zero-dependency responsive single-page web console mounted directly on the MCP HTTP gateway.
+  - Real-time SVG topology visualization, interactive fleet security scorecard, snapshot browser with unified diff viewer, incident manager with manual sweep trigger, and audit trail query console.
+
+### Changed
+- Total MCP registered tools expanded from 38 to 46 tools.
+- Registered resources expanded to include live router health, snapshot inventories, and audit logs.
+- Added prompt templates: `audit-fleet-security` and `fleet-rollout-safe`.
+- Incremented package version to `2.0.0`.
+
 ## [1.3.0] - 2026-11-22
 
 ### Added
