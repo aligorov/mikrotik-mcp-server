@@ -775,10 +775,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         '<td class="meta">' + esc(s.routerVersion || "-") + '</td>' +
         '<td class="meta">' + esc((s.sha256 || "").slice(0, 12)) + '</td>' +
         '<td><div style="display:flex;gap:6px">' +
-          '<button class="secondary" style="padding:4px 8px;font-size:11px" onclick="viewSnapshot(\'' + esc(s.routerId) + '\',\'' + esc(s.id) + '\')">👁️ View</button>' +
-          '<button class="secondary" style="padding:4px 8px;font-size:11px" onclick="diffSnapshot(\'' + esc(s.routerId) + '\',\'' + esc(s.id) + '\')">⚖️ Diff vs Live</button>' +
-          '<button class="secondary" style="padding:4px 8px;font-size:11px" onclick="downloadSnapshot(\'' + esc(s.routerId) + '\',\'' + esc(s.id) + '\')">⬇️ Download</button>' +
-          '<button class="secondary crit" style="padding:4px 8px;font-size:11px" onclick="deleteSnapshot(\'' + esc(s.routerId) + '\',\'' + esc(s.id) + '\')">🗑️</button>' +
+          '<button class="secondary" style="padding:4px 8px;font-size:11px" data-snap-action="view" data-router="' + esc(s.routerId) + '" data-id="' + esc(s.id) + '">👁️ View</button>' +
+          '<button class="secondary" style="padding:4px 8px;font-size:11px" data-snap-action="diff" data-router="' + esc(s.routerId) + '" data-id="' + esc(s.id) + '">⚖️ Diff vs Live</button>' +
+          '<button class="secondary" style="padding:4px 8px;font-size:11px" data-snap-action="download" data-router="' + esc(s.routerId) + '" data-id="' + esc(s.id) + '">⬇️ Download</button>' +
+          '<button class="secondary crit" style="padding:4px 8px;font-size:11px" data-snap-action="delete" data-router="' + esc(s.routerId) + '" data-id="' + esc(s.id) + '">🗑️</button>' +
         '</div></td>' +
       '</tr>'
     ).join("") || '<tr><td colspan="7" class="meta" style="text-align:center;padding:20px">No snapshots captured yet. Click "📸 Take Snapshot Now" above to capture a configuration backup!</td></tr>';
@@ -833,6 +833,17 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     };
   });
   $("refreshSnaps").onclick = () => loadSnapshots().catch((e) => showError(e.message));
+  $("snapTable").onclick = (e) => {
+    const btn = e.target.closest("button[data-snap-action]");
+    if (!btn) return;
+    const action = btn.dataset.snapAction;
+    const rid = btn.dataset.router;
+    const sid = btn.dataset.id;
+    if (action === "view") viewSnapshot(rid, sid);
+    else if (action === "diff") diffSnapshot(rid, sid);
+    else if (action === "download") downloadSnapshot(rid, sid);
+    else if (action === "delete") deleteSnapshot(rid, sid);
+  };
   $("refreshInc").onclick = () => loadIncidents().catch((e) => showError(e.message));
   $("sweepBtn").onclick = () => api("/api/dashboard/incidents/sweep", "POST").then(loadIncidents).catch((e) => showError(e.message));
   $("refreshLogs").onclick = () => loadLogs().catch((e) => showError(e.message));

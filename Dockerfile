@@ -16,7 +16,7 @@ RUN APP_VERSION="$(node -p "require('./package.json').version")" && \
 
 FROM alpine:3.20
 
-ARG APP_VERSION=2.0.2
+ARG APP_VERSION=2.0.3
 
 LABEL org.opencontainers.image.source="https://github.com/aligorov/routeros-aligorov" \
       org.opencontainers.image.version="${APP_VERSION}" \
