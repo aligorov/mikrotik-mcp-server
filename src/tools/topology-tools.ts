@@ -11,22 +11,48 @@ import {
   toolTextResult,
 } from "./helpers.js";
 
+export type TopologyNodeKind =
+  | "managed_router"
+  | "external_peer"
+  | "wan"
+  | "bridge"
+  | "vlan"
+  | "network_device"
+  | "container"
+  | "port";
+
 export interface TopologyNode {
   id: string;
   label: string;
-  kind: "managed_router" | "external_peer";
+  kind: TopologyNodeKind;
   host?: string;
   identity?: string;
   board?: string;
   version?: string;
   reachable: boolean;
   subnets?: string[];
+  group?: "wan" | "router" | "bridge" | "vlan" | "device" | "container";
+  tier?: number;
+  sub?: string;
+  detail?: string;
 }
+
+export type TopologyEdgeKind =
+  | "wireguard"
+  | "vrrp"
+  | "bgp"
+  | "ospf"
+  | "l2_neighbor"
+  | "wan"
+  | "bridge"
+  | "vlan"
+  | "port"
+  | "container";
 
 export interface TopologyEdge {
   from: string;
   to: string;
-  kind: "wireguard" | "vrrp" | "bgp" | "ospf" | "l2_neighbor";
+  kind: TopologyEdgeKind;
   label: string;
   healthy: boolean;
   detail?: string;
@@ -87,6 +113,7 @@ export async function buildFleetTopology(
     routerIds?: string[];
     tag?: string;
     includeExternal?: boolean;
+    includeInfrastructure?: boolean;
     protocol?: RequestedProtocol;
     onProgress?: (done: number, total: number, rid: string) => Promise<void>;
   } = {}
@@ -102,6 +129,7 @@ export async function buildFleetTopology(
 
   const protoReq = opts.protocol ?? "auto";
   const includeExternal = opts.includeExternal ?? true;
+  const includeInfrastructure = opts.includeInfrastructure ?? true;
   let done = 0;
 
   interface CollectedRouter {
@@ -113,6 +141,13 @@ export async function buildFleetTopology(
     version?: string;
     ips: Set<string>;
     subnets: string[];
+    addrs: Record<string, unknown>[];
+    ifaces: Record<string, unknown>[];
+    bridges: Record<string, unknown>[];
+    bridgePorts: Record<string, unknown>[];
+    vlans: Record<string, unknown>[];
+    routes: Record<string, unknown>[];
+    containers: Record<string, unknown>[];
     wgIfaces: Record<string, unknown>[];
     wgPeers: Record<string, unknown>[];
     vrrp: Record<string, unknown>[];
@@ -135,6 +170,13 @@ export async function buildFleetTopology(
           reachable: false,
           ips: new Set([profile.host]),
           subnets: [],
+          addrs: [],
+          ifaces: [],
+          bridges: [],
+          bridgePorts: [],
+          vlans: [],
+          routes: [],
+          containers: [],
           wgIfaces: [],
           wgPeers: [],
           vrrp: [],
@@ -158,6 +200,13 @@ export async function buildFleetTopology(
           reachable: false,
           ips: new Set([profile.host]),
           subnets: [],
+          addrs: [],
+          ifaces: [],
+          bridges: [],
+          bridgePorts: [],
+          vlans: [],
+          routes: [],
+          containers: [],
           wgIfaces: [],
           wgPeers: [],
           vrrp: [],
@@ -167,8 +216,29 @@ export async function buildFleetTopology(
         };
       }
 
-      const [addrs, wgIfaces, wgPeers, vrrp, bgp, ospf, neighbors] = await Promise.all([
+      const [
+        addrs,
+        ifaces,
+        bridges,
+        bridgePorts,
+        vlans,
+        routes,
+        neighbors,
+        containers,
+        wgIfaces,
+        wgPeers,
+        vrrp,
+        bgp,
+        ospf,
+      ] = await Promise.all([
         querySafe(manager, profile.id, "ip/address", ["address", "network", "interface", "disabled"], proto),
+        querySafe(manager, profile.id, "interface", ["name", "type", "running", "comment", "disabled"], proto),
+        querySafe(manager, profile.id, "interface/bridge", ["name", "disabled"], proto),
+        querySafe(manager, profile.id, "interface/bridge/port", ["interface", "bridge", "pvid", "disabled"], proto),
+        querySafe(manager, profile.id, "interface/vlan", ["name", "vlan-id", "interface", "comment", "disabled"], proto),
+        querySafe(manager, profile.id, "ip/route", ["dst-address", "gateway", "immediate-gw", "routing-table", "active", "disabled"], proto),
+        querySafe(manager, profile.id, "ip/neighbor", ["interface", "identity", "address", "address4", "board", "platform", "mac-address"], proto),
+        querySafe(manager, profile.id, "container", ["name", "interface", "status", "comment"], proto),
         querySafe(manager, profile.id, "interface/wireguard", ["name", "listen-port", "public-key", "disabled"], proto),
         querySafe(
           manager,
@@ -186,13 +256,6 @@ export async function buildFleetTopology(
         ),
         querySafe(manager, profile.id, "routing/bgp/session", ["name", "remote.address", "remote.as", "established"], proto),
         querySafe(manager, profile.id, "routing/ospf/neighbor", ["address", "router-id", "state"], proto),
-        querySafe(
-          manager,
-          profile.id,
-          "ip/neighbor",
-          ["address", "address4", "identity", "interface", "platform", "board"],
-          proto
-        ),
       ]);
 
       const ips = new Set<string>([profile.host]);
@@ -215,7 +278,14 @@ export async function buildFleetTopology(
         board: resource[0]?.["board-name"] ? String(resource[0]["board-name"]) : undefined,
         version: resource[0]?.version ? String(resource[0].version) : undefined,
         ips,
-        subnets: subnets.slice(0, 12),
+        subnets: subnets.slice(0, 16),
+        addrs,
+        ifaces,
+        bridges,
+        bridgePorts,
+        vlans,
+        routes,
+        containers,
         wgIfaces,
         wgPeers,
         vrrp,
@@ -245,32 +315,6 @@ export async function buildFleetTopology(
   }
 
   const nodesMap = new Map<string, TopologyNode>();
-  for (const r of collected) {
-    nodesMap.set(r.id, {
-      id: r.id,
-      label: r.identity && r.identity !== r.id ? `${r.id} (${r.identity})` : r.id,
-      kind: "managed_router",
-      host: r.host,
-      identity: r.identity,
-      board: r.board,
-      version: r.version,
-      reachable: r.reachable,
-      subnets: r.subnets,
-    });
-  }
-
-  const ensureExternalNode = (id: string, label: string, host?: string) => {
-    if (!nodesMap.has(id)) {
-      nodesMap.set(id, {
-        id,
-        label,
-        kind: "external_peer",
-        host,
-        reachable: true,
-      });
-    }
-  };
-
   const edges: TopologyEdge[] = [];
   const edgeDedup = new Set<string>();
   const issues: string[] = [];
@@ -287,15 +331,89 @@ export async function buildFleetTopology(
 
   for (const r of collected) {
     if (!r.reachable) {
+      nodesMap.set(r.id, {
+        id: r.id,
+        label: r.id,
+        kind: "managed_router",
+        group: "router",
+        tier: 1,
+        host: r.host,
+        reachable: false,
+        detail: "Unreachable / Offline",
+      });
       issues.push(`Router '${r.id}' (${r.host}) is unreachable.`);
       continue;
     }
 
-    // 1. WireGuard tunnels
+    // 1. Managed Router Node
+    nodesMap.set(r.id, {
+      id: r.id,
+      label: r.identity && r.identity !== r.id ? `${r.identity} (${r.id})` : r.identity || r.id,
+      kind: "managed_router",
+      group: "router",
+      tier: 1,
+      host: r.host,
+      identity: r.identity,
+      board: r.board,
+      version: r.version,
+      reachable: true,
+      subnets: r.subnets,
+      detail: [r.board, r.version].filter(Boolean).join(" • ") || r.host,
+    });
+
+    const ifaceMap = new Map<string, Record<string, unknown>>();
+    for (const i of r.ifaces) {
+      if (i.name) ifaceMap.set(String(i.name), i);
+    }
+    const addrByIface = new Map<string, string>();
+    for (const a of r.addrs) {
+      if (a.interface && a.address && !isTrue(a.disabled)) {
+        addrByIface.set(String(a.interface), String(a.address));
+      }
+    }
+
+    // 2. WAN / Internet Uplink
+    if (includeInfrastructure) {
+      for (const rt of r.routes) {
+        if (
+          String(rt["dst-address"] ?? "") === "0.0.0.0/0" &&
+          isTrue(rt.active) &&
+          !isTrue(rt.disabled) &&
+          (String(rt["routing-table"] ?? "main") === "main" || !rt["routing-table"])
+        ) {
+          const rawGw = String(rt.gateway ?? "");
+          const gwIp = stripCidr(rawGw) || rawGw;
+          const imm = String(rt["immediate-gw"] ?? "");
+          let ifaceName = imm.includes("%") ? imm.split("%")[1] : imm;
+          if (!ifaceName) ifaceName = rawGw;
+          const comm = ifaceMap.get(ifaceName)?.comment ? String(ifaceMap.get(ifaceName)?.comment) : "";
+          const wanId = `wan_${r.id}_${gwIp.replace(/[^a-zA-Z0-9_]/g, "_") || "default"}`;
+          nodesMap.set(wanId, {
+            id: wanId,
+            label: `Internet / ISP (${gwIp || "Default"})`,
+            kind: "wan",
+            group: "wan",
+            tier: 0,
+            reachable: true,
+            detail: `via ${ifaceName}${comm ? ` [${comm}]` : ""}`,
+          });
+          addEdge({
+            from: wanId,
+            to: r.id,
+            kind: "wan",
+            label: `${ifaceName}${comm ? ` [${comm}]` : ""}`.trim(),
+            healthy: true,
+          });
+        }
+      }
+    }
+
+    // 3. WireGuard Tunnels
     for (const peer of r.wgPeers) {
       if (isTrue(peer.disabled)) continue;
       const pubKey = String(peer["public-key"] ?? "");
       const epIp = stripCidr(peer["endpoint-address"]);
+      const peerName = peer.name ? String(peer.name) : undefined;
       const ageSec = parseRouterOsDurationSec(peer["last-handshake"]);
       const healthy = ageSec !== null && ageSec <= 600;
       const peerMatch =
@@ -319,13 +437,18 @@ export async function buildFleetTopology(
             `WireGuard link ${r.id} <-> ${peerMatch} (${peer.interface ?? "wg"}) has stale handshake (${peer["last-handshake"] ?? "never"}).`
           );
         }
-      } else if (includeExternal && epIp) {
-        const extId = `ext_wg_${epIp}`;
-        ensureExternalNode(
-          extId,
-          `${peer.name ? `${peer.name} ` : ""}${epIp}`,
-          epIp
-        );
+      } else if (includeExternal && (epIp || peerName)) {
+        const extId = `ext_wg_${(peerName ?? epIp ?? "peer").replace(/[^a-zA-Z0-9_]/g, "_")}`;
+        nodesMap.set(extId, {
+          id: extId,
+          label: `WireGuard: ${peerName || epIp}`,
+          kind: "external_peer",
+          group: "wan",
+          tier: 0,
+          reachable: healthy,
+          host: epIp,
+          detail: `Endpoint: ${epIp ?? "dynamic"} • Handshake: ${peer["last-handshake"] ?? "never"}`,
+        });
         addEdge({
           from: r.id,
           to: extId,
@@ -337,7 +460,7 @@ export async function buildFleetTopology(
       }
     }
 
-    // 2. BGP sessions
+    // 4. BGP Sessions
     for (const s of r.bgp) {
       const remoteIp = stripCidr(s["remote.address"]);
       if (!remoteIp) continue;
@@ -355,8 +478,17 @@ export async function buildFleetTopology(
           true
         );
       } else if (includeExternal) {
-        const extId = `ext_bgp_${remoteIp}`;
-        ensureExternalNode(extId, `BGP ${remoteIp} (AS${s["remote.as"] ?? "?"})`, remoteIp);
+        const extId = `ext_bgp_${remoteIp.replace(/[^a-zA-Z0-9_]/g, "_")}`;
+        nodesMap.set(extId, {
+          id: extId,
+          label: `BGP ${remoteIp} (AS${s["remote.as"] ?? "?"})`,
+          kind: "external_peer",
+          group: "wan",
+          tier: 0,
+          reachable: established,
+          host: remoteIp,
+          detail: `AS${s["remote.as"] ?? "?"}`,
+        });
         addEdge({
           from: r.id,
           to: extId,
@@ -370,7 +502,7 @@ export async function buildFleetTopology(
       }
     }
 
-    // 3. OSPF neighbors
+    // 5. OSPF Neighbors
     for (const o of r.ospf) {
       const peerIp = stripCidr(o.address);
       if (!peerIp) continue;
@@ -389,8 +521,17 @@ export async function buildFleetTopology(
           true
         );
       } else if (includeExternal) {
-        const extId = `ext_ospf_${peerIp}`;
-        ensureExternalNode(extId, `OSPF ${o["router-id"] ?? peerIp}`, peerIp);
+        const extId = `ext_ospf_${peerIp.replace(/[^a-zA-Z0-9_]/g, "_")}`;
+        nodesMap.set(extId, {
+          id: extId,
+          label: `OSPF ${o["router-id"] ?? peerIp}`,
+          kind: "external_peer",
+          group: "wan",
+          tier: 0,
+          reachable: healthy,
+          host: peerIp,
+          detail: `State: ${state || "?"}`,
+        });
         addEdge({
           from: r.id,
           to: extId,
@@ -404,7 +545,7 @@ export async function buildFleetTopology(
       }
     }
 
-    // 4. VRRP links (via remote-address or shared VRID across collected routers)
+    // 6. VRRP Links
     for (const v of r.vrrp) {
       if (isTrue(v.disabled)) continue;
       const vrid = String(v.vrid ?? "");
@@ -434,41 +575,237 @@ export async function buildFleetTopology(
       }
     }
 
-    // 5. L2 Neighbors (MNDP/LLDP/CDP)
+    // 7. Bridges & VLANs
+    if (includeInfrastructure) {
+      for (const b of r.bridges) {
+        if (isTrue(b.disabled)) continue;
+        const bName = String(b.name ?? "");
+        const brId = `br_${r.id}_${bName}`;
+        const sub = addrByIface.get(bName);
+        const bComm = ifaceMap.get(bName)?.comment ? String(ifaceMap.get(bName)?.comment) : "";
+        nodesMap.set(brId, {
+          id: brId,
+          label: `Bridge: ${bName}${bComm ? ` [${bComm}]` : ""}`,
+          kind: "bridge",
+          group: "bridge",
+          tier: 2,
+          reachable: true,
+          detail: sub ?? "Layer 2 Bridge",
+        });
+        addEdge({
+          from: r.id,
+          to: brId,
+          kind: "bridge",
+          label: "bridge",
+          healthy: true,
+        });
+      }
+
+      for (const v of r.vlans) {
+        if (isTrue(v.disabled)) continue;
+        const vName = String(v.name ?? "");
+        const vlanId = String(v["vlan-id"] ?? "");
+        const parentIface = String(v.interface ?? "");
+        const vComm = v.comment ? String(v.comment) : "";
+        const sub = addrByIface.get(vName);
+        const vid = `vlan_${r.id}_${vName}`;
+        nodesMap.set(vid, {
+          id: vid,
+          label: `${vName}${vComm ? ` [${vComm}]` : ""}`,
+          kind: "vlan",
+          group: "vlan",
+          tier: 2,
+          reachable: true,
+          detail: `ID ${vlanId}${sub ? ` • ${sub}` : ""}`,
+        });
+        const parentBridge = r.bridges.find((b) => String(b.name) === parentIface);
+        const edgeFrom = parentBridge ? `br_${r.id}_${parentBridge.name}` : r.id;
+        addEdge({
+          from: edgeFrom,
+          to: vid,
+          kind: "vlan",
+          label: `VLAN ${vlanId}`,
+          healthy: true,
+        });
+      }
+    }
+
+    // 8. L2 Neighbors (Discovered Switches, Access Points, Network Hardware)
+    const neighborPorts = new Set<string>();
     for (const n of r.neighbors) {
-      const nIp = stripCidr(n.address4 ?? n.address);
-      const nIdentity = n.identity ? String(n.identity) : undefined;
+      const nIdent = String(n.identity || "Device");
+      const nBoard = n.board ? String(n.board) : "";
+      const nPlat = n.platform ? String(n.platform) : "";
+      const nAddr = stripCidr(n.address4 ?? n.address);
+      const nIface = String(n.interface ?? "");
+      const portName = nIface.split(",")[0].trim();
+      if (portName) neighborPorts.add(portName);
+      const portComm = ifaceMap.get(portName)?.comment ? String(ifaceMap.get(portName)?.comment) : "";
+
       const matchedRouter =
-        (nIp ? ipToRouter.get(nIp) : undefined) ??
-        (nIdentity ? identityToRouter.get(nIdentity.toLowerCase()) : undefined);
+        (nAddr ? ipToRouter.get(nAddr) : undefined) ??
+        identityToRouter.get(nIdent.toLowerCase());
+
       if (matchedRouter && matchedRouter !== r.id) {
         addEdge(
           {
             from: r.id,
             to: matchedRouter,
             kind: "l2_neighbor",
-            label: `L2 ${n.interface ?? ""}`.trim(),
+            label: `L2 ${portName}${portComm ? ` [${portComm}]` : ""}`.trim(),
             healthy: true,
           },
           true
         );
+      } else if (includeInfrastructure) {
+        const devId = `dev_${r.id}_${nIdent.replace(/[^a-zA-Z0-9_]/g, "_")}`;
+        const desc = [nBoard, nPlat].filter(Boolean).join(" • ");
+        nodesMap.set(devId, {
+          id: devId,
+          label: `${nIdent}${desc ? ` (${desc})` : ""}`,
+          kind: "network_device",
+          group: "device",
+          tier: 3,
+          reachable: true,
+          detail: `${nAddr ? `${nAddr} • ` : ""}Port: ${portName}${portComm ? ` [${portComm}]` : ""}`,
+        });
+        const bPort = r.bridgePorts.find((bp) => String(bp.interface) === portName);
+        const edgeFrom = bPort ? `br_${r.id}_${bPort.bridge}` : r.id;
+        addEdge({
+          from: edgeFrom,
+          to: devId,
+          kind: "l2_neighbor",
+          label: `${portName}${portComm ? ` [${portComm}]` : ""}`.trim(),
+          healthy: true,
+        });
+      }
+    }
+
+    // 9. Physical Ports with Meaningful Comments (e.g. ether8 [pve] Proxmox)
+    if (includeInfrastructure) {
+      for (const p of r.ifaces) {
+        const pName = String(p.name ?? "");
+        const pComm = p.comment ? String(p.comment) : "";
+        const pType = String(p.type ?? "");
+        if (
+          pType === "ether" &&
+          pComm &&
+          !neighborPorts.has(pName) &&
+          pComm.toUpperCase() !== "ISP"
+        ) {
+          const isRunning = isTrue(p.running);
+          const portId = `port_${r.id}_${pName}`;
+          nodesMap.set(portId, {
+            id: portId,
+            label: `${pName} [${pComm}]`,
+            kind: "port",
+            group: "device",
+            tier: 3,
+            reachable: isRunning,
+            detail: isRunning ? "Link UP" : "Link DOWN",
+          });
+          const bPort = r.bridgePorts.find((bp) => String(bp.interface) === pName);
+          const edgeFrom = bPort ? `br_${r.id}_${bPort.bridge}` : r.id;
+          addEdge({
+            from: edgeFrom,
+            to: portId,
+            kind: "port",
+            label: pName,
+            healthy: isRunning,
+          });
+        }
+      }
+
+      // 10. Containers
+      for (const c of r.containers) {
+        const cName = String(c.name || "container");
+        const cIface = String(c.interface || "");
+        const cid = `cnt_${r.id}_${cName.replace(/[^a-zA-Z0-9_]/g, "_")}`;
+        nodesMap.set(cid, {
+          id: cid,
+          label: `App: ${cName}`,
+          kind: "container",
+          group: "container",
+          tier: 4,
+          reachable: true,
+          detail: cIface,
+        });
+        const bPort = r.bridgePorts.find((bp) => String(bp.interface) === cIface);
+        const edgeFrom = bPort ? `br_${r.id}_${bPort.bridge}` : r.id;
+        addEdge({
+          from: edgeFrom,
+          to: cid,
+          kind: "container",
+          label: "veth",
+          healthy: true,
+        });
       }
     }
   }
 
-  // Render Mermaid flowchart LR
-  const mermaidLines: string[] = ["flowchart LR"];
-  for (const node of nodesMap.values()) {
+  // Render Mermaid with grouped subgraphs for readability
+  const mermaidLines: string[] = ["flowchart TD"];
+
+  const wanNodes = Array.from(nodesMap.values()).filter((n) => n.group === "wan");
+  const coreNodes = Array.from(nodesMap.values()).filter((n) => n.group === "router");
+  const bridgeNodes = Array.from(nodesMap.values()).filter(
+    (n) => n.group === "bridge" || n.group === "vlan"
+  );
+  const devNodes = Array.from(nodesMap.values()).filter((n) => n.group === "device");
+  const cntNodes = Array.from(nodesMap.values()).filter((n) => n.group === "container");
+  const otherNodes = Array.from(nodesMap.values()).filter(
+    (n) => !n.group || !["wan", "router", "bridge", "vlan", "device", "container"].includes(n.group)
+  );
+
+  const emitNode = (node: TopologyNode) => {
     const mid = mermaidId(node.id);
-    const meta = [node.board, node.version].filter(Boolean).join(" / ");
+    const meta = node.detail ? ` — ${node.detail}` : "";
     const statusIcon = node.reachable ? "" : " [OFFLINE]";
-    const rawLabel = `${node.label}${meta ? ` — ${meta}` : ""}${statusIcon}`;
+    const rawLabel = `${node.label}${meta}${statusIcon}`;
     const safeLabel = escapeMermaidLabel(rawLabel);
     if (node.kind === "managed_router") {
-      mermaidLines.push(`  ${mid}["${safeLabel}"]`);
+      return `    ${mid}["${safeLabel}"]`;
+    } else if (node.kind === "wan" || node.kind === "external_peer") {
+      return `    ${mid}(["${safeLabel}"])`;
+    } else if (node.kind === "container") {
+      return `    ${mid}[/"${safeLabel}"/]`;
     } else {
-      mermaidLines.push(`  ${mid}(["${safeLabel}"])`);
+      return `    ${mid}["${safeLabel}"]`;
     }
+  };
+
+  if (wanNodes.length > 0) {
+    mermaidLines.push('  subgraph WAN ["Внешние сети и туннели (WAN & VPN)"]');
+    for (const n of wanNodes) mermaidLines.push(emitNode(n));
+    mermaidLines.push("  end");
+  }
+
+  if (coreNodes.length > 0) {
+    mermaidLines.push('  subgraph Core ["Маршрутизатор(ы)"]');
+    for (const n of coreNodes) mermaidLines.push(emitNode(n));
+    mermaidLines.push("  end");
+  }
+
+  if (bridgeNodes.length > 0) {
+    mermaidLines.push('  subgraph Bridges ["Мосты и VLAN"]');
+    for (const n of bridgeNodes) mermaidLines.push(emitNode(n));
+    mermaidLines.push("  end");
+  }
+
+  if (devNodes.length > 0) {
+    mermaidLines.push('  subgraph Infrastructure ["Сетевое оборудование (L2 Neighbors & Ports)"]');
+    for (const n of devNodes) mermaidLines.push(emitNode(n));
+    mermaidLines.push("  end");
+  }
+
+  if (cntNodes.length > 0) {
+    mermaidLines.push('  subgraph Containers ["Контейнеры"]');
+    for (const n of cntNodes) mermaidLines.push(emitNode(n));
+    mermaidLines.push("  end");
+  }
+
+  for (const n of otherNodes) {
+    mermaidLines.push(emitNode(n).slice(2));
   }
 
   for (const edge of edges) {
@@ -476,7 +813,7 @@ export async function buildFleetTopology(
     const toId = mermaidId(edge.to);
     const lbl = escapeMermaidLabel(edge.label);
     const arrow = edge.healthy
-      ? edge.kind === "vrrp"
+      ? edge.kind === "vrrp" || edge.kind === "bridge"
         ? `<==>|"${lbl}"|`
         : `---|"${lbl}"|`
       : `-.-x|"${lbl}"|`;
@@ -512,6 +849,10 @@ export function registerTopologyTools(
         .boolean()
         .default(true)
         .describe("Include unmanaged external WireGuard/BGP/OSPF peers as satellite nodes (default true)"),
+      include_infrastructure: z
+        .boolean()
+        .default(true)
+        .describe("Include local bridges, VLANs, L2 neighbors (APs/switches), and containers in topology (default true)"),
       protocol: ProtocolSchema,
       response_format: ResponseFormatSchema,
     })
@@ -520,16 +861,19 @@ export function registerTopologyTools(
   server.registerTool(
     "mikrotik_topology_map",
     {
-      title: "Automatic Multi-Router Network Topology Map (Mermaid + JSON Graph)",
-      description: `Build a live L2/L3/VPN/HA network topology graph across your MikroTik fleet in parallel.
+      title: "Automatic Deep Network Topology Map (Mermaid + JSON Graph)",
+      description: `Build a comprehensive live L2/L3/VLAN/WAN/VPN network topology graph across your MikroTik infrastructure.
 
-Correlates:
-  - WireGuard tunnels (matched precisely by public-key & endpoint, with handshake health)
-  - VRRP HA pairs (VRID, Master/Backup, conntrack sync)
-  - BGP sessions & OSPF neighbor adjacencies
-  - L2 MNDP/LLDP/CDP links between routers
+Includes:
+  - WAN uplink & default gateway
+  - WireGuard tunnels & VPN endpoints with handshake health
+  - Bridges & sub-VLANs with configured subnets
+  - Discovered L2 equipment (UniFi APs, MikroTik switches, servers) via MNDP/LLDP
+  - Physical ports with configured roles (WIFI, floor1, PVE server, NAS)
+  - RouterOS containers (MCP Server, AmneziaWG, OpenChat) and their bridge attachments
+  - VRRP HA pairs, BGP sessions & OSPF neighbor adjacencies
 
-Returns both a ready-to-render Mermaid diagram and a structured JSON node/edge/issues graph.`,
+Returns both a ready-to-render Mermaid diagram with subgraphs and a structured JSON node/edge/issues graph.`,
       inputSchema: TopologySchema,
       annotations: {
         readOnlyHint: true,
@@ -543,12 +887,13 @@ Returns both a ready-to-render Mermaid diagram and a structured JSON node/edge/i
         const progress = createProgressReporter(extra);
         const total =
           args.routers?.length ?? manager.registry.list().length;
-        await progress.report(0, total, "Mapping fleet topology...");
+        await progress.report(0, total, "Mapping network topology...");
 
         const report = await buildFleetTopology(manager, {
           routerIds: args.routers,
           tag: args.tag,
           includeExternal: args.include_external,
+          includeInfrastructure: args.include_infrastructure,
           protocol: args.protocol,
           onProgress: async (done, count, rid) => {
             await progress.report(done, count, `Collected links from ${rid}`);
@@ -566,8 +911,8 @@ Returns both a ready-to-render Mermaid diagram and a structured JSON node/edge/i
         }
 
         const lines = [
-          "# Fleet Network Topology",
-          `- **Nodes**: ${report.nodes.length} (${report.nodes.filter((n) => n.kind === "managed_router").length} managed) | **Links**: ${report.edges.length} | **Issues**: ${report.issues.length}`,
+          "# Network Topology Map",
+          `- **Nodes**: ${report.nodes.length} (${report.nodes.filter((n) => n.kind === "managed_router").length} router, ${report.nodes.filter((n) => n.kind === "network_device").length} devices, ${report.nodes.filter((n) => n.kind === "container").length} containers) | **Links**: ${report.edges.length} | **Issues**: ${report.issues.length}`,
           "",
           "```mermaid",
           report.mermaid,

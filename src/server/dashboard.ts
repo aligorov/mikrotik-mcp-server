@@ -47,7 +47,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .tab.active { display: block; }
   .toolbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 10px; flex-wrap: wrap; }
   #errBox { display: none; margin-bottom: 14px; padding: 10px 14px; border-radius: 8px; background: #450a0a; border: 1px solid #991b1b; color: #fecaca; font-size: 13px; }
-  svg.topo { width: 100%; min-height: 360px; background: #070b16; border: 1px solid var(--border); border-radius: 10px; }
+  .topo-filter { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+  .topo-filter button { background: var(--panel2); color: var(--muted); border: 1px solid var(--border); padding: 5px 12px; font-size: 11px; }
+  .topo-filter button.active { background: var(--accent); color: #061224; font-weight: 700; }
+  #topoWrapper { width: 100%; overflow-x: auto; background: #070b16; border: 1px solid var(--border); border-radius: 10px; margin-bottom: 12px; }
+  svg.topo { display: block; min-height: 480px; }
 </style>
 </head>
 <body>
@@ -88,13 +92,22 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
   <section id="tab-topology" class="tab">
     <div class="toolbar">
-      <div class="meta" id="topoMeta">Live WireGuard / VRRP / BGP / OSPF / L2 topology map.</div>
+      <div class="meta" id="topoMeta">Live L2 / L3 / VLAN / WAN / VPN network topology map.</div>
       <div style="display:flex;gap:8px">
         <button id="runTopoBtn">Refresh Topology</button>
         <button class="secondary" id="copyMermaidBtn">Copy Mermaid</button>
       </div>
     </div>
-    <svg class="topo" id="topoSvg" viewBox="0 0 960 400"></svg>
+    <div class="topo-filter" id="topoFilters">
+      <button class="active" data-filter="all">All Elements</button>
+      <button data-filter="wan">WAN & VPN</button>
+      <button data-filter="core">Router & Bridges</button>
+      <button data-filter="devices">Switches, APs & Hosts</button>
+      <button data-filter="containers">Containers</button>
+    </div>
+    <div id="topoWrapper">
+      <svg class="topo" id="topoSvg" viewBox="0 0 1100 560"></svg>
+    </div>
     <pre id="mermaidPre" style="margin-top:12px">Click "Refresh Topology" to build map...</pre>
   </section>
 
@@ -185,35 +198,99 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     $("auditContainer").innerHTML = html;
   }
 
-  function renderTopologySvg(data) {
+  let lastTopoData = null;
+  let activeTopoFilter = "all";
+
+  function renderTopologySvg(data, filter) {
+    if (!data) return;
+    lastTopoData = data;
+    if (filter) activeTopoFilter = filter;
     const svg = $("topoSvg");
-    const nodes = data.nodes || [];
-    const edges = data.edges || [];
-    const W = 960, H = Math.max(360, Math.ceil(nodes.length / 2) * 120 + 80);
+    const allNodes = data.nodes || [];
+    const allEdges = data.edges || [];
+    if (!allNodes.length) {
+      svg.innerHTML = '<text x="480" y="200" fill="#93a4c4" font-size="14" text-anchor="middle">No topology nodes found</text>';
+      return;
+    }
+
+    let nodes = allNodes;
+    if (activeTopoFilter === "wan") {
+      nodes = allNodes.filter((n) => n.group === "wan" || n.group === "router");
+    } else if (activeTopoFilter === "core") {
+      nodes = allNodes.filter((n) => n.group === "router" || n.group === "bridge" || n.group === "vlan");
+    } else if (activeTopoFilter === "devices") {
+      nodes = allNodes.filter((n) => n.group === "device" || n.group === "bridge" || n.group === "router");
+    } else if (activeTopoFilter === "containers") {
+      nodes = allNodes.filter((n) => n.group === "container" || n.group === "bridge");
+    }
+
+    const nodeIds = new Set(nodes.map((n) => n.id));
+    const edges = allEdges.filter((e) => nodeIds.has(e.from) && nodeIds.has(e.to));
+
+    const tiers = [0, 1, 2, 3, 4];
+    const tierNodes = {};
+    for (const t of tiers) tierNodes[t] = [];
+    for (const n of nodes) {
+      const t = typeof n.tier === "number" ? n.tier : (n.group === "wan" ? 0 : n.group === "router" ? 1 : n.group === "bridge" || n.group === "vlan" ? 2 : n.group === "container" ? 4 : 3);
+      (tierNodes[t] || (tierNodes[t] = [])).push(n);
+    }
+    const activeTiers = tiers.filter((t) => tierNodes[t] && tierNodes[t].length > 0);
+    const maxInTier = Math.max(1, ...activeTiers.map((t) => tierNodes[t].length));
+    const cardW = 180, cardH = 50;
+    const W = Math.max(1040, maxInTier * 210 + 60);
+    const H = Math.max(380, (activeTiers.length + 1) * 120);
     svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+
     const pos = {};
-    const cx = W / 2, cy = H / 2, rx = Math.min(340, W / 2 - 110), ry = Math.min(130, H / 2 - 60);
-    nodes.forEach((n, idx) => {
-      const angle = (2 * Math.PI * idx) / Math.max(1, nodes.length) - Math.PI / 2;
-      pos[n.id] = nodes.length === 1 ? { x: cx, y: cy } : { x: cx + rx * Math.cos(angle), y: cy + ry * Math.sin(angle) };
+    activeTiers.forEach((t, tIdx) => {
+      const list = tierNodes[t];
+      const y = 60 + tIdx * 115;
+      const step = (W - 40) / Math.max(1, list.length);
+      list.forEach((n, idx) => {
+        const x = 20 + step * (idx + 0.5);
+        pos[n.id] = { x, y };
+      });
     });
+
     let parts = [];
     for (const e of edges) {
       const a = pos[e.from], b = pos[e.to];
       if (!a || !b) continue;
-      const stroke = !e.healthy ? "#ef4444" : e.kind === "vrrp" ? "#f59e0b" : e.kind === "wireguard" ? "#4ea1ff" : "#22c55e";
+      const stroke = !e.healthy ? "#ef4444" : e.kind === "vrrp" ? "#f59e0b" : e.kind === "wireguard" ? "#38bdf8" : e.kind === "wan" ? "#06b6d4" : e.kind === "container" ? "#a855f7" : e.kind === "l2_neighbor" ? "#f59e0b" : "#10b981";
       const dash = e.healthy ? "" : ' stroke-dasharray="6,4"';
-      parts.push('<line x1="' + a.x + '" y1="' + a.y + '" x2="' + b.x + '" y2="' + b.y + '" stroke="' + stroke + '" stroke-width="2"' + dash + '/>');
-      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2 - 6;
-      parts.push('<text x="' + mx + '" y="' + my + '" fill="#cbd5e1" font-size="11" text-anchor="middle" font-family="monospace">' + esc(e.label) + '</text>');
+      const my = (a.y + b.y) / 2;
+      parts.push('<path d="M ' + a.x + ' ' + (a.y + 25) + ' C ' + a.x + ' ' + my + ', ' + b.x + ' ' + my + ', ' + b.x + ' ' + (b.y - 25) + '" fill="none" stroke="' + stroke + '" stroke-width="2"' + dash + ' opacity="0.85"/>');
+      if (e.label) {
+        const mx = (a.x + b.x) / 2;
+        const lw = Math.min(150, Math.max(32, e.label.length * 6.8 + 12));
+        parts.push('<rect x="' + (mx - lw / 2) + '" y="' + (my - 9) + '" width="' + lw + '" height="18" rx="4" fill="#0b1020" stroke="#263458" stroke-width="1"/>');
+        parts.push('<text x="' + mx + '" y="' + (my + 4) + '" fill="#cbd5e1" font-size="9" text-anchor="middle" font-family="monospace">' + esc(e.label.slice(0, 22)) + '</text>');
+      }
     }
+
+    const kindColors = {
+      wan: { stroke: "#06b6d4", fill: "#082f49", badge: "WAN / ISP" },
+      managed_router: { stroke: "#3b82f6", fill: "#172554", badge: "ROUTER" },
+      bridge: { stroke: "#10b981", fill: "#064e3b", badge: "BRIDGE" },
+      vlan: { stroke: "#34d399", fill: "#022c22", badge: "VLAN" },
+      network_device: { stroke: "#f59e0b", fill: "#451a03", badge: "AP / SWITCH" },
+      port: { stroke: "#94a3b8", fill: "#1e293b", badge: "HOST / PORT" },
+      container: { stroke: "#a855f7", fill: "#3b0764", badge: "CONTAINER" },
+      external_peer: { stroke: "#38bdf8", fill: "#0c4a6e", badge: "VPN PEER" }
+    };
+
     for (const n of nodes) {
       const p = pos[n.id];
-      const fill = !n.reachable ? "#450a0a" : n.kind === "managed_router" ? "#182341" : "#111827";
-      const stroke = !n.reachable ? "#ef4444" : n.kind === "managed_router" ? "#4ea1ff" : "#64748b";
-      parts.push('<rect x="' + (p.x - 88) + '" y="' + (p.y - 24) + '" width="176" height="48" rx="8" fill="' + fill + '" stroke="' + stroke + '" stroke-width="1.5"/>');
-      parts.push('<text x="' + p.x + '" y="' + (p.y - 4) + '" fill="#e6edf7" font-size="12" font-weight="600" text-anchor="middle">' + esc(n.label.slice(0, 24)) + '</text>');
-      parts.push('<text x="' + p.x + '" y="' + (p.y + 14) + '" fill="#93a4c4" font-size="10" text-anchor="middle" font-family="monospace">' + esc((n.board || n.host || "").slice(0, 24)) + '</text>');
+      if (!p) continue;
+      const conf = kindColors[n.kind] || kindColors.network_device;
+      const stroke = !n.reachable ? "#ef4444" : conf.stroke;
+      const fill = !n.reachable ? "#450a0a" : conf.fill;
+      parts.push('<rect x="' + (p.x - cardW / 2) + '" y="' + (p.y - cardH / 2) + '" width="' + cardW + '" height="' + cardH + '" rx="8" fill="' + fill + '" stroke="' + stroke + '" stroke-width="1.5"/>');
+      parts.push('<rect x="' + (p.x + cardW / 2 - 58) + '" y="' + (p.y - cardH / 2 + 4) + '" width="54" height="13" rx="3" fill="#0b1020" stroke="' + stroke + '" stroke-width="0.8"/>');
+      parts.push('<text x="' + (p.x + cardW / 2 - 31) + '" y="' + (p.y - cardH / 2 + 13) + '" fill="' + stroke + '" font-size="8" font-weight="700" text-anchor="middle" font-family="monospace">' + conf.badge + '</text>');
+      parts.push('<text x="' + (p.x - cardW / 2 + 8) + '" y="' + (p.y - 4) + '" fill="#e6edf7" font-size="11" font-weight="600">' + esc((n.label || "").slice(0, 18)) + '</text>');
+      const sub = n.detail || n.sub || n.board || n.host || "";
+      parts.push('<text x="' + (p.x - cardW / 2 + 8) + '" y="' + (p.y + 14) + '" fill="#93a4c4" font-size="9" font-family="monospace">' + esc(sub.slice(0, 24)) + '</text>');
     }
     svg.innerHTML = parts.join("");
   }
@@ -276,6 +353,13 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   $("runAuditBtn").onclick = () => loadAudit().catch((e) => showError(e.message));
   $("runTopoBtn").onclick = () => loadTopology().catch((e) => showError(e.message));
   $("copyMermaidBtn").onclick = () => { if (lastMermaid && navigator.clipboard) navigator.clipboard.writeText(lastMermaid); };
+  document.querySelectorAll("#topoFilters button").forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll("#topoFilters button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      renderTopologySvg(lastTopoData, btn.dataset.filter);
+    };
+  });
   $("refreshSnaps").onclick = () => loadSnapshots().catch((e) => showError(e.message));
   $("refreshInc").onclick = () => loadIncidents().catch((e) => showError(e.message));
   $("sweepBtn").onclick = () => api("/api/dashboard/incidents/sweep", "POST").then(loadIncidents).catch((e) => showError(e.message));
