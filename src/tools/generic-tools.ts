@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { MikroTikError } from "../clients/errors.js";
 import { RouterManager } from "../clients/router-manager.js";
 import {
   AnyParamsRecordSchema,
@@ -10,7 +11,6 @@ import {
   ProplistParamSchema,
   ProtocolSchema,
   ResponseFormatSchema,
-  RouterParamSchema,
   RouterParamShape,
   resolveRouterParam,
   buildPaginatedResult,
@@ -163,7 +163,7 @@ export function registerGenericTools(
 ): void {
   const ConsoleInspectSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       request: z
         .enum(["syntax", "child", "completion", "self", "error", "highlight"])
         .default("syntax")
@@ -225,7 +225,7 @@ Args:
         }
 
         const res = await manager.runCommand({
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           commandPath: "console/inspect",
           params,
           protocol: args.protocol,
@@ -252,7 +252,7 @@ Args:
 
   const RestRequestSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       method: z
         .enum(["GET", "POST", "PUT", "PATCH", "DELETE"])
         .describe("HTTP method: GET (read), PUT (add), PATCH (set by id), DELETE (remove by id), POST (run command/print/singleton set)"),
@@ -303,7 +303,7 @@ Note: For list responses, pagination (limit/offset) is applied automatically.`,
     },
     async (args) =>
       runToolSafely(async () => {
-        const { profile, client } = manager.getRestClient(args.router);
+        const { profile, client } = manager.getRestClient(resolveRouterParam(args));
         const data = await client.request<unknown>({
           method: args.method,
           path: args.path,
@@ -337,7 +337,7 @@ Note: For list responses, pagination (limit/offset) is applied automatically.`,
 
   const ApiCommandSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       command: z
         .string()
         .min(1)
@@ -383,7 +383,7 @@ Useful when REST (www/www-ssl) is disabled or for commands that require Binary A
     },
     async (args) =>
       runToolSafely(async () => {
-        const { profile, client } = manager.getBinaryClient(args.router);
+        const { profile, client } = manager.getBinaryClient(resolveRouterParam(args));
         const res = await client.execute({
           command: args.command,
           params: args.params,
@@ -579,7 +579,8 @@ Set safe_mode=true to wrap inline script execution in native RouterOS 7.18+ /saf
     {
       title: "RouterOS 7.18+ Safe Mode Controller",
       description: `Inspect or control RouterOS 7.18+ native Safe Mode (/safe-mode).
-Take safe mode sessions before making risky network or firewall changes; release to commit or unroll to revert all changes immediately.`,
+Take safe mode sessions before making risky network or firewall changes; release to commit or unroll to revert all changes immediately.
+Note: Safe Mode mutations ('take', 'release', 'unroll') are session-bound in RouterOS and require the persistent Binary API (protocol='api'; chosen automatically when protocol='auto'). For stateless REST-only routers, use mikrotik_execute_script or mikrotik_fleet_execute with safe_mode=true instead.`,
       inputSchema: SafeModeSchema,
       annotations: {
         readOnlyHint: false,
@@ -592,9 +593,9 @@ Take safe mode sessions before making risky network or firewall changes; release
       runToolSafely(async () => {
         const targetRouter = resolveRouterParam(args);
         const profile = manager.registry.resolve(targetRouter);
-        const proto = manager.resolveProtocol(profile, args.protocol);
 
         if (args.action === "status") {
+          const proto = manager.resolveProtocol(profile, args.protocol);
           const res = await manager.runCommand({
             routerId: profile.id,
             commandPath: "safe-mode/print",
@@ -608,6 +609,19 @@ Take safe mode sessions before making risky network or firewall changes; release
             responseFormat: args.response_format,
           });
         }
+
+        // RouterOS /safe-mode take/release/unroll are session-bound and require a persistent Binary API connection
+        if (args.protocol === "rest" || !profile.api.enabled) {
+          throw new MikroTikError(
+            `mikrotik_safe_mode action='${args.action}' cannot run over stateless REST API (Safe Mode is bound to a persistent RouterOS session).`,
+            {
+              routerId: profile.id,
+              protocol: "api",
+              hint: "Enable Binary API (api/api-ssl) in the router profile and use protocol='api' (or 'auto'), or run atomic Safe Mode scripts via mikrotik_execute_script(safe_mode=true) / mikrotik_fleet_execute(safe_mode=true).",
+            }
+          );
+        }
+        const proto = "api" as const;
 
         if (args.action === "take") {
           const res = await manager.runCommand({
@@ -658,7 +672,7 @@ Take safe mode sessions before making risky network or firewall changes; release
 
   const ExportConfigSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       menu_path: z
         .string()
         .optional()
@@ -736,7 +750,7 @@ For multi-page exports, pass keep_file='mcp-export.rsc' on page 1 and read subse
           if (args.show_sensitive) exportParams["show-sensitive"] = "";
 
           await manager.runCommand({
-            routerId: args.router,
+            routerId: resolveRouterParam(args),
             commandPath: exportCmd,
             params: exportParams,
             protocol: args.protocol,
@@ -745,7 +759,7 @@ For multi-page exports, pass keep_file='mcp-export.rsc' on page 1 and read subse
         }
 
         const chunk = await readRouterFileChunk(manager, {
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           fileName: tempName,
           offset: args.offset_bytes,
           chunkSize: args.max_bytes,
@@ -829,7 +843,7 @@ For multi-page exports, pass keep_file='mcp-export.rsc' on page 1 and read subse
   // Generic item delete/modify helper for any menu path when needed
   const ItemByIdHelperSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       menu_path: z
         .string()
         .min(1)
@@ -862,7 +876,7 @@ For multi-page exports, pass keep_file='mcp-export.rsc' on page 1 and read subse
     async (args) =>
       runToolSafely(async () => {
         const cleanMenu = cleanMenuPath(args.menu_path);
-        const profile = manager.registry.resolve(args.router);
+        const profile = manager.registry.resolve(resolveRouterParam(args));
         const proto = manager.resolveProtocol(profile, args.protocol);
 
         if (args.action === "get") {

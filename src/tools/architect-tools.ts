@@ -8,11 +8,13 @@ import {
   PaginationShape,
   ProtocolSchema,
   ResponseFormatSchema,
-  RouterParamSchema,
+  RouterParamShape,
   buildPaginatedResult,
   buildSingleResult,
   executeCrudAction,
+  resolveRouterParam,
   runToolSafely,
+  toolErrorResult,
   toolTextResult,
   utf8Bytes,
 } from "./helpers.js";
@@ -43,7 +45,7 @@ export function registerArchitectTools(
 ): void {
   const SnapshotSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       include_firewall_rules: z
         .boolean()
         .default(true)
@@ -93,7 +95,7 @@ routing policies, scripts, or router-to-router links:
     },
     async (args) =>
       runToolSafely(async () => {
-        const profile = manager.registry.resolve(args.router);
+        const profile = manager.registry.resolve(resolveRouterParam(args));
         const proto = manager.resolveProtocol(profile, args.protocol);
 
         const [
@@ -476,6 +478,7 @@ routing policies, scripts, or router-to-router links:
         .default(true)
         .describe("Also include IP addresses, WireGuard peers, BGP sessions, and OSPF neighbors for designing/verifying router links"),
       protocol: ProtocolSchema,
+      ...PaginationShape,
       response_format: ResponseFormatSchema,
     })
     .strict();
@@ -497,10 +500,22 @@ Ideal for designing and troubleshooting multi-router links ("связки роу
     },
     async (args) =>
       runToolSafely(async () => {
+        const unknownEntries: Record<string, unknown>[] = [];
         let targets = manager.registry.list();
         if (args.routers && args.routers.length > 0) {
-          const wanted = new Set(args.routers);
-          targets = targets.filter((p) => wanted.has(p.id));
+          const wanted = Array.from(new Set(args.routers));
+          targets = [];
+          for (const id of wanted) {
+            if (manager.registry.has(id)) {
+              targets.push(manager.registry.resolve(id));
+            } else {
+              unknownEntries.push({
+                id,
+                reachable: false,
+                error: `Unknown router profile '${id}'`,
+              });
+            }
+          }
         } else if (args.tag) {
           targets = targets.filter((p) => p.tags.includes(args.tag!));
         }
@@ -509,7 +524,8 @@ Ideal for designing and troubleshooting multi-router links ("связки роу
           targets.map(async (profile) => {
             try {
               const proto = manager.resolveProtocol(profile, args.protocol);
-              const [identity, resource, logs] = await Promise.all([
+              // Fast-fail health probe first so an offline router never wastes 5 extra interconnect timeouts
+              const [identity, resource] = await Promise.all([
                 safeSectionQuery(manager, profile.id, "system/identity", ["name"], proto),
                 safeSectionQuery(
                   manager,
@@ -518,14 +534,28 @@ Ideal for designing and troubleshooting multi-router links ("связки роу
                   ["version", "board-name", "uptime", "cpu-load", "free-memory", "total-memory"],
                   proto
                 ),
-                safeSectionQuery(
-                  manager,
-                  profile.id,
-                  "log",
-                  ["time", "topics", "message"],
-                  proto
-                ),
               ]);
+
+              const idUnavailable = !Array.isArray(identity) ? identity.unavailable : undefined;
+              const resUnavailable = !Array.isArray(resource) ? resource.unavailable : undefined;
+              if (idUnavailable !== undefined && resUnavailable !== undefined) {
+                return {
+                  id: profile.id,
+                  host: profile.host,
+                  tags: profile.tags,
+                  reachable: false,
+                  protocol: proto,
+                  error: resUnavailable || idUnavailable,
+                };
+              }
+
+              const logs = await safeSectionQuery(
+                manager,
+                profile.id,
+                "log",
+                ["time", "topics", "message"],
+                proto
+              );
 
               const recentErrors = Array.isArray(logs)
                 ? logs
@@ -619,9 +649,9 @@ Ideal for designing and troubleshooting multi-router links ("связки роу
           router: "fleet",
           protocol: "rest",
           menu: "fleet",
-          allItems: fleetResults,
-          limit: 50,
-          offset: 0,
+          allItems: [...fleetResults, ...unknownEntries],
+          limit: args.limit,
+          offset: args.offset,
           responseFormat: args.response_format,
         });
       })
@@ -629,7 +659,7 @@ Ideal for designing and troubleshooting multi-router links ("связки роу
 
   const ValidateScriptSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       script: z
         .string()
         .min(1)
@@ -660,8 +690,9 @@ Returns exact parser errors/positions if invalid, or confirms valid syntax for t
     },
     async (args) =>
       runToolSafely(async () => {
+        const targetRouter = resolveRouterParam(args);
         const res = await manager.runCommand({
-          routerId: args.router,
+          routerId: targetRouter,
           commandPath: "console/inspect",
           params: {
             request: "error",
@@ -684,7 +715,7 @@ Returns exact parser errors/positions if invalid, or confirms valid syntax for t
         let highlight: unknown;
         if (args.include_highlight) {
           const hl = await manager.runCommand({
-            routerId: args.router,
+            routerId: targetRouter,
             commandPath: "console/inspect",
             params: {
               request: "highlight",
@@ -711,7 +742,7 @@ Returns exact parser errors/positions if invalid, or confirms valid syntax for t
 
   const WatchLogsSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       duration_sec: z
         .number()
         .int()
@@ -749,7 +780,7 @@ Returns exact parser errors/positions if invalid, or confirms valid syntax for t
     },
     async (args) =>
       runToolSafely(async () => {
-        const res = await manager.streamBinary(args.router, {
+        const res = await manager.streamBinary(resolveRouterParam(args), {
           command: "/log/listen",
           durationMs: args.duration_sec * 1000,
           maxItems: args.max_items,
@@ -778,10 +809,7 @@ Returns exact parser errors/positions if invalid, or confirms valid syntax for t
 
   const AnalyzeLogsSchema = z
     .object({
-      router: z
-        .string()
-        .optional()
-        .describe("Target router ID, or omit with all_routers=true to triage logs across the whole fleet"),
+      ...RouterParamShape,
       all_routers: z
         .boolean()
         .default(false)
@@ -820,7 +848,7 @@ Returns exact parser errors/positions if invalid, or confirms valid syntax for t
       runToolSafely(async () => {
         const targetProfiles = args.all_routers
           ? manager.registry.list()
-          : [manager.registry.resolve(args.router)];
+          : [manager.registry.resolve(resolveRouterParam(args))];
 
         const reports = await Promise.all(
           targetProfiles.map(async (profile) => {
@@ -922,7 +950,7 @@ Returns exact parser errors/positions if invalid, or confirms valid syntax for t
 
   const ManageLoggingSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       target: z
         .enum(["rules", "actions"])
         .describe("'rules' (/system/logging) or 'actions' (/system/logging/action)"),
@@ -955,7 +983,7 @@ Returns exact parser errors/positions if invalid, or confirms valid syntax for t
         const menuPath =
           args.target === "rules" ? "system/logging" : "system/logging/action";
         return executeCrudAction(manager, {
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           menuPath,
           titlePrefix: `Logging (${args.target})`,
           action: args.action,
@@ -1285,6 +1313,338 @@ Queries both routers in parallel and checks:
           router: `${p1.id} <-> ${p2.id}`,
           protocol: "gateway",
           data: report,
+          responseFormat: args.response_format,
+        });
+      })
+  );
+
+  const FleetExecuteSchema = z
+    .object({
+      routers: z
+        .array(z.string().min(1).max(64))
+        .max(50)
+        .optional()
+        .describe("Explicit list of target router IDs (optional when 'per_router_scripts', 'tag', or 'all_routers=true' is used)"),
+      tag: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Target all routers carrying this tag"),
+      all_routers: z
+        .boolean()
+        .default(false)
+        .describe("Explicit opt-in to run across ALL configured routers when 'routers', 'tag', and 'per_router_scripts' are omitted"),
+      script: z
+        .string()
+        .min(1)
+        .max(32768)
+        .optional()
+        .describe("Shared RouterOS script to execute on every target router"),
+      per_router_scripts: z
+        .record(z.string().min(1).max(64), z.string().min(1).max(32768))
+        .optional()
+        .describe("Optional map { routerId: script } for coordinated asymmetric parallel configuration (e.g. WireGuard peers, BGP, VRRP master/backup)"),
+      validate_first: z
+        .boolean()
+        .default(true)
+        .describe("Pre-flight syntax-check scripts on ALL target routers via /console/inspect before mutating ANY router (default: true)"),
+      dry_run: z
+        .boolean()
+        .default(false)
+        .describe("Run only pre-flight /console/inspect syntax validation across all target routers without executing changes"),
+      safe_mode: z
+        .boolean()
+        .default(true)
+        .describe("Wrap each router's script in RouterOS 7.18+ :onerror + /safe-mode/take on-error=unroll ... /safe-mode/release (default: true)"),
+      execution_mode: z
+        .enum(["parallel", "sequential"])
+        .default("parallel")
+        .describe("'parallel' (default, concurrent across different routers with per-router mutation locks) or 'sequential' (one by one)"),
+      stop_on_error: z
+        .boolean()
+        .default(false)
+        .describe("In 'sequential' mode, skip remaining routers after the first failure"),
+      as_string: z
+        .boolean()
+        .default(true)
+        .describe("Capture stdout string synchronously on /execute (default: true)"),
+      protocol: ProtocolSchema,
+      response_format: ResponseFormatSchema,
+    })
+    .strict();
+
+  server.registerTool(
+    "mikrotik_fleet_execute",
+    {
+      title: "Parallel Multi-Router Script Execution (Pre-Flight Validated)",
+      description: `Execute RouterOS configuration scripts across 2 or more MikroTik routers in parallel (or sequentially) with pre-flight syntax validation and per-router Safe Mode rollback.
+
+Supports BOTH:
+  - Identical rollout across N routers via 'script' + ('routers' | 'tag' | 'all_routers=true')
+  - Coordinated asymmetric parallel setup via 'per_router_scripts' (e.g. WireGuard/BGP/VRRP peers where each router gets its own script in a single parallel batch)
+
+Safety workflow:
+  1. Verifies every target router profile exists before touching any device.
+  2. When validate_first=true (default) or dry_run=true, validates syntax via /console/inspect request=error on ALL target routers in parallel; if ANY router fails validation, aborts the entire batch with zero mutations.
+  3. Runs each router under a per-router mutation lock with optional RouterOS 7.18+ /safe-mode rollback and per-router audit logging.`,
+      inputSchema: FleetExecuteSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      runToolSafely(async () => {
+        if (!args.script && (!args.per_router_scripts || Object.keys(args.per_router_scripts).length === 0)) {
+          throw new Error("Provide 'script' and/or 'per_router_scripts'.");
+        }
+
+        let targetIds: string[];
+        if (args.routers && args.routers.length > 0) {
+          targetIds = Array.from(new Set(args.routers));
+        } else if (args.per_router_scripts && Object.keys(args.per_router_scripts).length > 0 && !args.tag && !args.all_routers) {
+          targetIds = Object.keys(args.per_router_scripts);
+        } else if (args.tag) {
+          targetIds = manager.registry
+            .list()
+            .filter((p) => p.tags.includes(args.tag!))
+            .map((p) => p.id);
+        } else if (args.all_routers) {
+          targetIds = manager.registry.list().map((p) => p.id);
+        } else {
+          throw new Error(
+            "Explicit target selection required: specify 'routers', 'per_router_scripts', 'tag', or 'all_routers=true'."
+          );
+        }
+
+        if (targetIds.length === 0) {
+          throw new Error("No target routers matched the provided selection.");
+        }
+
+        // Verify ALL target routers exist and have scripts BEFORE touching any device
+        const missingRouters = targetIds.filter((id) => !manager.registry.has(id));
+        if (missingRouters.length > 0) {
+          const available = manager.registry.list().map((p) => p.id).join(", ");
+          throw new Error(
+            `Unknown target router(s): ${missingRouters.join(", ")}. Available: ${available || "none"}`
+          );
+        }
+
+        const plan = targetIds.map((id) => {
+          const script = args.per_router_scripts?.[id] ?? args.script;
+          if (!script) {
+            throw new Error(
+              `No script specified for router '${id}' (not in 'per_router_scripts' and no shared 'script' fallback).`
+            );
+          }
+          return {
+            profile: manager.registry.resolve(id),
+            script,
+          };
+        });
+
+        // Phase 1: Parallel pre-flight validation across all targets
+        const validationResults: Array<{
+          router: string;
+          valid: boolean;
+          errors: unknown[];
+          error?: string;
+        }> = [];
+
+        if (args.validate_first || args.dry_run) {
+          const checks = await Promise.all(
+            plan.map(async ({ profile, script }) => {
+              try {
+                const res = await manager.runCommand({
+                  routerId: profile.id,
+                  commandPath: "console/inspect",
+                  params: { request: "error", input: script },
+                  protocol: args.protocol,
+                });
+                const rawErrors = Array.isArray(res.data) ? res.data : [res.data];
+                const filteredErrors = (rawErrors as Record<string, unknown>[]).filter(
+                  (e) =>
+                    e &&
+                    (e.show !== undefined ||
+                      e.from !== undefined ||
+                      e.to !== undefined ||
+                      e.message !== undefined ||
+                      Object.keys(e).length > 0)
+                );
+                return {
+                  router: profile.id,
+                  valid: filteredErrors.length === 0,
+                  errors: filteredErrors,
+                };
+              } catch (err) {
+                return {
+                  router: profile.id,
+                  valid: false,
+                  errors: [],
+                  error: err instanceof Error ? err.message : String(err),
+                };
+              }
+            })
+          );
+          validationResults.push(...checks);
+
+          const allValid = validationResults.every((v) => v.valid);
+          if (args.dry_run) {
+            return buildSingleResult({
+              title: `Fleet Dry-Run Validation (${validationResults.filter((v) => v.valid).length}/${validationResults.length} valid)`,
+              router: "fleet",
+              protocol: "gateway",
+              data: {
+                dry_run: true,
+                validation_passed: allValid,
+                total: validationResults.length,
+                validation: validationResults,
+              },
+              responseFormat: args.response_format,
+            });
+          }
+
+          if (!allValid) {
+            const failedList = validationResults
+              .filter((v) => !v.valid)
+              .map(
+                (v) =>
+                  `${v.router}: ${v.error ?? JSON.stringify(v.errors)}`
+              )
+              .join("; ");
+            return toolErrorResult(
+              `Pre-flight validation failed — aborted fleet execution with ZERO routers modified. Details: ${failedList}`
+            );
+          }
+        }
+
+        // Phase 2: Execute per target router (parallel across routers, serialized per router)
+        const runSingleTarget = async (item: {
+          profile: ReturnType<typeof manager.registry.resolve>;
+          script: string;
+        }): Promise<Record<string, unknown>> => {
+          const { profile, script } = item;
+          const startedAt = Date.now();
+          return manager.withRouterLock(profile.id, async () => {
+            await manager.auditLogger.ensureRouterAuditLogging(manager, profile.id);
+            let status: "ok" | "error" = "ok";
+            let errorText: string | undefined;
+            try {
+              const finalScript = args.safe_mode
+                ? `:onerror safeErr in={\n  /safe-mode/take on-error=unroll\n  ${script}\n  /safe-mode/release\n} do={\n  /safe-mode/unroll\n  :error ("Execution failed and safe-mode was unrolled: " . $safeErr)\n}`
+                : script;
+
+              const params: Record<string, unknown> = { script: finalScript };
+              if (args.as_string) {
+                params["as-string"] = "";
+              }
+
+              const res = await manager.runCommand({
+                routerId: profile.id,
+                commandPath: "execute",
+                params,
+                protocol: args.protocol,
+                timeoutMs: 65000,
+              });
+
+              const retText =
+                res.data && typeof res.data === "object" && !Array.isArray(res.data)
+                  ? String((res.data as Record<string, unknown>).ret ?? "").trim()
+                  : "";
+              if (
+                args.as_string &&
+                /^(?:syntax error \(|expected end of command)/i.test(retText)
+              ) {
+                throw new Error(`RouterOS /execute failed: ${retText}`);
+              }
+
+              return {
+                router: profile.id,
+                protocol: res.protocol,
+                status: "ok",
+                durationMs: Date.now() - startedAt,
+                safe_mode: args.safe_mode,
+                output: res.data,
+              };
+            } catch (err) {
+              status = "error";
+              errorText = err instanceof Error ? err.message : String(err);
+              return {
+                router: profile.id,
+                status: "error",
+                durationMs: Date.now() - startedAt,
+                safe_mode: args.safe_mode,
+                error: errorText,
+              };
+            } finally {
+              const entry = manager.auditLogger.record({
+                ts: new Date().toISOString(),
+                router: profile.id,
+                protocol: args.protocol,
+                tool: "mikrotik_fleet_execute",
+                action: `fleet_execute:${args.execution_mode}`,
+                target: args.safe_mode ? "safe_mode" : "inline",
+                mutating: true,
+                status,
+                durationMs: Date.now() - startedAt,
+                args: { router: profile.id, script, safe_mode: args.safe_mode },
+                ...(errorText ? { error: errorText } : {}),
+              });
+              await manager.auditLogger.emitRouterMarker(manager, {
+                routerId: profile.id,
+                tool: entry.tool,
+                action: entry.action,
+                target: entry.target,
+                status,
+                error: entry.error,
+              });
+            }
+          });
+        };
+
+        const executionResults: Record<string, unknown>[] = [];
+        if (args.execution_mode === "parallel") {
+          const settled = await Promise.all(plan.map((item) => runSingleTarget(item)));
+          executionResults.push(...settled);
+        } else {
+          let stopped = false;
+          for (const item of plan) {
+            if (stopped) {
+              executionResults.push({
+                router: item.profile.id,
+                status: "skipped",
+                reason: "Skipped due to stop_on_error after prior router failure",
+              });
+              continue;
+            }
+            const res = await runSingleTarget(item);
+            executionResults.push(res);
+            if (args.stop_on_error && res.status === "error") {
+              stopped = true;
+            }
+          }
+        }
+
+        const succeeded = executionResults.filter((r) => r.status === "ok").length;
+        const failed = executionResults.filter((r) => r.status === "error").length;
+        const skipped = executionResults.filter((r) => r.status === "skipped").length;
+
+        return buildSingleResult({
+          title: `Fleet Execution (${succeeded}/${plan.length} succeeded${failed ? `, ${failed} failed` : ""}${skipped ? `, ${skipped} skipped` : ""})`,
+          router: "fleet",
+          protocol: "gateway",
+          data: {
+            execution_mode: args.execution_mode,
+            safe_mode: args.safe_mode,
+            validated_before_run: args.validate_first,
+            total: plan.length,
+            succeeded,
+            failed,
+            skipped,
+            results: executionResults,
+          },
           responseFormat: args.response_format,
         });
       })

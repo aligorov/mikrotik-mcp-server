@@ -9,7 +9,6 @@ import {
   ProplistParamSchema,
   ProtocolSchema,
   ResponseFormatSchema,
-  RouterParamSchema,
   RouterParamShape,
   resolveRouterParam,
   buildPaginatedResult,
@@ -24,7 +23,7 @@ export function registerNetworkTools(
 ): void {
   const ListInterfacesSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       kind: z
         .enum([
           "all",
@@ -99,7 +98,7 @@ export function registerNetworkTools(
         }
 
         const res = await manager.queryMenu({
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           menuPath,
           proplist: args.proplist,
           filterParams,
@@ -123,7 +122,7 @@ export function registerNetworkTools(
 
   const ManageInterfaceSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       target: z
         .enum([
           "interface",
@@ -199,7 +198,7 @@ export function registerNetworkTools(
 
         if (args.action === "reset_counters") {
           const res = await manager.runCommand({
-            routerId: args.router,
+            routerId: resolveRouterParam(args),
             commandPath: `${menuPath}/reset-counters`,
             params: args.id ? { numbers: args.id } : {},
             protocol: args.protocol,
@@ -214,7 +213,7 @@ export function registerNetworkTools(
         }
 
         return executeCrudAction(manager, {
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           menuPath,
           titlePrefix: `Manage ${args.target}`,
           action: args.action,
@@ -232,7 +231,7 @@ export function registerNetworkTools(
 
   const ManageIpSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       target: z
         .enum([
           "ip_address",
@@ -283,7 +282,7 @@ export function registerNetworkTools(
           vrf: "ip/vrf",
         };
         return executeCrudAction(manager, {
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           menuPath: menuMap[args.target],
           titlePrefix: `Manage ${args.target}`,
           action: args.action,
@@ -302,7 +301,7 @@ export function registerNetworkTools(
 
   const ManageRoutingSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       target: z
         .enum([
           "ip_route",
@@ -365,7 +364,7 @@ export function registerNetworkTools(
           routing_filter_rule: "routing/filter/rule",
         };
         return executeCrudAction(manager, {
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           menuPath: menuMap[args.target],
           titlePrefix: `Routing (${args.target})`,
           action: args.action,
@@ -384,7 +383,7 @@ export function registerNetworkTools(
 
   const ManageDhcpDnsSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       target: z
         .enum([
           "dhcp_server",
@@ -438,7 +437,7 @@ export function registerNetworkTools(
       runToolSafely(async () => {
         if (args.action === "flush_dns_cache") {
           const res = await manager.runCommand({
-            routerId: args.router,
+            routerId: resolveRouterParam(args),
             commandPath: "ip/dns/cache/flush",
             params: {},
             protocol: args.protocol,
@@ -457,7 +456,7 @@ export function registerNetworkTools(
             throw new Error("'id' (.id of dynamic lease) is required for make_static_lease.");
           }
           const res = await manager.runCommand({
-            routerId: args.router,
+            routerId: resolveRouterParam(args),
             commandPath: "ip/dhcp-server/lease/make-static",
             params: { numbers: args.id },
             protocol: args.protocol,
@@ -485,7 +484,7 @@ export function registerNetworkTools(
         const meta = menuMap[args.target];
 
         return executeCrudAction(manager, {
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           menuPath: meta.menu,
           singleton: meta.singleton,
           titlePrefix: `DHCP/DNS (${args.target})`,

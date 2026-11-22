@@ -56,9 +56,15 @@ if [ -n "$CFG_FILE" ] && [ -f "$CFG_FILE" ]; then
     fi
 fi
 
-# 4. Auto-detect host MikroTik gateway IP when MIKROTIK_HOST=auto
-if [ "${MIKROTIK_HOST:-}" = "auto" ]; then
-    DETECTED_GW="$(node -e '
+# Always provide a writable persistence target inside the /app/config volume
+if [ -z "${MIKROTIK_PERSIST_PATH:-}" ]; then
+    export MIKROTIK_PERSIST_PATH="${CFG_FILE:-/app/config/routers.yaml}"
+fi
+
+# 4. Auto-detect host MikroTik gateway IP for any "auto" token in MIKROTIK_HOST / MIKROTIK_HOSTS
+# Supports: "auto", "auto,10.10.20.1", "core=auto,branch=10.10.20.1", "core=https://auto:443,..."
+detect_gateway_ip() {
+    node -e '
       const fs = require("node:fs");
       const os = require("node:os");
       try {
@@ -74,13 +80,80 @@ if [ "${MIKROTIK_HOST:-}" = "auto" ]; then
           }
         }
       } catch {}
-    ')"
+    '
+}
+
+expand_auto_hosts() {
+    RAW_LIST="$1"
+    GW_IP="$2"
+    DEFAULT_ID="${MIKROTIK_ROUTER_ID:-local-router}"
+    RAW_LIST="$RAW_LIST" GW_IP="$GW_IP" DEFAULT_ID="$DEFAULT_ID" node -e '
+      const raw = (process.env.RAW_LIST || "").split(/[,;\n]/).map((s) => s.trim()).filter(Boolean);
+      const gw = process.env.GW_IP || "";
+      const defaultId = process.env.DEFAULT_ID || "local-router";
+      const multi = raw.length > 1;
+      const autoRe = /^(([a-zA-Z0-9._-]+)=)?(https?:\/\/)?auto(:(\d+))?$/i;
+      const out = [];
+      for (const token of raw) {
+        const m = autoRe.exec(token);
+        if (!m) {
+          out.push(token);
+          continue;
+        }
+        if (!gw) {
+          process.stderr.write(`[entrypoint] Could not auto-detect gateway IP for token "${token}"; skipping\n`);
+          continue;
+        }
+        const explicitPrefix = m[1] || "";
+        const scheme = m[3] || "";
+        const portPart = m[4] || "";
+        const prefix = explicitPrefix || (multi ? `${defaultId}=` : "");
+        out.push(`${prefix}${scheme}${gw}${portPart}`);
+      }
+      process.stdout.write(out.join(","));
+    '
+}
+
+if printf '%s,%s' "${MIKROTIK_HOST:-}" "${MIKROTIK_HOSTS:-}" | grep -Eiq '(^|[,;])[[:space:]]*([A-Za-z0-9._-]+=)?(https?://)?auto(:[0-9]+)?([[:space:]]*([,;]|$))'; then
+    DETECTED_GW="$(detect_gateway_ip)"
     if [ -n "$DETECTED_GW" ]; then
-        export MIKROTIK_HOST="$DETECTED_GW"
-        printf '[entrypoint] Auto-detected MikroTik gateway host: %s\n' "$MIKROTIK_HOST" >&2
-    else
-        unset MIKROTIK_HOST
-        printf '[entrypoint] Could not auto-detect gateway IP; starting without preset router (use mikrotik_manage_router_profile or mount /app/config/routers.yaml)\n' >&2
+        printf '[entrypoint] Auto-detected MikroTik gateway host: %s\n' "$DETECTED_GW" >&2
+    fi
+    if [ -n "${MIKROTIK_HOST:-}" ]; then
+        EXPANDED_HOST="$(expand_auto_hosts "$MIKROTIK_HOST" "$DETECTED_GW")"
+        if [ -n "$EXPANDED_HOST" ]; then
+            export MIKROTIK_HOST="$EXPANDED_HOST"
+        else
+            unset MIKROTIK_HOST
+        fi
+    fi
+    if [ -n "${MIKROTIK_HOSTS:-}" ]; then
+        EXPANDED_HOSTS="$(expand_auto_hosts "$MIKROTIK_HOSTS" "$DETECTED_GW")"
+        if [ -n "$EXPANDED_HOSTS" ]; then
+            export MIKROTIK_HOSTS="$EXPANDED_HOSTS"
+        else
+            unset MIKROTIK_HOSTS
+        fi
+    fi
+fi
+
+# 5. Default Host allowlist for MikroTik /app reverse proxy & container interfaces when unset
+if [ -z "${MCP_ALLOWED_HOSTS:-}" ] && [ "${MCP_ALLOW_INSECURE_NO_AUTH:-false}" != "true" ]; then
+    AUTO_HOSTS="$(node -e '
+      const os = require("node:os");
+      const hosts = new Set(["127.0.0.1", "localhost", "[::1]", "*.routingthecloud.com"]);
+      for (const addrs of Object.values(os.networkInterfaces())) {
+        for (const a of addrs || []) {
+          if (!a.internal && a.address && !a.address.startsWith("fe80:") && !a.address.includes("%")) {
+            hosts.add(a.family === "IPv6" ? `[${a.address}]` : a.address);
+          }
+        }
+      }
+      process.stdout.write(Array.from(hosts).join(","));
+    ')"
+    if [ -n "$AUTO_HOSTS" ]; then
+        export MCP_ALLOWED_HOSTS="$AUTO_HOSTS"
+        printf '[entrypoint] Defaulting MCP_ALLOWED_HOSTS to: %s\n' "$MCP_ALLOWED_HOSTS" >&2
     fi
 fi
 

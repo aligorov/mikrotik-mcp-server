@@ -8,7 +8,8 @@ import {
   ProplistParamSchema,
   ProtocolSchema,
   ResponseFormatSchema,
-  RouterParamSchema,
+  RouterParamShape,
+  resolveRouterParam,
   buildSingleResult,
   executeCrudAction,
   runToolSafely,
@@ -20,7 +21,7 @@ export function registerContainerAndAppTools(
 ): void {
   const ManageContainersAppsSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       target: z
         .enum([
           "app",
@@ -107,7 +108,7 @@ export function registerContainerAndAppTools(
             throw new Error(`'id' is required for action='${args.action}'.`);
           }
           const res = await manager.runCommand({
-            routerId: args.router,
+            routerId: resolveRouterParam(args),
             commandPath: `${meta.menu}/${args.action}`,
             params: { numbers: args.id },
             protocol: args.protocol,
@@ -122,7 +123,7 @@ export function registerContainerAndAppTools(
         }
 
         return executeCrudAction(manager, {
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           menuPath: meta.menu,
           singleton: meta.singleton,
           titlePrefix: `Containers/Apps (${args.target})`,

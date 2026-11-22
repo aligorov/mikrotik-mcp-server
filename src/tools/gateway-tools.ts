@@ -13,8 +13,9 @@ import {
 } from "../config/schema.js";
 import {
   ResponseFormatSchema,
-  RouterParamSchema,
+  RouterParamShape,
   buildSingleResult,
+  resolveRouterParam,
   runToolSafely,
   toolTextResult,
 } from "./helpers.js";
@@ -122,9 +123,9 @@ Args:
             "",
             "### How to connect a MikroTik router",
             "1. **Connect right now in chat (no restart needed)**: Provide router `host`, `username`, `password`, and whether SSL (`443`/`8729`) or plaintext (`80`/`8728`) is used — the agent can register it immediately via `mikrotik_manage_router_profile`.",
-            "2. **Single router via MCP client `env` (SSL `www-ssl` 443 / `api-ssl` 8729)**:",
-            "   - Set `MIKROTIK_HOST`, `MIKROTIK_USERNAME`, `MIKROTIK_PASSWORD`",
-            "3. **Single router without SSL (`www` 80 / `api` 8728)**:",
+            "2. **Single or multi-router via MCP / container `env` (shared credentials)**:",
+            "   - Set `MIKROTIK_HOST` (single IP or comma-separated list, e.g. `auto,10.10.20.1` or `core=auto,branch=10.10.20.1`), `MIKROTIK_USERNAME`, `MIKROTIK_PASSWORD`",
+            "3. **Without SSL (`www` 80 / `api` 8728)**:",
             "   - Also set `MIKROTIK_REST_PROTOCOL=http` and `MIKROTIK_API_TLS=false`",
             "4. **Multi-router YAML inventory**:",
             "   - Launch with `--config /path/to/routers.yaml` (or place `routers.yaml` in working directory).",
@@ -160,7 +161,16 @@ Args:
 
   const TestConnectionSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
+      routers: z
+        .array(z.string().min(1).max(64))
+        .max(50)
+        .optional()
+        .describe("Optional list of router IDs to probe in parallel"),
+      all_routers: z
+        .boolean()
+        .default(false)
+        .describe("Probe all configured routers in parallel in a single call"),
       protocol: z
         .enum(["both", "rest", "api"])
         .default("both")
@@ -169,17 +179,105 @@ Args:
     })
     .strict();
 
+  async function probeRouterConnection(
+    profile: RouterProfile,
+    protocol: "both" | "rest" | "api"
+  ): Promise<Record<string, unknown>> {
+    const results: Record<string, unknown> = {
+      router: profile.id,
+      host: profile.host,
+    };
+
+    const probeRest = async (): Promise<void> => {
+      if (!profile.rest.enabled) {
+        results.rest = { enabled: false, ok: false, reason: "Disabled in profile" };
+        return;
+      }
+      const started = Date.now();
+      try {
+        const { client } = manager.getRestClient(profile.id);
+        const [resource, identity] = await Promise.all([
+          client.get<Record<string, unknown>>("system/resource"),
+          client.get<Record<string, unknown>>("system/identity"),
+        ]);
+        results.rest = {
+          enabled: true,
+          ok: true,
+          latencyMs: Date.now() - started,
+          url: client.getUrl(),
+          identity: identity.name,
+          version: resource.version,
+          boardName: resource["board-name"],
+          architecture: resource["architecture-name"],
+          uptime: resource.uptime,
+        };
+      } catch (err) {
+        results.rest = {
+          enabled: true,
+          ok: false,
+          latencyMs: Date.now() - started,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    };
+
+    const probeApi = async (): Promise<void> => {
+      if (!profile.api.enabled) {
+        results.api = { enabled: false, ok: false, reason: "Disabled in profile" };
+        return;
+      }
+      const started = Date.now();
+      try {
+        const { client } = manager.getBinaryClient(profile.id);
+        const [res, idRes] = await Promise.all([
+          client.execute({ command: "/system/resource/print" }),
+          client.execute({ command: "/system/identity/print" }),
+        ]);
+        const r0 = res.items[0] ?? {};
+        const i0 = idRes.items[0] ?? {};
+        results.api = {
+          enabled: true,
+          ok: true,
+          latencyMs: Date.now() - started,
+          port: resolveApiPort(profile.api),
+          tls: profile.api.tls,
+          identity: i0.name,
+          version: r0.version,
+          boardName: r0["board-name"],
+          architecture: r0["architecture-name"],
+          uptime: r0.uptime,
+        };
+      } catch (err) {
+        results.api = {
+          enabled: true,
+          ok: false,
+          latencyMs: Date.now() - started,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    };
+
+    const probes: Promise<void>[] = [];
+    if (protocol === "both" || protocol === "rest") probes.push(probeRest());
+    if (protocol === "both" || protocol === "api") probes.push(probeApi());
+    await Promise.all(probes);
+
+    return results;
+  }
+
   server.registerTool(
     "mikrotik_test_connection",
     {
-      title: "Test MikroTik Router Connectivity",
-      description: `Probe connectivity and authentication to a MikroTik router over REST API and/or Binary API.
+      title: "Test MikroTik Router Connectivity (Single or Fleet)",
+      description: `Probe connectivity and authentication to one or multiple MikroTik routers in parallel over REST API and/or Binary API.
 
 Checks reachability, credentials, RouterOS version (e.g. 7.24+), board-name, identity,
 and measures round-trip latency for each enabled protocol.
 
 Args:
-  - router (string, optional): Target router ID
+  - router (string, optional): Target router ID (omit to use default router)
+  - routers (string[], optional): Probe multiple routers in parallel
+  - all_routers (boolean, default false): Probe all configured routers in parallel
   - protocol ('both' | 'rest' | 'api'): Protocol(s) to test (default: 'both')
   - response_format ('markdown' | 'json'): Output format`,
       inputSchema: TestConnectionSchema,
@@ -192,84 +290,51 @@ Args:
     },
     async (args) =>
       runToolSafely(async () => {
-        const profile = manager.registry.resolve(args.router);
-        const results: Record<string, unknown> = {
-          router: profile.id,
-          host: profile.host,
-        };
+        const isMulti =
+          args.all_routers || (args.routers !== undefined && args.routers.length > 0);
+        if (isMulti) {
+          const targetIds =
+            args.routers && args.routers.length > 0
+              ? Array.from(new Set(args.routers))
+              : manager.registry.list().map((p) => p.id);
 
-        if (args.protocol === "both" || args.protocol === "rest") {
-          if (!profile.rest.enabled) {
-            results.rest = { enabled: false, ok: false, reason: "Disabled in profile" };
-          } else {
-            const started = Date.now();
-            try {
-              const { client } = manager.getRestClient(profile.id);
-              const resource = await client.get<Record<string, unknown>>(
-                "system/resource"
-              );
-              const identity = await client.get<Record<string, unknown>>(
-                "system/identity"
-              );
-              results.rest = {
-                enabled: true,
-                ok: true,
-                latencyMs: Date.now() - started,
-                url: client.getUrl(),
-                identity: identity.name,
-                version: resource.version,
-                boardName: resource["board-name"],
-                architecture: resource["architecture-name"],
-                uptime: resource.uptime,
+          const results = await Promise.all(
+            targetIds.map(async (id) => {
+              if (!manager.registry.has(id)) {
+                return {
+                  router: id,
+                  reachable: false,
+                  error: `Unknown router profile '${id}'`,
+                };
+              }
+              const profile = manager.registry.resolve(id);
+              const probe = await probeRouterConnection(profile, args.protocol);
+              const restOk = (probe.rest as { ok?: boolean } | undefined)?.ok === true;
+              const apiOk = (probe.api as { ok?: boolean } | undefined)?.ok === true;
+              return {
+                ...probe,
+                reachable: restOk || apiOk,
               };
-            } catch (err) {
-              results.rest = {
-                enabled: true,
-                ok: false,
-                latencyMs: Date.now() - started,
-                error: err instanceof Error ? err.message : String(err),
-              };
-            }
-          }
+            })
+          );
+
+          const reachableCount = results.filter((r) => r.reachable === true).length;
+          return buildSingleResult({
+            title: `Fleet Connection Probe (${reachableCount}/${results.length} reachable)`,
+            router: "fleet",
+            protocol: "gateway",
+            data: {
+              total: results.length,
+              reachable: reachableCount,
+              unreachable: results.length - reachableCount,
+              results,
+            },
+            responseFormat: args.response_format,
+          });
         }
 
-        if (args.protocol === "both" || args.protocol === "api") {
-          if (!profile.api.enabled) {
-            results.api = { enabled: false, ok: false, reason: "Disabled in profile" };
-          } else {
-            const started = Date.now();
-            try {
-              const { client } = manager.getBinaryClient(profile.id);
-              const res = await client.execute({
-                command: "/system/resource/print",
-              });
-              const idRes = await client.execute({
-                command: "/system/identity/print",
-              });
-              const r0 = res.items[0] ?? {};
-              const i0 = idRes.items[0] ?? {};
-              results.api = {
-                enabled: true,
-                ok: true,
-                latencyMs: Date.now() - started,
-                port: resolveApiPort(profile.api),
-                tls: profile.api.tls,
-                identity: i0.name,
-                version: r0.version,
-                boardName: r0["board-name"],
-                architecture: r0["architecture-name"],
-                uptime: r0.uptime,
-              };
-            } catch (err) {
-              results.api = {
-                enabled: true,
-                ok: false,
-                latencyMs: Date.now() - started,
-                error: err instanceof Error ? err.message : String(err),
-              };
-            }
-          }
-        }
+        const profile = manager.registry.resolve(resolveRouterParam(args));
+        const results = await probeRouterConnection(profile, args.protocol);
 
         return buildSingleResult({
           title: `Connection Probe: ${profile.id}`,
@@ -284,14 +349,15 @@ Args:
   const ManageRouterProfileSchema = z
     .object({
       action: z
-        .enum(["add", "update", "remove", "set_default"])
-        .describe("Profile operation: 'add', 'update', 'remove', or 'set_default'"),
+        .enum(["add", "update", "remove", "set_default", "clear_default"])
+        .describe("Profile operation: 'add', 'update', 'remove', 'set_default', or 'clear_default'"),
       id: z
         .string()
         .min(1)
         .max(64)
         .regex(/^[a-zA-Z0-9._-]+$/, "Router ID must match [a-zA-Z0-9._-]+")
-        .describe("Router profile ID (e.g. 'core-gw', 'lab-chr1')"),
+        .optional()
+        .describe("Router profile ID (required for add/update/remove/set_default; omit for clear_default)"),
       host: z.string().min(1).optional().describe("Router IP or hostname"),
       username: z.string().min(1).optional().describe("RouterOS API/REST username"),
       password: z.string().optional().describe("RouterOS password"),
@@ -302,10 +368,12 @@ Args:
       restProtocol: z.enum(["https", "http"]).optional(),
       restPort: z.number().int().min(1).max(65535).optional(),
       restTlsVerify: z.boolean().optional(),
+      restCaCertPath: z.string().min(1).optional().describe("Optional path to CA bundle PEM for REST TLS"),
       apiEnabled: z.boolean().optional(),
       apiTls: z.boolean().optional(),
       apiPort: z.number().int().min(1).max(65535).optional(),
       apiTlsVerify: z.boolean().optional(),
+      apiCaCertPath: z.string().min(1).optional().describe("Optional path to CA bundle PEM for Binary API TLS"),
       timeoutMs: z.number().int().min(500).max(120000).optional(),
       makeDefault: z
         .boolean()
@@ -314,7 +382,7 @@ Args:
       persist: z
         .boolean()
         .default(false)
-        .describe("Persist updated profiles to MIKROTIK_CONFIG_PATH if configured"),
+        .describe("Persist updated profiles atomically to MIKROTIK_CONFIG_PATH / MIKROTIK_PERSIST_PATH"),
       response_format: ResponseFormatSchema,
     })
     .strict();
@@ -323,14 +391,15 @@ Args:
     "mikrotik_manage_router_profile",
     {
       title: "Manage Gateway Router Profiles",
-      description: `Dynamically add, update, remove, or set the default MikroTik router profile in the gateway.
+      description: `Dynamically add, update, remove, set_default, or clear_default MikroTik router profile in the gateway.
 
 Allows onboarding or updating MikroTik devices at runtime without restarting the MCP gateway.
-Optionally persists non-empty registry changes back to MIKROTIK_CONFIG_PATH.
+Use action='clear_default' on multi-router setups to require an explicit 'router' parameter on every call.
+Optionally persists registry changes atomically back to MIKROTIK_CONFIG_PATH / MIKROTIK_PERSIST_PATH (in Docker defaults to /app/config/routers.yaml).
 
 Args:
-  - action ('add' | 'update' | 'remove' | 'set_default')
-  - id (string): Router profile ID
+  - action ('add' | 'update' | 'remove' | 'set_default' | 'clear_default')
+  - id (string): Router profile ID (omit for clear_default)
   - host, username, password, rest*, api*, makeDefault, persist`,
       inputSchema: ManageRouterProfileSchema,
       annotations: {
@@ -342,13 +411,50 @@ Args:
     },
     async (args) =>
       runToolSafely(async () => {
+        const notifyResourceChange = () => {
+          if (server.isConnected()) {
+            void server.server.sendResourceListChanged().catch(() => {});
+          }
+        };
+
+        if (args.action === "clear_default") {
+          manager.registry.setDefaultRouter(undefined);
+          let persistedPath: string | undefined;
+          if (args.persist) {
+            persistedPath = persistRegistry(manager);
+          }
+          notifyResourceChange();
+          return buildSingleResult({
+            title: "Default Router Cleared",
+            router: "gateway",
+            protocol: "gateway",
+            data: {
+              defaultRouter: null,
+              ...(persistedPath ? { persisted: true, persist_path: persistedPath } : {}),
+            },
+            responseFormat: args.response_format,
+          });
+        }
+
+        if (!args.id) {
+          throw new Error(`'id' is required for action='${args.action}'.`);
+        }
+
         if (args.action === "set_default") {
           manager.registry.setDefaultRouter(args.id);
+          let persistedPath: string | undefined;
+          if (args.persist) {
+            persistedPath = persistRegistry(manager);
+          }
+          notifyResourceChange();
           return buildSingleResult({
             title: "Default Router Updated",
             router: args.id,
             protocol: "gateway",
-            data: { defaultRouter: args.id },
+            data: {
+              defaultRouter: args.id,
+              ...(persistedPath ? { persisted: true, persist_path: persistedPath } : {}),
+            },
             responseFormat: args.response_format,
           });
         }
@@ -356,14 +462,20 @@ Args:
         if (args.action === "remove") {
           const removed = manager.registry.remove(args.id);
           await manager.invalidateRouter(args.id);
-          if (args.persist && manager.registry.configPath) {
-            persistRegistry(manager);
+          let persistedPath: string | undefined;
+          if (args.persist) {
+            persistedPath = persistRegistry(manager);
           }
+          notifyResourceChange();
           return buildSingleResult({
             title: "Router Profile Removed",
             router: args.id,
             protocol: "gateway",
-            data: { removed, id: args.id },
+            data: {
+              removed,
+              id: args.id,
+              ...(persistedPath ? { persisted: true, persist_path: persistedPath } : {}),
+            },
             responseFormat: args.response_format,
           });
         }
@@ -398,7 +510,7 @@ Args:
             port: args.restPort ?? existing?.rest.port,
             basePath: existing?.rest.basePath ?? "/rest",
             tlsVerify: args.restTlsVerify ?? existing?.rest.tlsVerify ?? true,
-            caCertPath: existing?.rest.caCertPath,
+            caCertPath: args.restCaCertPath ?? existing?.rest.caCertPath,
             timeoutMs: args.timeoutMs ?? existing?.rest.timeoutMs ?? 30000,
           },
           api: {
@@ -406,7 +518,7 @@ Args:
             tls: args.apiTls ?? existing?.api.tls ?? true,
             port: args.apiPort ?? existing?.api.port,
             tlsVerify: args.apiTlsVerify ?? existing?.api.tlsVerify ?? true,
-            caCertPath: existing?.api.caCertPath,
+            caCertPath: args.apiCaCertPath ?? existing?.api.caCertPath,
             timeoutMs:
               args.timeoutMs !== undefined
                 ? Math.min(args.timeoutMs, 60000)
@@ -424,11 +536,13 @@ Args:
             (merged.rest.protocol === "http" && existing.rest.protocol === "https") ||
             (merged.api.tls === false && existing.api.tls === true) ||
             (merged.rest.tlsVerify === false && existing.rest.tlsVerify === true) ||
-            (merged.api.tlsVerify === false && existing.api.tlsVerify === true);
+            (merged.api.tlsVerify === false && existing.api.tlsVerify === true) ||
+            merged.rest.caCertPath !== existing.rest.caCertPath ||
+            merged.api.caCertPath !== existing.api.caCertPath;
 
           if (hostChanged || restPortChanged || apiPortChanged || tlsWeakened) {
             throw new MikroTikError(
-              `Changing host, port, or disabling TLS on existing router '${args.id}' requires explicitly re-supplying 'password'.`,
+              `Changing host, port, CA certificate, or disabling TLS on existing router '${args.id}' requires explicitly re-supplying 'password'.`,
               {
                 routerId: args.id,
                 protocol: "gateway",
@@ -441,28 +555,42 @@ Args:
         await manager.invalidateRouter(args.id);
         manager.registry.upsert(merged, args.makeDefault);
 
-        if (args.persist && manager.registry.configPath) {
-          persistRegistry(manager);
+        let persistedPath: string | undefined;
+        if (args.persist) {
+          persistedPath = persistRegistry(manager);
         }
+        notifyResourceChange();
 
         return buildSingleResult({
           title: `Router Profile ${args.action === "add" ? "Added" : "Updated"}`,
           router: merged.id,
           protocol: "gateway",
-          data: sanitizeProfileForOutput(
-            merged,
-            manager.registry.getDefaultRouterId()
-          ),
+          data: {
+            ...sanitizeProfileForOutput(
+              merged,
+              manager.registry.getDefaultRouterId()
+            ),
+            ...(persistedPath ? { persisted: true, persist_path: persistedPath } : {}),
+          },
           responseFormat: args.response_format,
         });
       })
   );
 }
 
-function persistRegistry(manager: RouterManager): void {
-  const cfgPath = manager.registry.configPath;
-  if (!cfgPath) return;
+function persistRegistry(manager: RouterManager): string {
+  const cfgPath = manager.registry.persistPath ?? manager.registry.configPath;
+  if (!cfgPath) {
+    throw new MikroTikError(
+      "Cannot persist router profiles: neither MIKROTIK_CONFIG_PATH nor MIKROTIK_PERSIST_PATH is configured.",
+      {
+        protocol: "gateway",
+        hint: "Set MIKROTIK_CONFIG_PATH or MIKROTIK_PERSIST_PATH (e.g. /app/config/routers.yaml), or retry with persist=false.",
+      }
+    );
+  }
   const resolved = path.resolve(cfgPath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true, mode: 0o700 });
   const routersObj: Record<string, unknown> = {};
   for (const p of manager.registry.list()) {
     routersObj[p.id] = manager.registry.getEntryForPersistence(p.id);
@@ -474,6 +602,9 @@ function persistRegistry(manager: RouterManager): void {
   const ext = path.extname(resolved).toLowerCase();
   const content =
     ext === ".json" ? JSON.stringify(doc, null, 2) : yaml.dump(doc);
-  fs.writeFileSync(resolved, content, { encoding: "utf8", mode: 0o600 });
-  fs.chmodSync(resolved, 0o600);
+  const tmpPath = `${resolved}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
+  fs.chmodSync(tmpPath, 0o600);
+  fs.renameSync(tmpPath, resolved);
+  return resolved;
 }

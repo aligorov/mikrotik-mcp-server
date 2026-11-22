@@ -15,7 +15,8 @@ import {
   ProplistParamSchema,
   ProtocolSchema,
   ResponseFormatSchema,
-  RouterParamSchema,
+  RouterParamShape,
+  resolveRouterParam,
   buildPaginatedResult,
   buildSingleResult,
   buildUrlPathWithId,
@@ -32,7 +33,7 @@ export function registerSystemTools(
 ): void {
   const SystemInfoSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       sections: z
         .array(
           z.enum([
@@ -84,7 +85,7 @@ export function registerSystemTools(
           device_mode: "system/device-mode",
         };
 
-        const profile = manager.registry.resolve(args.router);
+        const profile = manager.registry.resolve(resolveRouterParam(args));
         const proto = manager.resolveProtocol(profile, args.protocol);
         const out: Record<string, unknown> = {};
 
@@ -120,7 +121,7 @@ export function registerSystemTools(
 
   const GetLogsSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       source: z
         .enum(["router_log", "mcp_disk_log", "gateway_audit"])
         .default("router_log")
@@ -167,7 +168,7 @@ export function registerSystemTools(
     async (args) =>
       runToolSafely(async () => {
         if (args.source === "gateway_audit") {
-          const targetRouter = args.router?.trim() || undefined;
+          const targetRouter = resolveRouterParam(args)?.trim() || undefined;
           const entries = manager.auditLogger.query({
             routerId: targetRouter,
             mutationsOnly: args.mcp_only,
@@ -187,7 +188,7 @@ export function registerSystemTools(
         }
 
         if (args.source === "mcp_disk_log") {
-          const profile = manager.registry.resolve(args.router);
+          const profile = manager.registry.resolve(resolveRouterParam(args));
           const proto = manager.resolveProtocol(profile, args.protocol);
           const actionsRes = await manager.queryMenu({
             routerId: profile.id,
@@ -268,7 +269,7 @@ export function registerSystemTools(
           });
         }
 
-        const profile = manager.registry.resolve(args.router);
+        const profile = manager.registry.resolve(resolveRouterParam(args));
         const res = await manager.queryMenu({
           routerId: profile.id,
           menuPath: "log",
@@ -325,7 +326,7 @@ export function registerSystemTools(
 
   const ManageServicesUsersSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       target: z
         .enum([
           "service",
@@ -387,7 +388,7 @@ export function registerSystemTools(
 
         const targetMeta = menuMap[args.target];
         return executeCrudAction(manager, {
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           menuPath: targetMeta.menu,
           singleton: targetMeta.singleton,
           titlePrefix: `Manage ${args.target}`,
@@ -406,7 +407,7 @@ export function registerSystemTools(
 
   const FilesAndLifecycleSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       action: z
         .enum([
           "list_files",
@@ -470,7 +471,7 @@ export function registerSystemTools(
     },
     async (args) =>
       runToolSafely(async () => {
-        const profile = manager.registry.resolve(args.router);
+        const profile = manager.registry.resolve(resolveRouterParam(args));
         const proto = manager.resolveProtocol(profile, args.protocol);
 
         switch (args.action) {

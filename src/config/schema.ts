@@ -72,6 +72,7 @@ export interface GatewayRuntimeConfig {
   allowedHosts: string[];
   allowedOrigins: string[];
   configPath?: string;
+  persistPath?: string;
   defaultRouter?: string;
   auditLogPath?: string;
   routerAuditLog?: boolean;

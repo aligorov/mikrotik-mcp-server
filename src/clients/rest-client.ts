@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import net from "node:net";
 import https from "node:https";
 import http from "node:http";
 import axios, { AxiosInstance, AxiosRequestConfig } from "axios";
@@ -111,7 +112,9 @@ export class RouterOsRestClient {
     const port = resolveRestPort(rest);
     const defaultPort = rest.protocol === "https" ? 443 : 80;
     const portSuffix = port === defaultPort ? "" : `:${port}`;
-    this.baseUrl = `${rest.protocol}://${profile.host}${portSuffix}`;
+    const hostAuthority =
+      net.isIP(profile.host) === 6 ? `[${profile.host}]` : profile.host;
+    this.baseUrl = `${rest.protocol}://${hostAuthority}${portSuffix}`;
 
     if (rest.protocol === "https") {
       let ca: Buffer | undefined;

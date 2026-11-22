@@ -9,7 +9,8 @@ import {
   ProplistParamSchema,
   ProtocolSchema,
   ResponseFormatSchema,
-  RouterParamSchema,
+  RouterParamShape,
+  resolveRouterParam,
   executeCrudAction,
   runToolSafely,
 } from "./helpers.js";
@@ -20,7 +21,7 @@ export function registerVpnAndWifiTools(
 ): void {
   const ManageWireguardSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       target: z
         .enum(["interface", "peers"])
         .describe("WireGuard menu: 'interface' (/interface/wireguard) or 'peers' (/interface/wireguard/peers)"),
@@ -58,7 +59,7 @@ export function registerVpnAndWifiTools(
             ? "interface/wireguard"
             : "interface/wireguard/peers";
         return executeCrudAction(manager, {
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           menuPath,
           titlePrefix: `WireGuard (${args.target})`,
           action: args.action,
@@ -77,7 +78,7 @@ export function registerVpnAndWifiTools(
 
   const ManageWifiSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       driver: z
         .enum(["wifi", "wireless"])
         .default("wifi")
@@ -130,7 +131,7 @@ export function registerVpnAndWifiTools(
         const singleton = args.driver === "wifi" && args.submenu === "capsman";
 
         return executeCrudAction(manager, {
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           menuPath,
           singleton,
           titlePrefix: `Wi-Fi /${menuPath}`,
@@ -150,7 +151,7 @@ export function registerVpnAndWifiTools(
 
   const ManagePppIpsecSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       target: z
         .enum([
           "ppp_secret",
@@ -210,7 +211,7 @@ export function registerVpnAndWifiTools(
         };
         const meta = menuMap[args.target];
         return executeCrudAction(manager, {
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           menuPath: meta.menu,
           singleton: meta.singleton,
           titlePrefix: `VPN (${args.target})`,

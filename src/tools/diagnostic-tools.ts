@@ -6,7 +6,8 @@ import {
   PaginationShape,
   ProtocolSchema,
   ResponseFormatSchema,
-  RouterParamSchema,
+  RouterParamShape,
+  resolveRouterParam,
   buildPaginatedResult,
   buildSingleResult,
   runToolSafely,
@@ -18,7 +19,7 @@ export function registerDiagnosticTools(
 ): void {
   const PingSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       address: z
         .string()
         .min(1)
@@ -73,7 +74,7 @@ export function registerDiagnosticTools(
         if (args.do_not_fragment) params["do-not-fragment"] = "";
 
         const estimatedMs = Math.max(15000, args.count * 2000);
-        const profile = manager.registry.resolve(args.router);
+        const profile = manager.registry.resolve(resolveRouterParam(args));
         // Avoid RouterOS REST 60s hard ceiling on long pings when Binary API is available
         const effectiveProto =
           args.protocol === "auto" && estimatedMs > 55000 && profile.api.enabled
@@ -81,7 +82,7 @@ export function registerDiagnosticTools(
             : args.protocol;
 
         const res = await manager.runCommand({
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           commandPath: "ping",
           params,
           protocol: effectiveProto,
@@ -107,7 +108,7 @@ export function registerDiagnosticTools(
 
   const TracerouteSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       address: z.string().min(1).describe("Target IP or hostname"),
       count: z.number().int().min(1).max(10).default(3),
       max_hops: z.number().int().min(1).max(64).default(30),
@@ -147,7 +148,7 @@ export function registerDiagnosticTools(
         if (args.routing_table) params["routing-table"] = args.routing_table;
         if (args.vrf) params.vrf = args.vrf;
 
-        const profile = manager.registry.resolve(args.router);
+        const profile = manager.registry.resolve(resolveRouterParam(args));
         // Prefer Binary API for multi-round or deep traceroutes that may approach REST's 60s cap
         const effectiveProto =
           args.protocol === "auto" &&
@@ -157,7 +158,7 @@ export function registerDiagnosticTools(
             : args.protocol;
 
         const res = await manager.runCommand({
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           commandPath: "tool/traceroute",
           params,
           protocol: effectiveProto,
@@ -183,7 +184,7 @@ export function registerDiagnosticTools(
 
   const MonitorTrafficSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       interface: z
         .string()
         .min(1)
@@ -221,7 +222,7 @@ export function registerDiagnosticTools(
     },
     async (args) =>
       runToolSafely(async () => {
-        const res = await manager.streamBinary(args.router, {
+        const res = await manager.streamBinary(resolveRouterParam(args), {
           command: "/interface/monitor-traffic",
           params: { interface: args.interface },
           durationMs: args.duration_sec * 1000,
@@ -243,7 +244,7 @@ export function registerDiagnosticTools(
 
   const TorchSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       interface: z
         .string()
         .min(1)
@@ -295,7 +296,7 @@ export function registerDiagnosticTools(
         if (args.protocol_filter) params.protocol = args.protocol_filter;
         if (args.ip_protocol) params["ip-protocol"] = args.ip_protocol;
 
-        const res = await manager.streamBinary(args.router, {
+        const res = await manager.streamBinary(resolveRouterParam(args), {
           command: "/tool/torch",
           params,
           durationMs: args.duration_sec * 1000,
@@ -317,7 +318,7 @@ export function registerDiagnosticTools(
 
   const DiagnosticsSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       tool: z
         .enum([
           "neighbors",
@@ -364,7 +365,7 @@ export function registerDiagnosticTools(
         switch (args.tool) {
           case "neighbors": {
             const res = await manager.queryMenu({
-              routerId: args.router,
+              routerId: resolveRouterParam(args),
               menuPath: "ip/neighbor",
               protocol: args.protocol,
             });
@@ -381,7 +382,7 @@ export function registerDiagnosticTools(
           }
           case "netwatch_list": {
             const res = await manager.queryMenu({
-              routerId: args.router,
+              routerId: resolveRouterParam(args),
               menuPath: "tool/netwatch",
               protocol: args.protocol,
             });
@@ -398,7 +399,7 @@ export function registerDiagnosticTools(
           }
           case "netwatch_add": {
             const res = await manager.runCommand({
-              routerId: args.router,
+              routerId: resolveRouterParam(args),
               commandPath: "tool/netwatch/add",
               params: {
                 ...(args.target ? { host: args.target } : {}),
@@ -417,7 +418,7 @@ export function registerDiagnosticTools(
           case "netwatch_set": {
             if (!args.target) throw new Error("'target' (.id) is required for netwatch_set.");
             const res = await manager.runCommand({
-              routerId: args.router,
+              routerId: resolveRouterParam(args),
               commandPath: "tool/netwatch/set",
               params: {
                 numbers: args.target,
@@ -436,7 +437,7 @@ export function registerDiagnosticTools(
           case "netwatch_remove": {
             if (!args.target) throw new Error("'target' (.id) is required for netwatch_remove.");
             const res = await manager.runCommand({
-              routerId: args.router,
+              routerId: resolveRouterParam(args),
               commandPath: "tool/netwatch/remove",
               params: { numbers: args.target },
               protocol: args.protocol,
@@ -452,7 +453,7 @@ export function registerDiagnosticTools(
           case "netwatch_enable": {
             if (!args.target) throw new Error("'target' (.id) is required for netwatch_enable.");
             const res = await manager.runCommand({
-              routerId: args.router,
+              routerId: resolveRouterParam(args),
               commandPath: "tool/netwatch/enable",
               params: { numbers: args.target },
               protocol: args.protocol,
@@ -468,7 +469,7 @@ export function registerDiagnosticTools(
           case "netwatch_disable": {
             if (!args.target) throw new Error("'target' (.id) is required for netwatch_disable.");
             const res = await manager.runCommand({
-              routerId: args.router,
+              routerId: resolveRouterParam(args),
               commandPath: "tool/netwatch/disable",
               params: { numbers: args.target },
               protocol: args.protocol,
@@ -501,7 +502,7 @@ export function registerDiagnosticTools(
               ? `:put [:resolve "${host}" server=${rawServer}]`
               : `:put [:resolve "${host}"]`;
             const res = await manager.runCommand({
-              routerId: args.router,
+              routerId: resolveRouterParam(args),
               commandPath: "execute",
               params: {
                 script: resolveExpr,
@@ -523,7 +524,7 @@ export function registerDiagnosticTools(
           }
           case "ip_scan": {
             const res = await manager.runCommand({
-              routerId: args.router,
+              routerId: resolveRouterParam(args),
               commandPath: "tool/ip-scan",
               params: {
                 duration: "3s",
@@ -550,7 +551,7 @@ export function registerDiagnosticTools(
           case "mac_scan": {
             if (!args.target) throw new Error("'target' (interface) is required for mac_scan.");
             const res = await manager.runCommand({
-              routerId: args.router,
+              routerId: resolveRouterParam(args),
               commandPath: "tool/mac-scan",
               params: {
                 interface: args.target,
@@ -577,7 +578,7 @@ export function registerDiagnosticTools(
           case "cable_test": {
             if (!args.target) throw new Error("'target' (ethernet interface) is required for cable_test.");
             const res = await manager.runCommand({
-              routerId: args.router,
+              routerId: resolveRouterParam(args),
               commandPath: "interface/ethernet/cable-test",
               params: {
                 numbers: args.target,

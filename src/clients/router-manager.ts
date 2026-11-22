@@ -71,6 +71,7 @@ export class RouterManager {
   readonly auditLogger: McpAuditLogger;
   private readonly restClients = new Map<string, RouterOsRestClient>();
   private readonly binaryClients = new Map<string, RouterOsBinaryClient>();
+  private readonly mutationLocks = new Map<string, Promise<void>>();
 
   constructor(
     registry: RouterRegistry,
@@ -82,6 +83,30 @@ export class RouterManager {
       routerAuditLog: auditConfig?.routerAuditLog ?? false,
       routerLogMarkers: auditConfig?.routerLogMarkers ?? false,
     });
+  }
+
+  /**
+   * Serialize mutating operations targeting the same router (FIFO) while
+   * allowing concurrent operations on different routers to run in parallel.
+   */
+  async withRouterLock<T>(routerId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.mutationLocks.get(routerId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => next);
+    this.mutationLocks.set(routerId, tail);
+
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.mutationLocks.get(routerId) === tail) {
+        this.mutationLocks.delete(routerId);
+      }
+    }
   }
 
   /**

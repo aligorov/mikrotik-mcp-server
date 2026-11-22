@@ -1,8 +1,7 @@
 import crypto from "node:crypto";
 import net from "node:net";
 import { Server as HttpServer } from "node:http";
-import { Express, NextFunction, Request, RequestHandler, Response } from "express";
-import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
+import express, { Express, NextFunction, Request, RequestHandler, Response } from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
@@ -68,6 +67,131 @@ function createOriginValidationMiddleware(allowedOrigins: string[]): RequestHand
   };
 }
 
+const UNEXPANDED_PLACEHOLDER_RE = /^\[[A-Za-z_][A-Za-z0-9_-]*\]$/;
+
+interface HostValidationPolicy {
+  allowAny: boolean;
+  exactHosts: Set<string>;
+  wildcardSuffixes: string[];
+}
+
+function normalizeHostEntry(raw: string): string {
+  const host = raw.trim();
+  const candidate = net.isIP(host) === 6 ? `http://[${host}]` : host.includes("://") ? host : `http://${host}`;
+  try {
+    return new URL(candidate).hostname.toLowerCase();
+  } catch {
+    throw new Error(`Invalid MCP_ALLOWED_HOSTS entry: ${host}`);
+  }
+}
+
+function buildHostValidationPolicy(runtime: GatewayRuntimeConfig): HostValidationPolicy {
+  // Always keep loopback hosts allowed so container healthchecks (127.0.0.1/healthz)
+  // and local loopback clients cannot break when an external domain is configured.
+  const exactHosts = new Set<string>(["localhost", "127.0.0.1", "[::1]"]);
+  if (!["0.0.0.0", "::", "[::]"].includes(runtime.httpHost)) {
+    exactHosts.add(normalizeHostEntry(runtime.httpHost));
+  }
+
+  let allowAny = false;
+  const wildcardSuffixes: string[] = [];
+
+  for (const raw of runtime.allowedHosts) {
+    const entry = raw.trim();
+    if (!entry) continue;
+    // RouterOS /app variables like [accessIP] may stay unexpanded if cloud/proxy is off.
+    if (UNEXPANDED_PLACEHOLDER_RE.test(entry)) {
+      console.warn(`[mikrotik-mcp-gateway] Ignoring unexpanded MCP_ALLOWED_HOSTS placeholder: ${entry}`);
+      continue;
+    }
+    if (entry === "*") {
+      if (runtime.allowInsecureNoAuth && runtime.bearerTokens.length === 0) {
+        throw new Error(
+          "Refusing wildcard MCP_ALLOWED_HOSTS=* when Bearer auth is disabled (MCP_ALLOW_INSECURE_NO_AUTH=true)."
+        );
+      }
+      allowAny = true;
+      continue;
+    }
+
+    const normalized = normalizeHostEntry(entry);
+    if (normalized.startsWith("*.")) {
+      const domain = normalized.slice(2);
+      if (!domain || domain.includes("*") || domain.startsWith(".") || domain.endsWith(".")) {
+        throw new Error(`Invalid MCP_ALLOWED_HOSTS wildcard entry: ${entry}`);
+      }
+      try {
+        if (new URL(`http://${domain}`).hostname !== domain) {
+          throw new Error("hostname mismatch");
+        }
+      } catch {
+        throw new Error(`Invalid MCP_ALLOWED_HOSTS wildcard entry: ${entry}`);
+      }
+      const suffix = `.${domain}`;
+      if (!wildcardSuffixes.includes(suffix)) {
+        wildcardSuffixes.push(suffix);
+      }
+      continue;
+    }
+    if (normalized.includes("*")) {
+      throw new Error(`Invalid MCP_ALLOWED_HOSTS wildcard entry: ${entry}`);
+    }
+
+    exactHosts.add(normalized);
+  }
+
+  return { allowAny, exactHosts, wildcardSuffixes };
+}
+
+function createHostValidationMiddleware(policy: HostValidationPolicy): RequestHandler {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const hostHeader = req.headers.host;
+    if (!hostHeader) {
+      res.status(403).json({
+        jsonrpc: "2.0",
+        error: { code: -32000, message: "Missing Host header" },
+        id: null,
+      });
+      return;
+    }
+
+    let hostname: string;
+    if (/[/?#@\s]/.test(hostHeader)) {
+      res.status(403).json({
+        jsonrpc: "2.0",
+        error: { code: -32000, message: `Invalid Host header: ${hostHeader}` },
+        id: null,
+      });
+      return;
+    }
+    try {
+      hostname = new URL(`http://${hostHeader}`).hostname.toLowerCase();
+    } catch {
+      res.status(403).json({
+        jsonrpc: "2.0",
+        error: { code: -32000, message: `Invalid Host header: ${hostHeader}` },
+        id: null,
+      });
+      return;
+    }
+
+    if (
+      policy.allowAny ||
+      policy.exactHosts.has(hostname) ||
+      policy.wildcardSuffixes.some((suffix) => hostname.endsWith(suffix) && hostname.length > suffix.length)
+    ) {
+      next();
+      return;
+    }
+
+    res.status(403).json({
+      jsonrpc: "2.0",
+      error: { code: -32000, message: `Invalid Host: ${hostname}` },
+      id: null,
+    });
+  };
+}
+
 /**
  * Start the Streamable HTTP MCP Gateway server with Bearer token authentication,
  * Host/Origin validation, stateful + stateless MCP support, and session cleanup.
@@ -83,29 +207,12 @@ export async function startHttpGateway(
     );
   }
 
-  // Wildcard bind addresses must not silently disable SDK Host validation.
-  // Public names/IPs (including Docker published addresses) require an explicit allowlist.
-  const defaultHosts = ["localhost", "127.0.0.1", "[::1]"];
-  if (!["0.0.0.0", "::", "[::]"].includes(runtime.httpHost)) {
-    defaultHosts.push(runtime.httpHost);
-  }
-  const normalizedHosts = (runtime.allowedHosts.length > 0
-    ? runtime.allowedHosts
-    : defaultHosts
-  ).map((h) => {
-    const host = h.trim();
-    if (net.isIP(host) === 6) return `[${host}]`;
-    try {
-      return new URL(host.includes("://") ? host : `http://${host}`).hostname;
-    } catch {
-      throw new Error(`Invalid MCP_ALLOWED_HOSTS entry: ${host}`);
-    }
-  });
+  const hostPolicy = buildHostValidationPolicy(runtime);
 
-  const app = createMcpExpressApp({
-    host: runtime.httpHost,
-    allowedHosts: normalizedHosts,
-  });
+  const app = express();
+  // Validate Host before parsing JSON bodies, matching SDK DNS-rebinding behavior.
+  app.use(createHostValidationMiddleware(hostPolicy));
+  app.use(express.json());
 
   if (runtime.allowedOrigins.length > 0) {
     app.use(createOriginValidationMiddleware(runtime.allowedOrigins));

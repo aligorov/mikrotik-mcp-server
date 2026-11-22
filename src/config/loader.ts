@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import yaml from "js-yaml";
 import {
@@ -125,6 +126,8 @@ export function loadGatewayRuntimeConfig(
     getFlagValue("--config") ??
     process.env.MIKROTIK_CONFIG_PATH?.trim() ??
     discoverDefaultConfigFile();
+  const persistPath =
+    configPath ?? (process.env.MIKROTIK_PERSIST_PATH?.trim() || undefined);
 
   const defaultRouter = process.env.MIKROTIK_DEFAULT_ROUTER?.trim() || undefined;
   const auditLogPath =
@@ -149,6 +152,7 @@ export function loadGatewayRuntimeConfig(
     allowedHosts,
     allowedOrigins,
     configPath,
+    persistPath,
     defaultRouter,
     auditLogPath,
     routerAuditLog,
@@ -229,11 +233,86 @@ function loadProfilesFromJsonEnv(rawJson: string): {
   );
 }
 
-function loadProfileFromSingleEnv(): RouterProfile | undefined {
-  const host = process.env.MIKROTIK_HOST?.trim();
-  if (!host) return undefined;
+interface ParsedEnvHostEntry {
+  explicitId?: string;
+  host: string;
+  restProtocol?: "http" | "https";
+  restPort?: number;
+}
 
-  const id = process.env.MIKROTIK_ROUTER_ID?.trim() || "default";
+function sanitizeDerivedRouterId(host: string): string {
+  const cleaned = host
+    .replace(/^\[|\]$/g, "")
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+  return cleaned || "router";
+}
+
+function parseSingleEnvHostToken(token: string): ParsedEnvHostEntry {
+  let explicitId: string | undefined;
+  let target = token.trim();
+
+  const namedMatch = /^([a-zA-Z0-9._-]+)=(.+)$/.exec(target);
+  if (namedMatch) {
+    explicitId = namedMatch[1].trim();
+    target = namedMatch[2].trim();
+  }
+
+  if (!target) {
+    throw new MikroTikError(`Empty router host in MIKROTIK_HOST entry '${token}'.`, {
+      protocol: "gateway",
+    });
+  }
+
+  if (/^https?:\/\//i.test(target)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(target);
+    } catch {
+      throw new MikroTikError(`Invalid URL in MIKROTIK_HOST entry '${token}'.`, {
+        protocol: "gateway",
+      });
+    }
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
+    const restProtocol = parsed.protocol === "http:" ? "http" : "https";
+    const restPort = parsed.port ? Number.parseInt(parsed.port, 10) : undefined;
+    return { explicitId, host: hostname, restProtocol, restPort };
+  }
+
+  const bracketIpv6 = /^\[([^\]]+)\](?::(\d+))?$/.exec(target);
+  if (bracketIpv6) {
+    const restPort = bracketIpv6[2] ? Number.parseInt(bracketIpv6[2], 10) : undefined;
+    return { explicitId, host: bracketIpv6[1], restPort };
+  }
+
+  if (net.isIP(target) === 6) {
+    return { explicitId, host: target };
+  }
+
+  const hostPort = /^([^:]+):(\d+)$/.exec(target);
+  if (hostPort) {
+    return {
+      explicitId,
+      host: hostPort[1].trim(),
+      restPort: Number.parseInt(hostPort[2], 10),
+    };
+  }
+
+  return { explicitId, host: target };
+}
+
+function loadProfilesFromEnvHosts(): RouterProfile[] {
+  const rawTokens = [
+    ...(process.env.MIKROTIK_HOST ? process.env.MIKROTIK_HOST.split(/[,;\n]/) : []),
+    ...(process.env.MIKROTIK_HOSTS ? process.env.MIKROTIK_HOSTS.split(/[,;\n]/) : []),
+  ]
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+
+  if (rawTokens.length === 0) return [];
+
+  const defaultSingleId = process.env.MIKROTIK_ROUTER_ID?.trim() || "default";
   const username = process.env.MIKROTIK_USERNAME?.trim() || "admin";
   const password = process.env.MIKROTIK_PASSWORD ?? "";
   const caCertPath = process.env.MIKROTIK_CA_CERT_PATH?.trim() || undefined;
@@ -251,39 +330,73 @@ function loadProfileFromSingleEnv(): RouterProfile | undefined {
   const restEnabled = parseBooleanEnv(process.env.MIKROTIK_REST_ENABLED, true);
   const restProtocolRaw =
     process.env.MIKROTIK_REST_PROTOCOL?.trim().toLowerCase();
-  const restProtocol = restProtocolRaw === "http" ? "http" : "https";
-  const restPort = parseOptionalIntEnv(process.env.MIKROTIK_REST_PORT);
+  const defaultRestProtocol = restProtocolRaw === "http" ? "http" : "https";
+  const defaultRestPort = parseOptionalIntEnv(process.env.MIKROTIK_REST_PORT);
+  const restBasePath = process.env.MIKROTIK_REST_BASE_PATH?.trim() || "/rest";
 
   const apiEnabled = parseBooleanEnv(process.env.MIKROTIK_API_ENABLED, true);
   const apiTls = parseBooleanEnv(process.env.MIKROTIK_API_TLS, true);
   const apiPort = parseOptionalIntEnv(process.env.MIKROTIK_API_PORT);
 
-  return RouterProfileSchema.parse({
-    id,
-    host,
-    description: "Configured via MIKROTIK_HOST environment variables",
-    tags: ["env"],
-    transportPreference,
-    username,
-    password,
-    rest: {
-      enabled: restEnabled,
-      protocol: restProtocol,
-      port: restPort,
-      basePath: process.env.MIKROTIK_REST_BASE_PATH?.trim() || "/rest",
-      tlsVerify,
-      caCertPath,
-      timeoutMs,
-    },
-    api: {
-      enabled: apiEnabled,
-      tls: apiTls,
-      port: apiPort,
-      tlsVerify,
-      caCertPath,
-      timeoutMs: Math.min(timeoutMs, 15000),
-    },
-  });
+  const usedIds = new Set<string>();
+  const profiles: RouterProfile[] = [];
+
+  for (let i = 0; i < rawTokens.length; i++) {
+    const parsed = parseSingleEnvHostToken(rawTokens[i]);
+    let id =
+      parsed.explicitId ??
+      (rawTokens.length === 1 ? defaultSingleId : sanitizeDerivedRouterId(parsed.host));
+
+    if (usedIds.has(id)) {
+      let suffix = 2;
+      while (usedIds.has(`${id}-${suffix}`)) suffix++;
+      id = `${id}-${suffix}`;
+    }
+    usedIds.add(id);
+
+    const restProtocol = parsed.restProtocol ?? defaultRestProtocol;
+    // When a per-host URL scheme is explicitly specified without a port, let resolveRestPort pick its default (80/443)
+    const restPort =
+      parsed.restPort !== undefined
+        ? parsed.restPort
+        : parsed.restProtocol !== undefined
+          ? undefined
+          : defaultRestPort;
+
+    profiles.push(
+      RouterProfileSchema.parse({
+        id,
+        host: parsed.host,
+        description:
+          rawTokens.length === 1
+            ? "Configured via MIKROTIK_HOST environment variables"
+            : "Configured via MIKROTIK_HOST / MIKROTIK_HOSTS environment list",
+        tags: ["env"],
+        transportPreference,
+        username,
+        password,
+        rest: {
+          enabled: restEnabled,
+          protocol: restProtocol,
+          port: restPort,
+          basePath: restBasePath,
+          tlsVerify,
+          caCertPath,
+          timeoutMs,
+        },
+        api: {
+          enabled: apiEnabled,
+          tls: apiTls,
+          port: apiPort,
+          tlsVerify,
+          caCertPath,
+          timeoutMs: Math.min(timeoutMs, 15000),
+        },
+      })
+    );
+  }
+
+  return profiles;
 }
 
 /**
@@ -293,6 +406,7 @@ export class RouterRegistry {
   private readonly profiles = new Map<string, RouterProfile>();
   private defaultRouterId?: string;
   readonly configPath?: string;
+  readonly persistPath?: string;
   private readonly rawFileRouters: Map<string, unknown>;
   private readonly runtimeModifiedIds = new Set<string>();
 
@@ -300,9 +414,11 @@ export class RouterRegistry {
     initialProfiles: RouterProfile[] = [],
     defaultRouterId?: string,
     configPath?: string,
-    rawFileRouters: Record<string, unknown> = {}
+    rawFileRouters: Record<string, unknown> = {},
+    persistPath?: string
   ) {
     this.configPath = configPath;
+    this.persistPath = persistPath ?? configPath;
     this.rawFileRouters = new Map(Object.entries(rawFileRouters));
     for (const p of initialProfiles) {
       this.profiles.set(p.id, p);
@@ -333,11 +449,11 @@ export class RouterRegistry {
       fileDefault = loaded.defaultRouter ?? fileDefault;
     }
 
-    const envSingle = loadProfileFromSingleEnv();
-    if (envSingle) {
-      const idx = profiles.findIndex((existing) => existing.id === envSingle.id);
-      if (idx >= 0) profiles[idx] = envSingle;
-      else profiles.push(envSingle);
+    const envProfiles = loadProfilesFromEnvHosts();
+    for (const envProfile of envProfiles) {
+      const idx = profiles.findIndex((existing) => existing.id === envProfile.id);
+      if (idx >= 0) profiles[idx] = envProfile;
+      else profiles.push(envProfile);
     }
 
     const defaultId =
@@ -349,7 +465,8 @@ export class RouterRegistry {
       profiles,
       defaultId,
       runtime.configPath,
-      rawFileRouters
+      rawFileRouters,
+      runtime.persistPath
     );
   }
 

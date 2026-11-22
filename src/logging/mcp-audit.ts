@@ -17,7 +17,7 @@ const MAX_DEPTH = 4;
 const SENSITIVE_KEY_RE =
   /password|secret|private[-_]?key|preshared[-_]?key|passphrase|token|api[-_]?key|credential|auth|sensitive/i;
 const OPAQUE_KEY_RE =
-  /^(?:script|source|input|contents?|on[-_]?event|(?:up|down|test)[-_]script|file[-_]contents?|script[-_]source)$/i;
+  /^(?:script|per[-_]?router[-_]?scripts|source|input|contents?|on[-_]?event|(?:up|down|test)[-_]script|file[-_]contents?|script[-_]source)$/i;
 
 /**
  * Best-effort detection, not a RouterOS/URL/JSON parser. Once a protected
@@ -93,11 +93,13 @@ export interface McpAuditEntry {
 
 export interface ToolClassification {
   routerId?: string;
+  multiRouter?: boolean;
   action: string;
   target?: string;
   mutating: boolean;
   skipRouterProvisioning: boolean;
   skipRouterMarker: boolean;
+  skipRouterLock?: boolean;
 }
 
 export interface McpAuditLoggerConfig {
@@ -180,19 +182,56 @@ export function classifyToolExecution(
   rawArgs: Record<string, unknown> | undefined
 ): ToolClassification {
   const args = rawArgs ?? {};
-  const routerId =
+  const rawRouterCandidate =
     typeof args.router === "string" && args.router.trim()
       ? args.router.trim()
-      : undefined;
+      : typeof args.router_id === "string" && args.router_id.trim()
+        ? args.router_id.trim()
+        : typeof args.routerId === "string" && args.routerId.trim()
+          ? args.routerId.trim()
+          : undefined;
+  const routerId = rawRouterCandidate;
 
   if (toolName === "mikrotik_manage_router_profile") {
     return {
-      routerId: typeof args.id === "string" ? args.id : routerId,
+      routerId: typeof args.id === "string" && args.id.trim() ? args.id.trim() : routerId,
       action: String(args.action ?? "manage"),
       target: "gateway_profile",
       mutating: true,
       skipRouterProvisioning: true,
       skipRouterMarker: true,
+      skipRouterLock: true,
+    };
+  }
+
+  if (toolName === "mikrotik_fleet_execute") {
+    const dryRun = Boolean(args.dry_run);
+    return {
+      routerId: "fleet",
+      multiRouter: true,
+      action: dryRun ? "fleet_dry_run" : "fleet_execute",
+      target: Array.isArray(args.routers)
+        ? (args.routers as unknown[]).map(String).join(",")
+        : typeof args.tag === "string"
+          ? `tag:${args.tag}`
+          : "all",
+      mutating: !dryRun,
+      skipRouterProvisioning: true,
+      skipRouterMarker: true,
+      skipRouterLock: true,
+    };
+  }
+
+  if (toolName === "mikrotik_safe_mode") {
+    const action = String(args.action ?? "status");
+    const mutating = action !== "status";
+    return {
+      routerId,
+      action: `safe_mode:${action}`,
+      target: "safe-mode",
+      mutating,
+      skipRouterProvisioning: false,
+      skipRouterMarker: !mutating,
     };
   }
 
@@ -214,8 +253,24 @@ export function classifyToolExecution(
     toolName === "mikrotik_monitor_traffic" ||
     toolName === "mikrotik_torch"
   ) {
+    const isFleetCall =
+      toolName === "mikrotik_fleet_overview" ||
+      toolName === "mikrotik_compare_routers" ||
+      (toolName === "mikrotik_analyze_logs" && Boolean(args.all_routers)) ||
+      (toolName === "mikrotik_test_connection" &&
+        (Boolean(args.all_routers) ||
+          (Array.isArray(args.routers) && args.routers.length > 0)));
+    const effectiveRouterId =
+      toolName === "mikrotik_compare_routers" &&
+      typeof args.primary_router === "string" &&
+      typeof args.secondary_router === "string"
+        ? `${args.primary_router} vs ${args.secondary_router}`
+        : isFleetCall
+          ? "fleet"
+          : routerId;
     return {
-      routerId,
+      routerId: effectiveRouterId,
+      multiRouter: isFleetCall || undefined,
       action: toolName.replace(/^mikrotik_/, ""),
       target:
         typeof args.menu_path === "string"
@@ -224,7 +279,8 @@ export function classifyToolExecution(
             ? args.kind
             : undefined,
       mutating: false,
-      skipRouterProvisioning: toolName === "mikrotik_list_routers",
+      skipRouterProvisioning:
+        toolName === "mikrotik_list_routers" || isFleetCall,
       skipRouterMarker: true,
     };
   }
@@ -283,7 +339,13 @@ export function classifyToolExecution(
 
   if (toolName === "mikrotik_diagnostics") {
     const tool = String(args.tool ?? "unknown");
-    const mutating = tool === "netwatch_add" || tool === "netwatch_remove";
+    const mutating = new Set([
+      "netwatch_add",
+      "netwatch_set",
+      "netwatch_remove",
+      "netwatch_enable",
+      "netwatch_disable",
+    ]).has(tool);
     return {
       routerId,
       action: tool,

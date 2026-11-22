@@ -84,7 +84,7 @@ Copy `.env.example` to `.env` (or pass environment variables / CLI flags):
 - `--stdio` / `MCP_TRANSPORT=stdio` for local stdio MCP hosts
 - **HTTP Security**:
   - `MCP_BEARER_TOKEN` or comma-separated `MCP_BEARER_TOKENS` (required in HTTP mode unless `MCP_ALLOW_INSECURE_NO_AUTH=true`)
-  - `MCP_ALLOWED_HOSTS` (comma-separated, portless hostnames/IPs for Host validation). Defaults to loopback hosts plus a concrete bind address; binding `0.0.0.0`/`::` does **not** disable validation. For Docker or a reverse proxy, set e.g. `MCP_ALLOWED_HOSTS=mcp.example.com,127.0.0.1` (keep `127.0.0.1` for the container healthcheck).
+  - `MCP_ALLOWED_HOSTS` (comma-separated, portless hostnames/IPs, subdomain wildcards like `*.routingthecloud.com`, or `*` when Bearer auth is enabled). Loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) are always permitted for healthchecks/local clients; binding `0.0.0.0`/`::` does **not** disable validation. In Docker with Bearer auth, unset `MCP_ALLOWED_HOSTS` defaults to loopback + container interface IPs + `*.routingthecloud.com`.
   - `MCP_ALLOWED_ORIGINS` (allowed browser `Origin` headers)
   - `MCP_SESSION_MODE=stateful|stateless`, `MCP_JSON_RESPONSE=true|false`. Stateful sessions belong to their initializing token; stateless mode admits at most 100 active requests (excess requests receive HTTP 503). All configured tokens still have the same router-admin privileges.
   - The gateway serves plain HTTP: use an HTTPS reverse proxy for remote connections; Bearer authentication alone does not encrypt traffic.
@@ -143,12 +143,13 @@ node dist/index.js --stdio --config ./routers.yaml
 
 ## Capabilities Overview
 
-### 37 MCP Tools
-- **Gateway & Multi-Router Profiles**: `mikrotik_list_routers`, `mikrotik_test_connection`, `mikrotik_manage_router_profile`
-- **Architecture, HA Clustering, Safe Mode, Scripting & Logs**:
-  - `mikrotik_safe_mode` — RouterOS 7.18+ native Safe Mode controller (`status`, `take on-error=unroll`, `release`, `unroll`)
+### 38 MCP Tools
+- **Gateway & Multi-Router Profiles**: `mikrotik_list_routers`, `mikrotik_test_connection` (single or parallel fleet probe), `mikrotik_manage_router_profile` (`add`, `update`, `remove`, `set_default`, `clear_default`, atomic persist)
+- **Architecture, HA Clustering, Fleet Orchestration, Safe Mode, Scripting & Logs**:
+  - `mikrotik_safe_mode` — RouterOS 7.18+ native Safe Mode controller (`status`, `take on-error=unroll`, `release`, `unroll` over Binary API)
   - `mikrotik_router_snapshot` — compact full-config & state loader (system, storage health & NAND wear, interfaces, VLANs/bridges, IPs, routes/BGP/OSPF, firewall, NAT, DHCP/DNS, WireGuard/Wi-Fi, VRRP, scripts, error logs)
-  - `mikrotik_fleet_overview` — cross-router health & interconnect map
+  - `mikrotik_fleet_overview` — cross-router health & interconnect map (fail-fast + pagination)
+  - `mikrotik_fleet_execute` — parallel or sequential multi-router script rollout (`script` or `per_router_scripts`) with pre-flight `/console/inspect` validation across all targets, `dry_run`, and per-router Safe Mode rollback
   - `mikrotik_compare_routers` — side-by-side ROS version, VRRP, conntrack sync, IP, firewall, NAT, DHCP, DNS, WireGuard, and script parity checker
   - `mikrotik_validate_script` — live `/console/inspect request=error` syntax validation before applying
   - `mikrotik_watch_logs` — real-time Binary API `/log/listen` stream with `/cancel`

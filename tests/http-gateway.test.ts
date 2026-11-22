@@ -392,6 +392,61 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
     assert.equal(await requestHost(configuredPort, "rebind.attacker.invalid"), 403);
   });
 
+  it("retains loopback hosts, supports subdomain wildcards, *, and ignores unexpanded RouterOS placeholders", async () => {
+    const manager = new RouterManager(new RouterRegistry());
+    cleanups.push(() => manager.closeAll());
+    const baseRuntime: GatewayRuntimeConfig = {
+      transport: "http", httpHost: "0.0.0.0", httpPort: 0, httpPath: "/mcp",
+      bearerTokens: ["test-token"], allowInsecureNoAuth: false,
+      allowedHosts: [], allowedOrigins: [],
+    };
+    const requestHost = (port: number, host: string) => new Promise<number>((resolve, reject) => {
+      const req = http.get({ hostname: "127.0.0.1", port, path: "/healthz", headers: { Host: host } }, (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode!));
+      });
+      req.on("error", reject);
+    });
+
+    // Domain-only config must still allow 127.0.0.1/localhost for container healthcheck, plus *.routingthecloud.com & [accessIP] skipping
+    const wildcardSub = await startHttpGateway({
+      ...baseRuntime,
+      allowedHosts: ["[accessIP]", "*.routingthecloud.com", "mcp.example.test"],
+    }, manager);
+    cleanups.push(wildcardSub.close);
+    const subPort = (wildcardSub.server.address() as net.AddressInfo).port;
+    assert.equal(await requestHost(subPort, `127.0.0.1:${subPort}`), 200);
+    assert.equal(await requestHost(subPort, `localhost:${subPort}`), 200);
+    assert.equal(await requestHost(subPort, "a-mikrotik-mcp.hjy0akcjt33.routingthecloud.com"), 200);
+    assert.equal(await requestHost(subPort, "a-mikrotik-mcp.hjy0akcjt33.routingthecloud.com:443"), 200);
+    assert.equal(await requestHost(subPort, "mcp.example.test"), 200);
+    assert.equal(await requestHost(subPort, "routingthecloud.com"), 403);
+    assert.equal(await requestHost(subPort, "evilroutingthecloud.com"), 403);
+    assert.equal(await requestHost(subPort, "rebind.attacker.invalid"), 403);
+
+    // Full wildcard "*" works when Bearer auth is enabled, rejects malformed Host headers
+    const anyHost = await startHttpGateway({
+      ...baseRuntime,
+      allowedHosts: ["*"],
+    }, manager);
+    cleanups.push(anyHost.close);
+    const anyPort = (anyHost.server.address() as net.AddressInfo).port;
+    assert.equal(await requestHost(anyPort, "192.168.200.2:3000"), 200);
+    assert.equal(await requestHost(anyPort, "custom-router.local"), 200);
+    assert.equal(await requestHost(anyPort, "localhost/smuggled"), 403);
+
+    // Wildcard "*" must be refused when auth is disabled
+    await assert.rejects(
+      () => startHttpGateway({
+        ...baseRuntime,
+        bearerTokens: [],
+        allowInsecureNoAuth: true,
+        allowedHosts: ["*"],
+      }, manager),
+      /wildcard MCP_ALLOWED_HOSTS=\*/
+    );
+  });
+
   it("binds stateful POST, GET and DELETE to the token that initialized the session", async () => {
     const manager = new RouterManager(new RouterRegistry());
     cleanups.push(() => manager.closeAll());
@@ -422,7 +477,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
       });
       assert.equal(response.status, 404, method);
       assert.equal((await response.json() as { error: { message: string } }).error.message, "Session not found");
-      assert.equal((await client.listTools()).tools.length, 37);
+      assert.equal((await client.listTools()).tools.length, 38);
     }
     const deleted = await fetch(url, {
       method: "DELETE", headers: { Authorization: "Bearer owner-token", "Mcp-Session-Id": transport.sessionId! },
@@ -756,7 +811,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
 
     // 1. Discover tools, resources, prompts
     const toolsList = await client.listTools();
-    assert.equal(toolsList.tools.length, 37);
+    assert.equal(toolsList.tools.length, 38);
     const toolNames = new Set(toolsList.tools.map((t) => t.name));
     assert.ok(toolNames.has("mikrotik_router_snapshot"));
     assert.ok(toolNames.has("mikrotik_compare_routers"));
@@ -1084,7 +1139,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
     cleanups.push(() => client.close());
 
     const tools = await client.listTools();
-    assert.equal(tools.tools.length, 37);
+    assert.equal(tools.tools.length, 38);
 
     const routersRes = await client.callTool({
       name: "mikrotik_list_routers",

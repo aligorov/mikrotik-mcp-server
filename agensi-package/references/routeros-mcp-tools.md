@@ -1,6 +1,6 @@
 # MikroTik MCP Tools Reference
 
-The `mikrotik-mcp-gateway` exposes 37 tools across network management, security, and diagnostics:
+The `mikrotik-mcp-gateway` exposes 38 tools across network management, security, and diagnostics:
 
 ## Diagnostics & Telemetry
 - `mikrotik_ping`: ICMP latency and loss testing.
@@ -13,6 +13,7 @@ The `mikrotik-mcp-gateway` exposes 37 tools across network management, security,
 - `mikrotik_safe_mode`: RouterOS 7.18+ native Safe Mode controller (`status`, `take`, `release`, `unroll`).
 - `mikrotik_router_snapshot`: Full configuration snapshot of interfaces, storage health & NAND wear, routes, firewall, and services.
 - `mikrotik_fleet_overview`: High-level inventory status across multiple routers.
+- `mikrotik_fleet_execute`: Parallel multi-router script execution (`script` or `per_router_scripts`) with pre-flight `/console/inspect` validation and per-router Safe Mode.
 - `mikrotik_compare_routers`: Detect configuration drift, VRRP parity, and firewall differences.
 - `mikrotik_validate_script`: Pre-flight `/console/inspect` syntax validator.
 

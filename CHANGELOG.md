@@ -2,6 +2,37 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [1.3.0] - 2026-11-22
+
+### Added
+- **Multi-Router Comma-Separated `MIKROTIK_HOST` / `MIKROTIK_HOSTS` (`src/config/loader.ts`, `docker/entrypoint.sh`)**:
+  - Configure 2+ MikroTik routers directly via `MIKROTIK_HOST` (shared credentials), supporting `auto,10.10.20.1,192.168.88.1` and named/per-host overrides like `core=auto,branch1=10.10.20.1,office=https://192.168.88.1:443`.
+  - When 2+ routers are loaded without explicit `MIKROTIK_DEFAULT_ROUTER`, `defaultRouter` stays unset to prevent accidental mutations on the wrong device.
+- **Parallel Multi-Router Script Execution (`mikrotik_fleet_execute`)**:
+  - Execute shared `script` or asymmetric `per_router_scripts` (`{ routerId: script }`) across 2+ routers concurrently (or sequentially with `stop_on_error`).
+  - Pre-flight `/console/inspect request=error` validation across ALL target routers before mutating any router (`validate_first=true`, `dry_run=true`), per-router RouterOS 7.18+ `/safe-mode` wrapping, per-router mutation locking, and redacted per-router audit logging.
+- **Fleet Connectivity Probe (`mikrotik_test_connection`)**:
+  - Added `all_routers` and `routers` parameters to probe multiple routers in parallel in a single tool call.
+- **Per-Router Mutation Serialization (`RouterManager.withRouterLock`)**:
+  - Serializes concurrent mutating operations targeting the same router FIFO while preserving full parallelism across different routers.
+- **Profile Management Upgrades (`mikrotik_manage_router_profile`)**:
+  - Added `action='clear_default'`, optional `restCaCertPath`/`apiCaCertPath` (protected by password re-supply guard), atomic temp-file + rename persistence (`MIKROTIK_PERSIST_PATH`, defaulting to `/app/config/routers.yaml` in Docker), and persistence support on `set_default`/`clear_default`.
+
+### Fixed
+- **Host Validation & Reverse Proxy Compatibility (`src/server/http-gateway.ts`, `docker/entrypoint.sh`)**:
+  - Support `*` (when Bearer auth is active; refused when `MCP_ALLOW_INSECURE_NO_AUTH=true`) and subdomain wildcard patterns such as `*.routingthecloud.com` in `MCP_ALLOWED_HOSTS`.
+  - Always keep loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) allowed so container `HEALTHCHECK` (`http://127.0.0.1:3000/healthz`) never fails with HTTP 403 when custom `MCP_ALLOWED_HOSTS` domains are configured.
+  - Safely ignore unexpanded RouterOS `/app` variable placeholders (e.g. `[accessIP]`, `[routerIP]`, `[containerIP]`) and reject malformed Host headers.
+  - In `docker/entrypoint.sh`, default `MCP_ALLOWED_HOSTS` when unset (and auth is active) to loopback + container interface IPs + `*.routingthecloud.com`.
+- **Safe Mode Transport Guard (`mikrotik_safe_mode`)**:
+  - Enforces persistent Binary API (`protocol='api'`) for session-bound `take`/`release`/`unroll` operations and returns an actionable error on stateless REST API.
+- **Fleet Overview Fail-Fast & Pagination (`mikrotik_fleet_overview`)**:
+  - Accurately sets `reachable: false` and skips `interconnects` / `log` queries on unreachable routers instead of stalling for 60–90s; exposes `limit`/`offset` pagination parameters and reports unknown router IDs explicitly.
+- **Unified `router` / `router_id` / `routerId` & Audit Classification (`src/logging/mcp-audit.ts`, all 38 tools)**:
+  - Unified `RouterParamShape` across all single-router tools, fixed `classifyToolExecution` to honor `router_id`/`routerId`, classified `netwatch_set`/`enable`/`disable` as mutating and `mikrotik_safe_mode(action='status')` as read-only, redacted `per_router_scripts`, and tagged fleet tools accurately in audit logs.
+- **IPv6 REST Authority Formatting (`src/clients/rest-client.ts`)**:
+  - Properly brackets bare IPv6 hosts in REST `baseUrl`.
+
 ## [1.2.0] - 2026-11-20
 
 ### Added

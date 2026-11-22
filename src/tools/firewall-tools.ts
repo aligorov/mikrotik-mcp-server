@@ -9,7 +9,8 @@ import {
   ProplistParamSchema,
   ProtocolSchema,
   ResponseFormatSchema,
-  RouterParamSchema,
+  RouterParamShape,
+  resolveRouterParam,
   buildSingleResult,
   executeCrudAction,
   runToolSafely,
@@ -21,7 +22,7 @@ export function registerFirewallTools(
 ): void {
   const ManageFirewallSchema = z
     .object({
-      router: RouterParamSchema,
+      ...RouterParamShape,
       family: z
         .enum(["ip", "ipv6"])
         .default("ip")
@@ -102,7 +103,7 @@ modifying, enabling/disabling, reordering ('move' with 'destination'), resetting
             moveParams.destination = args.destination;
           }
           const res = await manager.runCommand({
-            routerId: args.router,
+            routerId: resolveRouterParam(args),
             commandPath: `${menuPath}/move`,
             params: moveParams,
             protocol: args.protocol,
@@ -118,7 +119,7 @@ modifying, enabling/disabling, reordering ('move' with 'destination'), resetting
 
         if (args.action === "reset_counters") {
           const res = await manager.runCommand({
-            routerId: args.router,
+            routerId: resolveRouterParam(args),
             commandPath: `${menuPath}/reset-counters`,
             params: args.id ? { numbers: args.id } : {},
             protocol: args.protocol,
@@ -133,7 +134,7 @@ modifying, enabling/disabling, reordering ('move' with 'destination'), resetting
         }
 
         return executeCrudAction(manager, {
-          routerId: args.router,
+          routerId: resolveRouterParam(args),
           menuPath,
           singleton,
           titlePrefix: `Firewall /${menuPath}`,

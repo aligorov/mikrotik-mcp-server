@@ -31,7 +31,7 @@ function resolveServerVersion(): string {
   } catch {
     // Fallback when running as a standalone bundle without package.json nearby
   }
-  return "1.1.0";
+  return "1.3.0";
 }
 
 export const SERVER_VERSION = resolveServerVersion();
@@ -71,7 +71,7 @@ function installAuditToolWrapper(server: McpServer, manager: RouterManager, life
       const cls = classifyToolExecution(name, rawArgs);
 
       let resolvedRouter = cls.routerId;
-      if (!resolvedRouter) {
+      if (!cls.multiRouter && !resolvedRouter) {
         try {
           resolvedRouter = manager.registry.getDefaultRouterId();
         } catch {
@@ -79,73 +79,86 @@ function installAuditToolWrapper(server: McpServer, manager: RouterManager, life
         }
       }
 
-      if (!cls.skipRouterProvisioning && resolvedRouter && manager.registry.has(resolvedRouter)) {
-        if (cls.mutating) {
-          await manager.auditLogger.ensureRouterAuditLogging(manager, resolvedRouter);
-        } else {
-          void manager.auditLogger.ensureRouterAuditLogging(manager, resolvedRouter);
+      const executeTool = async (): Promise<CallToolResult> => {
+        if (!cls.skipRouterProvisioning && resolvedRouter && manager.registry.has(resolvedRouter)) {
+          if (cls.mutating) {
+            await manager.auditLogger.ensureRouterAuditLogging(manager, resolvedRouter);
+          } else {
+            void manager.auditLogger.ensureRouterAuditLogging(manager, resolvedRouter);
+          }
         }
-      }
 
-      let status: "ok" | "error" = "ok";
-      let errorText: string | undefined;
+        let status: "ok" | "error" = "ok";
+        let errorText: string | undefined;
 
-      try {
-        const result = await cb(...cbArgs);
-        if (result?.isError) {
+        try {
+          const result = await cb(...cbArgs);
+          if (result?.isError) {
+            status = "error";
+            errorText = extractResultErrorText(result);
+          }
+          return result;
+        } catch (err) {
           status = "error";
-          errorText = extractResultErrorText(result);
-        }
-        return result;
-      } catch (err) {
-        status = "error";
-        errorText = err instanceof Error ? err.message : String(err);
-        throw err;
-      } finally {
-        const durationMs = Date.now() - startedAt;
-        // The logger needs raw protected values to scrub echoed errors before
-        // truncation; only its sanitized return value may reach router markers.
-        const auditEntry = manager.auditLogger.record({
-          ts: new Date().toISOString(),
-          router: resolvedRouter,
-          protocol:
-            typeof rawArgs?.protocol === "string" ? rawArgs.protocol : undefined,
-          tool: name,
-          action: cls.action,
-          target: cls.target,
-          mutating: cls.mutating,
-          status,
-          durationMs,
-          args: rawArgs,
-          ...(errorText ? { error: errorText } : {}),
-        });
-
-        if (
-          name === "mikrotik_manage_router_profile" &&
-          status === "ok" &&
-          (cls.action === "add" || cls.action === "update") &&
-          resolvedRouter &&
-          manager.registry.has(resolvedRouter)
-        ) {
-          void manager.auditLogger.ensureRouterAuditLogging(manager, resolvedRouter);
-        }
-
-        if (
-          cls.mutating &&
-          !cls.skipRouterMarker &&
-          resolvedRouter &&
-          manager.registry.has(resolvedRouter)
-        ) {
-          await manager.auditLogger.emitRouterMarker(manager, {
-            routerId: resolvedRouter,
-            tool: auditEntry.tool,
-            action: auditEntry.action,
-            target: auditEntry.target,
+          errorText = err instanceof Error ? err.message : String(err);
+          throw err;
+        } finally {
+          const durationMs = Date.now() - startedAt;
+          // The logger needs raw protected values to scrub echoed errors before
+          // truncation; only its sanitized return value may reach router markers.
+          const auditEntry = manager.auditLogger.record({
+            ts: new Date().toISOString(),
+            router: resolvedRouter,
+            protocol:
+              typeof rawArgs?.protocol === "string" ? rawArgs.protocol : undefined,
+            tool: name,
+            action: cls.action,
+            target: cls.target,
+            mutating: cls.mutating,
             status,
-            error: auditEntry.error,
+            durationMs,
+            args: rawArgs,
+            ...(errorText ? { error: errorText } : {}),
           });
+
+          if (
+            name === "mikrotik_manage_router_profile" &&
+            status === "ok" &&
+            (cls.action === "add" || cls.action === "update") &&
+            resolvedRouter &&
+            manager.registry.has(resolvedRouter)
+          ) {
+            void manager.auditLogger.ensureRouterAuditLogging(manager, resolvedRouter);
+          }
+
+          if (
+            cls.mutating &&
+            !cls.skipRouterMarker &&
+            resolvedRouter &&
+            manager.registry.has(resolvedRouter)
+          ) {
+            await manager.auditLogger.emitRouterMarker(manager, {
+              routerId: resolvedRouter,
+              tool: auditEntry.tool,
+              action: auditEntry.action,
+              target: auditEntry.target,
+              status,
+              error: auditEntry.error,
+            });
+          }
         }
-      }
+      };
+
+      const shouldLockRouter =
+        cls.mutating &&
+        !cls.multiRouter &&
+        !cls.skipRouterLock &&
+        Boolean(resolvedRouter) &&
+        manager.registry.has(resolvedRouter!);
+
+      return shouldLockRouter
+        ? manager.withRouterLock(resolvedRouter!, executeTool)
+        : executeTool();
     };
 
     return originalRegisterTool(name, config, async (...args: unknown[]) => {
@@ -175,8 +188,10 @@ function buildServerInstructions(manager: RouterManager): string {
   const defaultId = manager.registry.getDefaultRouterId();
   const routerIds = profiles.map((p) => p.id).join(", ");
   return [
-    `MikroTik RouterOS 7.24+ MCP Gateway (${profiles.length} router(s): ${routerIds}${defaultId ? `; default: ${defaultId}` : ""}).`,
-    "Call `mikrotik_test_connection` or `mikrotik_router_snapshot` before making changes, and validate scripts with `mikrotik_validate_script`.",
+    `MikroTik RouterOS 7.24+ MCP Gateway (${profiles.length} router(s): ${routerIds}${defaultId ? `; default: ${defaultId}` : "; no default — pass explicit 'router' parameter"}).`,
+    profiles.length >= 2
+      ? "Multi-router fleet active: use `mikrotik_test_connection` (with `all_routers=true`), `mikrotik_fleet_overview`, `mikrotik_compare_routers`, and `mikrotik_fleet_execute` for parallel multi-router validation and configuration."
+      : "Call `mikrotik_test_connection` or `mikrotik_router_snapshot` before making changes, and validate scripts with `mikrotik_validate_script`.",
   ].join("\n");
 }
 
