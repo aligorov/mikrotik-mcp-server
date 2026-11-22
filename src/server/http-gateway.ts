@@ -10,6 +10,7 @@ import { GatewayRuntimeConfig } from "../config/schema.js";
 import { RouterManager } from "../clients/router-manager.js";
 import { SERVER_NAME, SERVER_VERSION, createMikrotikMcpServer } from "./mcp-factory.js";
 import { mountDashboardRoutes } from "./dashboard.js";
+import { createIpWhitelistMiddleware } from "./ip-filter.js";
 
 interface ActiveSession {
   transport: StreamableHTTPServerTransport;
@@ -239,6 +240,15 @@ export async function startHttpGateway(
       routersConfigured: manager.registry.list().length,
     });
   });
+
+  if ((runtime.allowedClientIps ?? []).length > 0) {
+    app.use(
+      createIpWhitelistMiddleware(runtime.allowedClientIps, {
+        contextName: "MCP Gateway",
+        envVarName: "MCP_ALLOWED_CLIENT_IPS",
+      })
+    );
+  }
 
   const authMiddlewares: RequestHandler[] = [];
   const adminDigests = adminTokens.map(sha256Digest);
@@ -551,7 +561,13 @@ export async function startHttpGateway(
   app.delete(runtime.httpPath, ...authMiddlewares, deleteHandler);
 
   if (runtime.dashboardEnabled !== false) {
-    mountDashboardRoutes(app, manager, authMiddlewares, runtime.readOnlyMode);
+    mountDashboardRoutes(
+      app,
+      manager,
+      authMiddlewares,
+      runtime.readOnlyMode ?? false,
+      runtime.dashboardAllowedIps ?? []
+    );
   }
 
   const server = await new Promise<HttpServer>((resolve, reject) => {

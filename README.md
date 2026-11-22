@@ -86,6 +86,8 @@ Copy `.env.example` to `.env` (or pass environment variables / CLI flags):
   - `MCP_BEARER_TOKEN` or comma-separated `MCP_BEARER_TOKENS` (required in HTTP mode unless `MCP_ALLOW_INSECURE_NO_AUTH=true`)
   - `MCP_ALLOWED_HOSTS` (comma-separated, portless hostnames/IPs, subdomain wildcards like `*.routingthecloud.com`, or `*` when Bearer auth is enabled). Loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) are always permitted for healthchecks/local clients; binding `0.0.0.0`/`::` does **not** disable validation. In Docker with Bearer auth, unset `MCP_ALLOWED_HOSTS` defaults to loopback + container interface IPs + `*.routingthecloud.com`.
   - `MCP_ALLOWED_ORIGINS` (allowed browser `Origin` headers)
+  - `MCP_DASHBOARD_ALLOWED_IPS` (comma-separated client IP addresses or CIDR subnets, e.g. `192.168.200.0/24,10.0.0.5`, restricting access to `/dashboard` and `/api/dashboard/*`; loopback is always permitted)
+  - `MCP_ALLOWED_CLIENT_IPS` (comma-separated client IP addresses or CIDR subnets restricting access to the entire MCP gateway; `/healthz` remains accessible for healthchecks)
   - `MCP_SESSION_MODE=stateful|stateless`, `MCP_JSON_RESPONSE=true|false`. Stateful sessions belong to their initializing token; stateless mode admits at most 100 active requests (excess requests receive HTTP 503). All configured tokens still have the same router-admin privileges.
   - The gateway serves plain HTTP: use an HTTPS reverse proxy for remote connections; Bearer authentication alone does not encrypt traffic.
 - **MCP Audit Logging** (enabled by default in the container image):

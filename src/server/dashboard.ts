@@ -4,6 +4,7 @@ import { resolveApiPort, resolveRestPort } from "../config/schema.js";
 import { runSecurityAudit } from "../tools/security-audit-tools.js";
 import { buildFleetTopology } from "../tools/topology-tools.js";
 import { SERVER_NAME, SERVER_VERSION } from "./mcp-factory.js";
+import { createIpWhitelistMiddleware } from "./ip-filter.js";
 
 const DASHBOARD_HTML = `<!DOCTYPE html>
 <html lang="en">
@@ -308,9 +309,15 @@ export function mountDashboardRoutes(
   app: Express,
   manager: RouterManager,
   authMiddlewares: RequestHandler[],
-  globalReadOnly: boolean
+  globalReadOnly: boolean,
+  allowedIps: string[] = []
 ): void {
-  app.get("/dashboard", (_req: Request, res: Response) => {
+  const ipCheck = createIpWhitelistMiddleware(allowedIps, {
+    contextName: "Web Dashboard",
+    envVarName: "MCP_DASHBOARD_ALLOWED_IPS",
+  });
+
+  app.get("/dashboard", ipCheck, (_req: Request, res: Response) => {
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "DENY");
@@ -321,7 +328,7 @@ export function mountDashboardRoutes(
     res.status(200).send(DASHBOARD_HTML);
   });
 
-  app.get("/api/dashboard/overview", ...authMiddlewares, (req: Request, res: Response) => {
+  app.get("/api/dashboard/overview", ipCheck, ...authMiddlewares, (req: Request, res: Response) => {
     const scopes = req.auth?.scopes ?? [];
     const accessMode =
       globalReadOnly || (!scopes.includes("mikrotik:admin") && scopes.includes("mikrotik:read"))
@@ -358,7 +365,7 @@ export function mountDashboardRoutes(
     });
   });
 
-  app.get("/api/dashboard/audit", ...authMiddlewares, async (_req: Request, res: Response) => {
+  app.get("/api/dashboard/audit", ipCheck, ...authMiddlewares, async (_req: Request, res: Response) => {
     try {
       const ids = manager.registry.list().map((p) => p.id);
       const report = await runSecurityAudit(manager, { routerIds: ids });
@@ -370,7 +377,7 @@ export function mountDashboardRoutes(
     }
   });
 
-  app.get("/api/dashboard/topology", ...authMiddlewares, async (_req: Request, res: Response) => {
+  app.get("/api/dashboard/topology", ipCheck, ...authMiddlewares, async (_req: Request, res: Response) => {
     try {
       const report = await buildFleetTopology(manager);
       res.status(200).json(report);
@@ -381,21 +388,21 @@ export function mountDashboardRoutes(
     }
   });
 
-  app.get("/api/dashboard/snapshots", ...authMiddlewares, (_req: Request, res: Response) => {
+  app.get("/api/dashboard/snapshots", ipCheck, ...authMiddlewares, (_req: Request, res: Response) => {
     res.status(200).json({
       storageDir: manager.snapshotStore.baseDir,
       snapshots: manager.snapshotStore.listSnapshots(),
     });
   });
 
-  app.get("/api/dashboard/incidents", ...authMiddlewares, (_req: Request, res: Response) => {
+  app.get("/api/dashboard/incidents", ipCheck, ...authMiddlewares, (_req: Request, res: Response) => {
     res.status(200).json({
       status: manager.fleetWatcher.getStatus(),
       incidents: manager.fleetWatcher.listIncidents({ status: "all" }),
     });
   });
 
-  app.post("/api/dashboard/incidents/sweep", ...authMiddlewares, async (_req: Request, res: Response) => {
+  app.post("/api/dashboard/incidents/sweep", ipCheck, ...authMiddlewares, async (_req: Request, res: Response) => {
     try {
       const summary = await manager.fleetWatcher.runCheckNow();
       res.status(200).json(summary);
@@ -406,7 +413,7 @@ export function mountDashboardRoutes(
     }
   });
 
-  app.get("/api/dashboard/audit-log", ...authMiddlewares, (_req: Request, res: Response) => {
+  app.get("/api/dashboard/audit-log", ipCheck, ...authMiddlewares, (_req: Request, res: Response) => {
     const entries = manager.auditLogger.query({ tail: true }).slice(0, 100);
     res.status(200).json({ entries });
   });

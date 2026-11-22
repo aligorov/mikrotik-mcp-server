@@ -86,6 +86,8 @@ export interface GatewayRuntimeConfig {
   alertWebhookUrl?: string;
   alertWebhookSecret?: string;
   dashboardEnabled: boolean;
+  dashboardAllowedIps: string[];
+  allowedClientIps: string[];
 }
 
 export function resolveRestPort(rest: RestConfig): number {

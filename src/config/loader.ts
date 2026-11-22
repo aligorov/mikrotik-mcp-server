@@ -166,6 +166,13 @@ export function loadGatewayRuntimeConfig(
     process.env.MCP_DASHBOARD_ENABLED,
     true
   );
+  const dashboardAllowedIps = parseListEnv(
+    getFlagValue("--dashboard-allowed-ips") ??
+      process.env.MCP_DASHBOARD_ALLOWED_IPS
+  );
+  const allowedClientIps = parseListEnv(
+    getFlagValue("--allowed-client-ips") ?? process.env.MCP_ALLOWED_CLIENT_IPS
+  );
 
   return {
     transport,
@@ -191,6 +198,8 @@ export function loadGatewayRuntimeConfig(
     alertWebhookUrl,
     alertWebhookSecret,
     dashboardEnabled,
+    dashboardAllowedIps,
+    allowedClientIps,
   };
 }
 

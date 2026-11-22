@@ -208,4 +208,77 @@ describe("MikroTik Gateway v2.0: Snapshots, Watcher, Security & Dashboard", () =
       await gateway.close();
     }
   });
+
+  it("enforces IP whitelist on Web Dashboard (/dashboard and /api/dashboard/*)", async () => {
+    const registry = new RouterRegistry([TEST_PROFILE]);
+    const manager = new RouterManager(registry);
+    const gateway = await startHttpGateway(
+      {
+        transport: "http",
+        httpHost: "127.0.0.1",
+        httpPort: 0,
+        httpPath: "/mcp",
+        bearerTokens: ["test-token"],
+        readOnlyTokens: [],
+        readOnlyMode: false,
+        denyPowerActions: false,
+        allowInsecureNoAuth: false,
+        allowedHosts: ["127.0.0.1"],
+        allowedOrigins: [],
+        dashboardEnabled: true,
+        dashboardAllowedIps: ["192.168.200.0/24", "10.10.10.5"],
+        allowedClientIps: [],
+      },
+      manager
+    );
+
+    try {
+      const addr = gateway.server.address();
+      const port = addr && typeof addr === "object" ? addr.port : 3000;
+      const base = `http://127.0.0.1:${port}`;
+
+      // 1. Permitted client IP from subnet 192.168.200.0/24
+      const allowedRes = await fetch(`${base}/dashboard`, {
+        headers: { "X-Forwarded-For": "192.168.200.50" },
+      });
+      assert.equal(allowedRes.status, 200);
+
+      // 2. Permitted client IP exact 10.10.10.5
+      const allowedApi = await fetch(`${base}/api/dashboard/overview`, {
+        headers: {
+          Authorization: "Bearer test-token",
+          "X-Forwarded-For": "10.10.10.5",
+        },
+      });
+      assert.equal(allowedApi.status, 200);
+
+      // 3. Blocked client IP: 203.0.113.195
+      const blockedHtml = await fetch(`${base}/dashboard`, {
+        headers: { "X-Forwarded-For": "203.0.113.195" },
+      });
+      assert.equal(blockedHtml.status, 403);
+      const blockedText = await blockedHtml.text();
+      assert.ok(blockedText.includes("403 Forbidden"));
+      assert.ok(blockedText.includes("203.0.113.195"));
+
+      // 4. Blocked client IP on API endpoint: returns JSON error
+      const blockedApi = await fetch(`${base}/api/dashboard/overview`, {
+        headers: {
+          Authorization: "Bearer test-token",
+          "X-Forwarded-For": "203.0.113.195",
+        },
+      });
+      assert.equal(blockedApi.status, 403);
+      const errJson = (await blockedApi.json()) as { error: string };
+      assert.ok(errJson.error.includes("203.0.113.195"));
+
+      // 5. Healthcheck /healthz remains open
+      const healthzRes = await fetch(`${base}/healthz`, {
+        headers: { "X-Forwarded-For": "203.0.113.195" },
+      });
+      assert.equal(healthzRes.status, 200);
+    } finally {
+      await gateway.close();
+    }
+  });
 });
