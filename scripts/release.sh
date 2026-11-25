@@ -6,7 +6,7 @@ cd "$ROOT_DIR"
 
 IMAGE="${GHCR_IMAGE:-ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server}"
 BUILDER="${BUILDX_BUILDER:-multiarch}"
-PLATFORMS="${DOCKER_PLATFORMS:-linux/arm64,linux/amd64}"
+PLATFORMS="${DOCKER_PLATFORMS:-linux/arm64,linux/amd64,linux/386,linux/arm/v7}"
 
 VERSION="$(node -p "require('./package.json').version")"
 if [[ ! "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
