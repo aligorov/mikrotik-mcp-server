@@ -1,6 +1,6 @@
 {
   "name": "mikrotik-mcp-gateway",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "description": "Full-featured Multi-Router MCP Gateway for MikroTik RouterOS 7.24+ (REST API & Binary API over Streamable HTTP and stdio)",
   "type": "module",
   "main": "dist/index.js",
@@ -20,7 +20,7 @@
     "prepack": "npm run build",
     "start": "node dist/index.js",
     "dev": "tsx watch src/index.ts",
-    "test": "tsx --test tests/*.test.ts",
+    "test": "tsc -p tsconfig.test.json && tsx --test tests/*.test.ts",
     "clean": "rm -rf dist"
   },
   "engines": {

@@ -68,9 +68,9 @@ export interface GatewayRuntimeConfig {
   httpPort: number;
   httpPath: string;
   bearerTokens: string[];
-  readOnlyTokens: string[];
-  readOnlyMode: boolean;
-  denyPowerActions: boolean;
+  readOnlyTokens?: string[];
+  readOnlyMode?: boolean;
+  denyPowerActions?: boolean;
   allowInsecureNoAuth: boolean;
   allowedHosts: string[];
   allowedOrigins: string[];
@@ -85,9 +85,10 @@ export interface GatewayRuntimeConfig {
   watchIntervalSec?: number;
   alertWebhookUrl?: string;
   alertWebhookSecret?: string;
-  dashboardEnabled: boolean;
-  dashboardAllowedIps: string[];
-  allowedClientIps: string[];
+  dashboardEnabled?: boolean;
+  dashboardAllowedIps?: string[];
+  allowedClientIps?: string[];
+  trustedProxies?: string[];
 }
 
 export function resolveRestPort(rest: RestConfig): number {

@@ -426,8 +426,6 @@ Capabilities:
         const candidateList = Array.from(candidates.values());
         const shouldProbe = args.probe || args.auto_register;
         const primarySeed = seeds[0];
-        const probeUser = args.username ?? primarySeed.username;
-        const probePass = args.password ?? primarySeed.password;
 
         if (shouldProbe) {
           const toProbe = candidateList.filter((c) => {
@@ -443,7 +441,9 @@ Capabilities:
               const seedProfile = manager.registry.has(c.discovered_via[0])
                 ? manager.registry.resolve(c.discovered_via[0])
                 : primarySeed;
-              c.probe = await probeCandidate(c.ip, seedProfile, probeUser, probePass);
+              const candUser = args.username ?? seedProfile.username;
+              const candPass = args.password ?? seedProfile.password;
+              c.probe = await probeCandidate(c.ip, seedProfile, candUser, candPass);
               if (c.probe.reachable) {
                 c.likely_mikrotik = true;
                 c.identity = c.probe.identity ?? c.identity;
@@ -463,6 +463,8 @@ Capabilities:
             const seedProfile = manager.registry.has(c.discovered_via[0])
               ? manager.registry.resolve(c.discovered_via[0])
               : primarySeed;
+            const candUser = args.username ?? seedProfile.username;
+            const candPass = args.password ?? seedProfile.password;
             const baseId = sanitizeIdCandidate(c.identity ?? `router-${c.ip}`);
             let finalId = baseId;
             let suffix = 2;
@@ -476,8 +478,8 @@ Capabilities:
               description: `Auto-discovered via ${c.sources.join(", ")} (${c.board ?? "MikroTik"} ${c.version ?? ""})`.trim(),
               tags: Array.from(new Set(["discovered", ...(args.tags ?? [])])),
               transportPreference: seedProfile.transportPreference,
-              username: probeUser,
-              password: probePass,
+              username: candUser,
+              password: candPass,
               rest: { ...seedProfile.rest },
               api: { ...seedProfile.api },
             });

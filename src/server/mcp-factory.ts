@@ -41,7 +41,7 @@ function resolveServerVersion(): string {
   } catch {
     // Fallback when running as a standalone bundle without package.json nearby
   }
-  return "2.0.0";
+  return "2.0.4";
 }
 
 export const SERVER_VERSION = resolveServerVersion();
@@ -60,6 +60,95 @@ export interface ToolLifecycle {
   onToolStart?: () => () => void;
   accessMode?: "admin" | "readonly";
   denyPowerActions?: boolean;
+}
+
+const READONLY_SECRET_FIELD_RE =
+  /^(?:password|secret|private[-_]?key|pre[-_]?shared[-_]?key|wpa2?[-_]pre[-_]shared[-_]key|passphrase|auth[-_]?key|tcp[-_]md5[-_]key|authentication[-_]password|encryption[-_]password|key[-_]passphrase|(?:trap[-_])?community|ipsec[-_]secret|pin)$/i;
+
+function scrubReadOnlyObject(node: unknown, depth = 0): unknown {
+  if (!node || typeof node !== "object" || depth > 12) return node;
+  if (Array.isArray(node)) {
+    return node.map((item) => scrubReadOnlyObject(item, depth + 1));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (typeof v === "string" && v.length > 0 && READONLY_SECRET_FIELD_RE.test(k.trim())) {
+      out[k] = "[REDACTED]";
+    } else {
+      out[k] = scrubReadOnlyObject(v, depth + 1);
+    }
+  }
+  return out;
+}
+
+function redactReadOnlyToolResult(result: CallToolResult): CallToolResult {
+  if (result.isError) return result;
+  const content = result.content.map((block) => {
+    if (block.type !== "text" || typeof block.text !== "string") return block;
+    const trimmed = block.text.trimStart();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(block.text) as unknown;
+        const scrubbed = scrubReadOnlyObject(parsed);
+        return { ...block, text: JSON.stringify(scrubbed, null, 2) };
+      } catch {
+        // Fall through to line-level Markdown redaction
+      }
+    }
+    const scrubbedMd = block.text.replace(
+      /^(\s*-\s+\*\*([^*]+)\*\*:\s*`)([^`]+)(`)/gm,
+      (full, prefix: string, key: string, _val: string, suffix: string) =>
+        READONLY_SECRET_FIELD_RE.test(key.trim())
+          ? `${prefix}[REDACTED]${suffix}`
+          : full
+    );
+    return { ...block, text: scrubbedMd };
+  });
+  const structuredContent = result.structuredContent
+    ? (scrubReadOnlyObject(result.structuredContent) as Record<string, unknown>)
+    : undefined;
+  return structuredContent
+    ? { ...result, content, structuredContent }
+    : { ...result, content };
+}
+
+function checkReadOnlySnapshotGuard(
+  manager: RouterManager,
+  resolvedRouter: string | undefined,
+  rawArgs: Record<string, unknown> | undefined
+): string | undefined {
+  const action = String(rawArgs?.action ?? "list");
+  if (action !== "read" && action !== "diff") return undefined;
+  if (Boolean(rawArgs?.show_sensitive)) {
+    return "Access denied: 'show_sensitive=true' requires admin scope.";
+  }
+  if (!resolvedRouter || !manager.registry.has(resolvedRouter)) {
+    return undefined;
+  }
+  const idsToCheck: string[] = [];
+  if (action === "read") {
+    idsToCheck.push(
+      typeof rawArgs?.snapshot_id === "string" ? rawArgs.snapshot_id : "latest"
+    );
+  } else {
+    idsToCheck.push(
+      typeof rawArgs?.from_snapshot === "string" ? rawArgs.from_snapshot : "latest"
+    );
+    if (typeof rawArgs?.to_snapshot === "string" && rawArgs.to_snapshot !== "live") {
+      idsToCheck.push(rawArgs.to_snapshot);
+    }
+  }
+  for (const snapId of idsToCheck) {
+    try {
+      const meta = manager.snapshotStore.resolveSnapshotId(resolvedRouter, snapId);
+      if (meta.showSensitive) {
+        return `Access denied: snapshot '${meta.id}' contains sensitive secrets (showSensitive=true) and requires admin scope.`;
+      }
+    } catch {
+      // Let tool report standard not-found error
+    }
+  }
+  return undefined;
 }
 
 function installAuditToolWrapper(server: McpServer, manager: RouterManager, lifecycle: ToolLifecycle): void {
@@ -92,24 +181,31 @@ function installAuditToolWrapper(server: McpServer, manager: RouterManager, life
       }
 
       // Gateway Policy Gate: Read-Only session enforcement
-      if (lifecycle.accessMode === "readonly" && cls.mutating) {
-        const denyMsg =
-          "Access denied: this MCP session is read-only (MCP_READONLY_MODE or read-only Bearer token). " +
-          `Tool '${name}' (action='${cls.action}') requires admin scope.`;
-        manager.auditLogger.record({
-          ts: new Date().toISOString(),
-          router: resolvedRouter,
-          protocol: typeof rawArgs?.protocol === "string" ? rawArgs.protocol : undefined,
-          tool: name,
-          action: cls.action,
-          target: cls.target,
-          mutating: true,
-          status: "error",
-          durationMs: Date.now() - startedAt,
-          args: rawArgs,
-          error: denyMsg,
-        });
-        return toolErrorResult(denyMsg);
+      if (lifecycle.accessMode === "readonly") {
+        const snapGuardErr =
+          name === "mikrotik_config_snapshots"
+            ? checkReadOnlySnapshotGuard(manager, resolvedRouter, rawArgs)
+            : undefined;
+        if (cls.mutating || snapGuardErr) {
+          const denyMsg =
+            snapGuardErr ??
+            "Access denied: this MCP session is read-only (MCP_READONLY_MODE or read-only Bearer token). " +
+              `Tool '${name}' (action='${cls.action}') requires admin scope.`;
+          manager.auditLogger.record({
+            ts: new Date().toISOString(),
+            router: resolvedRouter,
+            protocol: typeof rawArgs?.protocol === "string" ? rawArgs.protocol : undefined,
+            tool: name,
+            action: cls.action,
+            target: cls.target,
+            mutating: true,
+            status: "error",
+            durationMs: Date.now() - startedAt,
+            args: rawArgs,
+            error: denyMsg,
+          });
+          return toolErrorResult(denyMsg);
+        }
       }
 
       // Gateway Policy Gate: Power action (reboot/shutdown) protection
@@ -145,7 +241,11 @@ function installAuditToolWrapper(server: McpServer, manager: RouterManager, life
         let errorText: string | undefined;
 
         try {
-          const result = await cb(...cbArgs);
+          const rawResult = await cb(...cbArgs);
+          const result =
+            lifecycle.accessMode === "readonly"
+              ? redactReadOnlyToolResult(rawResult)
+              : rawResult;
           if (result?.isError) {
             status = "error";
             errorText = extractResultErrorText(result);
@@ -276,14 +376,14 @@ export function createMikrotikMcpServer(manager: RouterManager, lifecycle: ToolL
   installAuditToolWrapper(server, manager, lifecycle);
 
   registerGatewayTools(server, manager);
-  registerArchitectTools(server, manager);
+  registerGenericTools(server, manager, { denyPowerActions: lifecycle.denyPowerActions });
+  registerArchitectTools(server, manager, { denyPowerActions: lifecycle.denyPowerActions });
   registerSecurityAuditTools(server, manager);
   registerDiscoveryTools(server, manager);
   registerSnapshotTools(server, manager);
   registerFleetTools(server, manager);
   registerTopologyTools(server, manager);
   registerMonitoringTools(server, manager);
-  registerGenericTools(server, manager);
   registerSystemTools(server, manager);
   registerNetworkTools(server, manager);
   registerFirewallTools(server, manager);

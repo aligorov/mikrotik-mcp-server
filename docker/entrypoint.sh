@@ -18,9 +18,9 @@ if [ -z "${MIKROTIK_ROUTER_LOG_MARKERS:-}" ]; then
     export MIKROTIK_ROUTER_LOG_MARKERS="${MIKROTIK_ROUTER_AUDIT_LOG}"
 fi
 
-# 1. Resolve or generate MCP Bearer token when MCP_BEARER_TOKEN=auto (or empty in HTTP mode)
+# 1. Resolve or generate MCP Bearer token when MCP_BEARER_TOKEN=auto (or when no admin/read-only token is configured)
 if [ "${MCP_ALLOW_INSECURE_NO_AUTH:-false}" != "true" ] && [ -z "${MCP_BEARER_TOKENS:-}" ]; then
-    if [ -z "${MCP_BEARER_TOKEN:-}" ] || [ "${MCP_BEARER_TOKEN:-}" = "auto" ]; then
+    if [ "${MCP_BEARER_TOKEN:-}" = "auto" ] || { [ -z "${MCP_BEARER_TOKEN:-}" ] && [ -z "${MCP_READONLY_TOKENS:-}" ]; }; then
         TOKEN_FILE="/app/data/.bearer_token"
         if [ ! -s "$TOKEN_FILE" ]; then
             umask 077

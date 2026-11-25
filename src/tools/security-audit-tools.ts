@@ -52,6 +52,102 @@ function isTrue(val: unknown): boolean {
   return s === "true" || s === "yes" || s === "1";
 }
 
+function parseCommaTokens(val: unknown): string[] {
+  return String(val ?? "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+export function isBroadWanDropRule(
+  r: Record<string, unknown>,
+  chain: "input" | "forward"
+): boolean {
+  if (String(r.chain ?? "") !== chain) return false;
+  const action = String(r.action ?? "");
+  if (action !== "drop" && action !== "reject") return false;
+
+  const connStates = parseCommaTokens(r["connection-state"]);
+  if (connStates.length > 0 && !connStates.includes("new")) return false;
+
+  const natState = String(r["connection-nat-state"] ?? "").trim().toLowerCase();
+  if (natState && !natState.startsWith("!")) return false;
+
+  if (String(r.protocol ?? "").trim()) return false;
+  if (String(r["src-port"] ?? "").trim() || String(r["dst-port"] ?? "").trim()) return false;
+
+  const srcAddr = String(r["src-address"] ?? "").trim();
+  if (srcAddr && srcAddr !== "0.0.0.0/0" && srcAddr !== "::/0" && !srcAddr.startsWith("!")) return false;
+  const dstAddr = String(r["dst-address"] ?? "").trim();
+  if (dstAddr && dstAddr !== "0.0.0.0/0" && dstAddr !== "::/0" && !dstAddr.startsWith("!")) return false;
+
+  const srcList = String(r["src-address-list"] ?? "").trim();
+  if (srcList && !srcList.startsWith("!")) return false;
+  const dstList = String(r["dst-address-list"] ?? "").trim();
+  if (dstList && !dstList.startsWith("!")) return false;
+
+  const inIfList = String(r["in-interface-list"] ?? "").trim().toLowerCase();
+  if (inIfList && inIfList !== "all" && !inIfList.startsWith("!") && !inIfList.includes("wan")) {
+    return false;
+  }
+  const inIf = String(r["in-interface"] ?? "").trim().toLowerCase();
+  if (!inIfList && inIf && (inIf === "lo" || inIf.startsWith("bridge") || inIf.startsWith("lan"))) {
+    return false;
+  }
+
+  if (chain === "forward") {
+    const outIfList = String(r["out-interface-list"] ?? "").trim().toLowerCase();
+    if (outIfList && outIfList.includes("wan") && !inIfList.includes("wan")) return false;
+  }
+
+  return true;
+}
+
+function isBroadWanInputAcceptRule(r: Record<string, unknown>): boolean {
+  if (String(r.chain ?? "") !== "input") return false;
+  if (String(r.action ?? "") !== "accept") return false;
+  const connStates = parseCommaTokens(r["connection-state"]);
+  if (connStates.length > 0 && !connStates.includes("new")) return false;
+  if (String(r.protocol ?? "").trim()) return false;
+  if (String(r["src-port"] ?? "").trim() || String(r["dst-port"] ?? "").trim()) return false;
+  if (String(r["src-address"] ?? "").trim() || String(r["dst-address"] ?? "").trim()) return false;
+  if (String(r["src-address-list"] ?? "").trim() || String(r["dst-address-list"] ?? "").trim()) return false;
+  const inIf = String(r["in-interface"] ?? "").trim().toLowerCase();
+  if (inIf && !inIf.startsWith("!") && !inIf.includes("wan")) return false;
+  const inIfList = String(r["in-interface-list"] ?? "").trim().toLowerCase();
+  if (inIfList && inIfList !== "all" && !inIfList.startsWith("!") && !inIfList.includes("wan")) {
+    return false;
+  }
+  return true;
+}
+
+function hasExplicitWanDnsDrop(activeFilter: Record<string, unknown>[]): boolean {
+  let dropsUdp53 = false;
+  let dropsTcp53 = false;
+  for (const r of activeFilter) {
+    if (String(r.chain ?? "") !== "input") continue;
+    const action = String(r.action ?? "");
+    if (action !== "drop" && action !== "reject") continue;
+    const connStates = parseCommaTokens(r["connection-state"]);
+    if (connStates.length > 0 && !connStates.includes("new")) continue;
+    const inIfList = String(r["in-interface-list"] ?? "").trim().toLowerCase();
+    if (inIfList && inIfList !== "all" && !inIfList.startsWith("!") && !inIfList.includes("wan")) continue;
+    if (String(r["src-address"] ?? "").trim() || String(r["src-address-list"] ?? "").trim()) continue;
+    const ports = parseCommaTokens(r["dst-port"]);
+    if (!ports.includes("53")) continue;
+    const proto = String(r.protocol ?? "").trim().toLowerCase();
+    if (!proto) {
+      dropsUdp53 = true;
+      dropsTcp53 = true;
+    } else if (proto === "udp") {
+      dropsUdp53 = true;
+    } else if (proto === "tcp") {
+      dropsTcp53 = true;
+    }
+  }
+  return dropsUdp53 && dropsTcp53;
+}
+
 async function querySafe(
   manager: RouterManager,
   routerId: string,
@@ -187,6 +283,14 @@ export async function runSecurityAudit(
         vrrp,
         connTrack,
         wgPeers,
+        users,
+        sshConfig,
+        btest,
+        smb,
+        snmpCfg,
+        snmpCommunities,
+        ipv6Addresses,
+        ipv6Filter,
       ] = await Promise.all([
         querySafe(manager, profile.id, "ip/service", ["name", "port", "address", "disabled"], proto),
         querySafe(manager, profile.id, "ip/service/webserver", undefined, proto),
@@ -194,7 +298,25 @@ export async function runSecurityAudit(
           manager,
           profile.id,
           "ip/firewall/filter",
-          ["chain", "action", "in-interface-list", "in-interface", "protocol", "dst-port", "disabled", "comment"],
+          [
+            "chain",
+            "action",
+            "in-interface-list",
+            "in-interface",
+            "out-interface-list",
+            "out-interface",
+            "protocol",
+            "src-port",
+            "dst-port",
+            "src-address",
+            "dst-address",
+            "src-address-list",
+            "dst-address-list",
+            "connection-state",
+            "connection-nat-state",
+            "disabled",
+            "comment",
+          ],
           proto
         ),
         querySafe(manager, profile.id, "ip/firewall/mangle", ["chain", "action", "disabled"], proto),
@@ -213,6 +335,36 @@ export async function runSecurityAudit(
         querySafe(manager, profile.id, "interface/vrrp", ["name", "sync-connection-tracking", "disabled"], proto),
         querySafe(manager, profile.id, "ip/firewall/connection/tracking", ["enabled"], proto),
         querySafe(manager, profile.id, "interface/wireguard/peers", ["name", "interface", "last-handshake", "disabled"], proto),
+        querySafe(manager, profile.id, "user", ["name", "group", "address", "disabled"], proto),
+        querySafe(manager, profile.id, "ip/ssh", ["strong-crypto", "always-allow-password-login", "forwarding-enabled"], proto),
+        querySafe(manager, profile.id, "tool/bandwidth-server", ["enabled", "authenticate"], proto),
+        querySafe(manager, profile.id, "ip/smb", ["enabled"], proto),
+        querySafe(manager, profile.id, "snmp", ["enabled"], proto),
+        querySafe(manager, profile.id, "snmp/community", ["name", "addresses", "write-access", "disabled"], proto),
+        querySafe(manager, profile.id, "ipv6/address", ["address", "global", "disabled"], proto),
+        querySafe(
+          manager,
+          profile.id,
+          "ipv6/firewall/filter",
+          [
+            "chain",
+            "action",
+            "in-interface-list",
+            "in-interface",
+            "out-interface-list",
+            "out-interface",
+            "protocol",
+            "src-port",
+            "dst-port",
+            "src-address",
+            "dst-address",
+            "src-address-list",
+            "dst-address-list",
+            "connection-state",
+            "disabled",
+          ],
+          proto
+        ),
       ]);
 
       const findings: AuditFinding[] = [];
@@ -266,18 +418,16 @@ export async function runSecurityAudit(
         });
       }
 
-      // 3. Firewall filter checks
+      // 3. Firewall filter checks (broad WAN drop + rule order)
       const activeFilter = (filterRules ?? []).filter((r) => !isTrue(r.disabled));
-      const hasInputDrop = activeFilter.some(
-        (r) =>
-          String(r.chain ?? "") === "input" &&
-          (String(r.action ?? "") === "drop" || String(r.action ?? "") === "reject")
-      );
-      const hasForwardDrop = activeFilter.some(
-        (r) =>
-          String(r.chain ?? "") === "forward" &&
-          (String(r.action ?? "") === "drop" || String(r.action ?? "") === "reject")
-      );
+      const inputRules = activeFilter.filter((r) => String(r.chain ?? "") === "input");
+      const firstBroadInputDropIdx = inputRules.findIndex((r) => isBroadWanDropRule(r, "input"));
+      const firstBroadInputAcceptIdx = inputRules.findIndex((r) => isBroadWanInputAcceptRule(r));
+      const hasInputDrop = firstBroadInputDropIdx >= 0;
+      const hasPrematureInputAccept =
+        firstBroadInputAcceptIdx >= 0 &&
+        (firstBroadInputDropIdx < 0 || firstBroadInputAcceptIdx < firstBroadInputDropIdx);
+      const hasForwardDrop = activeFilter.some((r) => isBroadWanDropRule(r, "forward"));
 
       if (filterRules && activeFilter.length === 0) {
         addFinding({
@@ -294,9 +444,20 @@ export async function runSecurityAudit(
             id: "firewall-no-input-drop",
             severity: "critical",
             category: "firewall",
-            title: "Missing drop/reject rule in 'input' chain",
-            detail: "No enabled drop/reject rule found in /ip/firewall/filter chain=input.",
+            title: "Missing catch-all WAN drop/reject rule in 'input' chain",
+            detail:
+              "No broad enabled drop/reject rule covering new WAN connections found in /ip/firewall/filter chain=input (narrow rules like connection-state=invalid do not block WAN traffic).",
             remediation: "Add a final 'chain=input in-interface-list=!LAN action=drop' (verify management access first with Safe Mode!).",
+          });
+        } else if (filterRules && hasPrematureInputAccept) {
+          addFinding({
+            id: "firewall-input-accept-before-drop",
+            severity: "critical",
+            category: "firewall",
+            title: "Unrestricted 'accept' rule precedes WAN drop rule in 'input' chain",
+            detail:
+              "An enabled broad 'chain=input action=accept' rule appears before the catch-all WAN drop rule, rendering subsequent drop rules ineffective.",
+            remediation: "Scope the accept rule (e.g. in-interface-list=LAN or connection-state=established,related,untracked) or move it below WAN drops.",
           });
         }
         if (filterRules && !hasForwardDrop) {
@@ -304,9 +465,38 @@ export async function runSecurityAudit(
             id: "firewall-no-forward-drop",
             severity: "high",
             category: "firewall",
-            title: "Missing drop/reject rule in 'forward' chain",
-            detail: "No enabled drop/reject rule found in /ip/firewall/filter chain=forward.",
+            title: "Missing catch-all WAN drop/reject rule in 'forward' chain",
+            detail: "No broad enabled WAN drop/reject rule found in /ip/firewall/filter chain=forward.",
             remediation: "Add 'chain=forward connection-state=new connection-nat-state=!dstnat in-interface-list=WAN action=drop'.",
+          });
+        }
+      }
+
+      // 3b. IPv6 firewall filter check when global IPv6 unicast is active
+      const hasGlobalIpv6 = (ipv6Addresses ?? []).some((a) => {
+        if (isTrue(a.disabled)) return false;
+        if (isTrue(a.global)) return true;
+        const addr = String(a.address ?? "").trim();
+        return /^[23][0-9a-f]{0,3}:/i.test(addr);
+      });
+      if (hasGlobalIpv6 && ipv6Filter !== null) {
+        const activeV6 = ipv6Filter.filter((r) => !isTrue(r.disabled));
+        const hasV6InputDrop = activeV6.some((r) => isBroadWanDropRule(r, "input"));
+        const hasV6ForwardDrop = activeV6.some((r) => isBroadWanDropRule(r, "forward"));
+        if (!hasV6InputDrop || !hasV6ForwardDrop) {
+          const missingChains = [
+            !hasV6InputDrop ? "input" : null,
+            !hasV6ForwardDrop ? "forward" : null,
+          ]
+            .filter(Boolean)
+            .join(", ");
+          addFinding({
+            id: "ipv6-firewall-missing-drop",
+            severity: "high",
+            category: "firewall",
+            title: `Global IPv6 enabled without broad drop rule in /ipv6/firewall/filter (${missingChains})`,
+            detail: `Router has active global IPv6 unicast address(es), but /ipv6/firewall/filter lacks a catch-all WAN drop rule in: ${missingChains}.`,
+            remediation: "Add stateful established,related,untracked + ICMPv6 accept rules and drop non-LAN input/forward traffic in /ipv6/firewall/filter.",
           });
         }
       }
@@ -342,14 +532,17 @@ export async function runSecurityAudit(
       // 5. DNS open resolver risk
       const dns0 = dns?.[0];
       if (dns0 && isTrue(dns0["allow-remote-requests"])) {
-        if (!hasInputDrop) {
+        const dnsWanProtected =
+          (hasInputDrop && !hasPrematureInputAccept) || hasExplicitWanDnsDrop(activeFilter);
+        if (!dnsWanProtected) {
           addFinding({
             id: "dns-open-resolver",
             severity: "critical",
             category: "dns",
             title: "Potential Open DNS Resolver on WAN",
-            detail: "allow-remote-requests=yes while firewall input chain has no drop rule.",
-            remediation: "Drop UDP/TCP port 53 from WAN in /ip/firewall/filter chain=input.",
+            detail:
+              "allow-remote-requests=yes while firewall input chain does not drop new WAN traffic to UDP/TCP port 53.",
+            remediation: "Drop UDP/TCP port 53 from WAN (or add 'chain=input in-interface-list=!LAN action=drop') in /ip/firewall/filter.",
           });
         } else {
           addFinding({
@@ -357,13 +550,99 @@ export async function runSecurityAudit(
             severity: "info",
             category: "dns",
             title: "DNS allow-remote-requests is enabled",
-            detail: "Ensure WAN input traffic to UDP/TCP 53 is dropped by firewall filter rules.",
+            detail: "Ensure WAN input traffic to UDP/TCP 53 remains dropped by firewall filter rules.",
             remediation: "Verify input chain drops non-LAN DNS queries.",
           });
         }
       }
 
-      // 6. L2 / Proxy / UPnP exposure
+      // 6. Users, SSH, Bandwidth-Test, SMB, SNMP, L2 / Proxy / UPnP exposure
+      for (const u of users ?? []) {
+        if (isTrue(u.disabled)) continue;
+        const uname = String(u.name ?? "").trim().toLowerCase();
+        const ugroup = String(u.group ?? "").trim().toLowerCase();
+        const uaddr = String(u.address ?? "").trim();
+        if (uname === "admin" && ugroup === "full" && !uaddr) {
+          addFinding({
+            id: "user-default-admin-unrestricted",
+            severity: "medium",
+            category: "users",
+            title: "Default 'admin' user is enabled with 'full' group and no IP restriction",
+            detail: "Active account 'admin' (group=full) is a primary target for automated credential stuffing.",
+            remediation: "Create a named admin user, restrict 'address=<mgmt-subnet>', and disable or remove 'admin'.",
+          });
+        }
+      }
+
+      const sshSvcEnabled = (services ?? []).some(
+        (s) => String(s.name ?? "").toLowerCase() === "ssh" && !isTrue(s.disabled)
+      );
+      if (sshSvcEnabled && sshConfig?.[0] && "strong-crypto" in sshConfig[0] && !isTrue(sshConfig[0]["strong-crypto"])) {
+        addFinding({
+          id: "ssh-weak-crypto",
+          severity: "low",
+          category: "services",
+          title: "SSH strong-crypto is disabled",
+          detail: "/ip/ssh has strong-crypto=no while SSH service is enabled.",
+          remediation: "/ip/ssh/set strong-crypto=yes",
+        });
+      }
+
+      if (btest?.[0] && isTrue(btest[0].enabled)) {
+        const noAuth = "authenticate" in btest[0] && !isTrue(btest[0].authenticate);
+        addFinding({
+          id: noAuth ? "service-btest-unauthenticated" : "service-btest-enabled",
+          severity: noAuth ? "high" : "medium",
+          category: "hardening",
+          title: noAuth
+            ? "Bandwidth-Test server enabled WITHOUT authentication"
+            : "Bandwidth-Test server is enabled",
+          detail: noAuth
+            ? "/tool/bandwidth-server has enabled=yes and authenticate=no (allows unauthenticated traffic amplification/CPU exhaustion)."
+            : "/tool/bandwidth-server is enabled (port 2000).",
+          remediation: "/tool/bandwidth-server/set enabled=no authenticate=yes",
+        });
+      }
+
+      if (smb?.[0] && isTrue(smb[0].enabled)) {
+        addFinding({
+          id: "service-smb-enabled",
+          severity: "medium",
+          category: "hardening",
+          title: "RouterOS SMB file sharing is enabled",
+          detail: "/ip/smb has enabled=yes.",
+          remediation: "/ip/smb/set enabled=no (unless explicitly required on isolated LAN)",
+        });
+      }
+
+      if (snmpCfg?.[0] && isTrue(snmpCfg[0].enabled)) {
+        const activeComm = (snmpCommunities ?? []).filter((c) => !isTrue(c.disabled));
+        if (activeComm.some((c) => isTrue(c["write-access"]))) {
+          addFinding({
+            id: "snmp-write-enabled",
+            severity: "high",
+            category: "services",
+            title: "SNMP community has write-access enabled",
+            detail: "SNMP write-access=yes allows remote configuration changes over SNMP.",
+            remediation: "/snmp/community/set [find write-access=yes] write-access=no",
+          });
+        }
+        const openPublic = activeComm.some((c) => {
+          if (String(c.name ?? "") !== "public") return false;
+          const addrs = String(c.addresses ?? "").trim();
+          return !addrs || addrs === "0.0.0.0/0" || addrs === "::/0";
+        });
+        if (openPublic) {
+          addFinding({
+            id: "snmp-default-public",
+            severity: "medium",
+            category: "services",
+            title: "SNMP enabled with unrestricted default 'public' community",
+            detail: "Community 'public' has no source subnet restriction ('addresses' is empty or 0.0.0.0/0).",
+            remediation: "Rename 'public' community or restrict '/snmp/community/set public addresses=<nms-ip>/32' (prefer SNMPv3).",
+          });
+        }
+      }
       if (macServer?.[0] && String(macServer[0]["allowed-interface-list"] ?? "").toLowerCase() === "all") {
         addFinding({
           id: "l2-mac-server-all",

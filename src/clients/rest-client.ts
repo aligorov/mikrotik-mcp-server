@@ -142,6 +142,9 @@ export class RouterOsRestClient {
     this.client = axios.create({
       baseURL: this.baseUrl,
       timeout: rest.timeoutMs,
+      maxRedirects: 0,
+      maxContentLength: 64 * 1024 * 1024,
+      maxBodyLength: 16 * 1024 * 1024,
       auth: {
         username: profile.username,
         password: profile.password,

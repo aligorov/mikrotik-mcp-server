@@ -9,4 +9,5 @@ routers.yaml
 routers.yml
 routers.json
 *.log
+.mikrotik-snapshots
 .DS_Store

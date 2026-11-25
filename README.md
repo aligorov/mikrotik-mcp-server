@@ -82,14 +82,23 @@ Copy `.env.example` to `.env` (or pass environment variables / CLI flags):
 
 - `--http` / `MCP_TRANSPORT=http` (default), `--host` (`MCP_HOST=127.0.0.1`), `--port` (`MCP_PORT=3000`), `--path` (`MCP_PATH=/mcp`), `--config` (`MIKROTIK_CONFIG_PATH`)
 - `--stdio` / `MCP_TRANSPORT=stdio` for local stdio MCP hosts
-- **HTTP Security**:
-  - `MCP_BEARER_TOKEN` or comma-separated `MCP_BEARER_TOKENS` (required in HTTP mode unless `MCP_ALLOW_INSECURE_NO_AUTH=true`)
+- **HTTP Security & Role-Based Access Control**:
+  - `MCP_BEARER_TOKEN` or comma-separated `MCP_BEARER_TOKENS` (`mikrotik:admin` scope; required in HTTP mode unless `MCP_READONLY_TOKENS` is set or `MCP_ALLOW_INSECURE_NO_AUTH=true`)
+  - `MCP_READONLY_TOKENS` (comma-separated `mikrotik:read` tokens that block all mutating tools, active discovery probes, Dashboard mutations, and sensitive secret/file reads)
+  - `MCP_READONLY_MODE=true` / `--read-only` (global read-only lock across all HTTP and stdio sessions)
+  - `MCP_DENY_POWER_ACTIONS=true` / `--deny-power` (blocks router `reboot`, `shutdown`, and `reset-configuration` across all tools, scripts, and schedulers)
   - `MCP_ALLOWED_HOSTS` (comma-separated, portless hostnames/IPs, subdomain wildcards like `*.routingthecloud.com`, or `*` when Bearer auth is enabled). Loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) are always permitted for healthchecks/local clients; binding `0.0.0.0`/`::` does **not** disable validation. In Docker with Bearer auth, unset `MCP_ALLOWED_HOSTS` defaults to loopback + container interface IPs + `*.routingthecloud.com`.
   - `MCP_ALLOWED_ORIGINS` (allowed browser `Origin` headers)
-  - `MCP_DASHBOARD_ALLOWED_IPS` (comma-separated client IP addresses or CIDR subnets, e.g. `192.168.200.0/24,10.0.0.5`, restricting access to `/dashboard` and `/api/dashboard/*`; loopback is always permitted)
+  - `MCP_DASHBOARD_ALLOWED_IPS` (comma-separated client IP addresses or CIDR subnets, e.g. `192.168.200.0/24,10.0.0.5`, restricting access to `/dashboard` and `/api/dashboard/*`; direct loopback sockets are always permitted)
   - `MCP_ALLOWED_CLIENT_IPS` (comma-separated client IP addresses or CIDR subnets restricting access to the entire MCP gateway; `/healthz` remains accessible for healthchecks)
-  - `MCP_SESSION_MODE=stateful|stateless`, `MCP_JSON_RESPONSE=true|false`. Stateful sessions belong to their initializing token; stateless mode admits at most 100 active requests (excess requests receive HTTP 503). All configured tokens still have the same router-admin privileges.
+  - `MCP_TRUSTED_PROXIES` (comma-separated reverse proxy IPs/CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP`; empty by default so untrusted clients cannot spoof forwarded headers)
+  - `MCP_DASHBOARD_ENABLED=true|false` (`--no-dashboard` disables `/dashboard`)
+  - `MCP_SESSION_MODE=stateful|stateless`, `MCP_JSON_RESPONSE=true|false`. Stateful sessions belong to their initializing token and preserve its `admin` or `readonly` role; stateless mode admits at most 100 active requests (excess requests receive HTTP 503).
   - The gateway serves plain HTTP: use an HTTPS reverse proxy for remote connections; Bearer authentication alone does not encrypt traffic.
+- **Snapshots & Proactive Fleet Health Watcher**:
+  - `MCP_SNAPSHOT_DIR` / `--snapshot-dir` (default `/app/data/snapshots` in container, `./.mikrotik-snapshots` locally)
+  - `MCP_WATCH_ENABLED=true` / `--watch`, `MCP_WATCH_INTERVAL_SEC=60` / `--watch-interval`
+  - `MCP_ALERT_WEBHOOK_URL` and `MCP_ALERT_WEBHOOK_SECRET` (optional signed incident webhook; blocks cloud metadata/loopback targets unless `MCP_ALLOW_PRIVATE_WEBHOOKS=true`)
 - **MCP Audit Logging** (enabled by default in the container image):
   - `MCP_AUDIT_LOG_PATH` (default `/app/data/mcp-audit.jsonl` in container): rotated structured JSONL audit trail with redacted credentials
   - `MIKROTIK_ROUTER_AUDIT_LOG=true`: idempotently provisions a dedicated `mcpdisk` target (`/system/logging/action` on mounted non-NAND disk when present, e.g. `file--volume/mcpaudit`) and `[MCP-LOG]` rules (`/system/logging` capturing config changes by the MCP user, warnings, and errors while excluding `!account` login noise)
@@ -212,13 +221,13 @@ Mounted directly on the HTTP gateway when running in HTTP transport mode (`http:
 - Proactive incident triage center with manual sweep trigger.
 - Live MCP audit log trail viewer.
 
-### 6 MCP Resources
+### 8 MCP Resources & Resource Templates
 - `mikrotik://routers` — sanitized configured router profiles
-- `mikrotik://audit/log` — queryable MCP gateway audit log stream
+- `mikrotik://audit/recent` — recent redacted MCP gateway audit trail
 - `mikrotik://fleet/incidents` — current active and resolved fleet incidents
 - `mikrotik://router/{routerId}/health` — live health status resource template per router
 - `mikrotik://router/{routerId}/snapshots` — snapshot inventory resource template per router
-- `mikrotik://docs/ros7-api-reference`, `mikrotik://docs/ros7-scripting-guide`, `mikrotik://docs/ros7-vrrp-ha-guide`, `mikrotik://docs/wireguard-hub-spoke-guide`, `mikrotik://docs/l3hw-fasttrack-guide`, `mikrotik://docs/bgp-bfd-best-practices`
+- `mikrotik://docs/ros7-api-reference`, `mikrotik://docs/ros7-scripting-guide`, `mikrotik://docs/ros7-vrrp-ha-guide`
 
 ### 7 MCP Prompts
 - `audit-fleet-security` — run comprehensive security posture review across all fleet routers

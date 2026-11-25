@@ -15,27 +15,42 @@ Usage:
   mikrotik-mcp-gateway [options]
 
 Transports:
-  --stdio                 Run in stdio mode (default, for Claude Desktop, Cursor, Codex)
-  --http                  Run in Streamable HTTP mode (for remote MCP hosts / Docker)
+  --stdio                           Run in stdio mode (default, for Claude Desktop, Cursor, Codex)
+  --http                            Run in Streamable HTTP mode (for remote MCP hosts / Docker)
 
-HTTP options:
-  --host <ip>             Bind host (default: 127.0.0.1)
-  --port <port>           Listen port (default: 3000)
-  --path <path>           MCP endpoint path (default: /mcp)
+HTTP & Security options:
+  --host <ip>                       Bind host (default: 127.0.0.1)
+  --port <port>                     Listen port (default: 3000)
+  --path <path>                     MCP endpoint path (default: /mcp)
+  --read-only                       Enforce read-only mode across all sessions
+  --dashboard-allowed-ips <cidrs>   Comma-separated IP/CIDR allowlist for /dashboard
+  --allowed-client-ips <cidrs>      Comma-separated IP/CIDR allowlist for gateway
+  --trusted-proxies <cidrs>         Trusted reverse-proxy IP/CIDRs allowed to supply X-Forwarded-For
 
-Router options:
-  --config <path>         Path to routers YAML configuration file
+Router & Storage options:
+  --config <path>                   Path to routers YAML/JSON configuration file
+  --audit-log <path>                Path to JSONL MCP audit log
+  --snapshot-dir <path>             Directory for local .rsc configuration snapshots
 
 Environment variables:
-  MIKROTIK_HOST           Router IP or hostname (e.g. 192.168.88.1)
-  MIKROTIK_USERNAME       API username (default: admin)
-  MIKROTIK_PASSWORD       API password
-  MCP_TRANSPORT           "stdio" or "http" (default: stdio)
-  MCP_BEARER_TOKEN        Required in HTTP mode (unless MCP_ALLOW_INSECURE_NO_AUTH=true)
+  MIKROTIK_HOST                     Router IP/host or comma-separated list (e.g. 192.168.88.1)
+  MIKROTIK_USERNAME                 API username (default: admin)
+  MIKROTIK_PASSWORD                 API password
+  MCP_TRANSPORT                     "stdio" or "http" (default: stdio)
+  MCP_BEARER_TOKEN                  Admin Bearer token(s) (or MCP_BEARER_TOKENS / MCP_READONLY_TOKENS)
+  MCP_READONLY_MODE                 Set "true" to block all mutating operations
+  MCP_DENY_POWER_ACTIONS            Set "true" to block reboot/shutdown/reset-configuration
+  MCP_SNAPSHOT_DIR                  Local snapshot directory (default: ./.mikrotik-snapshots)
+  MCP_WATCH_ENABLED                 Set "true" to enable background FleetWatcher sweeps
+  MCP_WATCH_INTERVAL_SEC            Background watcher interval in seconds (default: 60)
+  MCP_ALERT_WEBHOOK_URL             Optional HTTP(S) webhook URL for incident alerts
+  MCP_DASHBOARD_ALLOWED_IPS         IP/CIDR allowlist for Web Dashboard
+  MCP_ALLOWED_CLIENT_IPS            IP/CIDR allowlist for entire HTTP gateway
+  MCP_TRUSTED_PROXIES               Trusted reverse-proxy IP/CIDRs for X-Forwarded-For
 
 Info:
-  -h, --help              Show this help message
-  -v, --version           Show version
+  -h, --help                        Show this help message
+  -v, --version                     Show version
 `);
     process.exit(0);
   }
@@ -51,6 +66,13 @@ Info:
     auditLogPath: runtime.auditLogPath,
     routerAuditLog: Boolean(runtime.routerAuditLog),
     routerLogMarkers: Boolean(runtime.routerLogMarkers),
+    snapshotDir: runtime.snapshotDir,
+    watcher: {
+      enabled: Boolean(runtime.watchEnabled),
+      intervalSec: runtime.watchIntervalSec,
+      webhookUrl: runtime.alertWebhookUrl,
+      webhookSecret: runtime.alertWebhookSecret,
+    },
   });
   manager.warmAuditLogging();
 
@@ -89,9 +111,11 @@ Info:
   const addr = gateway.server.address();
   const actualPort =
     addr && typeof addr === "object" ? addr.port : runtime.httpPort;
+  const authActive =
+    runtime.bearerTokens.length > 0 || (runtime.readOnlyTokens ?? []).length > 0;
   console.error(
     `[mikrotik-mcp-gateway] Streamable HTTP gateway listening on http://${runtime.httpHost}:${actualPort}${runtime.httpPath} ` +
-      `(auth=${runtime.bearerTokens.length > 0 ? "bearer" : "DISABLED"}, routers=${registry.list().length})`
+      `(auth=${authActive ? "bearer" : "DISABLED"}, routers=${registry.list().length})`
   );
 
   const shutdown = async (exitCode = 0) => {

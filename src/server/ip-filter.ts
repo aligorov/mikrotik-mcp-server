@@ -6,17 +6,40 @@ export interface ParsedIp {
   value: bigint;
 }
 
+function escapeHtml(raw: string): string {
+  return raw.replace(
+    /[&<>"']/g,
+    (ch) =>
+      ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+      })[ch] ?? ch
+  );
+}
+
+function stripIpv4MappedPrefix(rawIp: string): string {
+  const trimmed = rawIp.trim();
+  return /^::ffff:/i.test(trimmed) ? trimmed.slice(7) : trimmed;
+}
+
+export function isLoopbackIp(rawIp: string): boolean {
+  const norm = stripIpv4MappedPrefix(rawIp).toLowerCase();
+  return norm === "127.0.0.1" || norm === "::1" || norm === "localhost";
+}
+
 export function parseIp(rawIp: string): ParsedIp | null {
-  let ip = rawIp.trim();
-  if (ip.startsWith("::ffff:")) {
-    ip = ip.slice(7);
-  }
+  const ip = stripIpv4MappedPrefix(rawIp);
   if (net.isIPv4(ip)) {
     const parts = ip.split(".").map(Number);
     if (parts.length !== 4 || parts.some((p) => isNaN(p) || p < 0 || p > 255)) {
       return null;
     }
-    const n = BigInt(((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0);
+    const n = BigInt(
+      ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0
+    );
     return { version: 4, value: n };
   }
   if (net.isIPv6(ip)) {
@@ -43,9 +66,16 @@ export function parseIp(rawIp: string): ParsedIp | null {
 export function matchCidr(clientIp: string, rule: string): boolean {
   const trimmedRule = rule.trim();
   if (!trimmedRule) return false;
+  if (trimmedRule === "*") return parseIp(clientIp) !== null;
   const slashIdx = trimmedRule.indexOf("/");
-  const subnet = slashIdx !== -1 ? trimmedRule.slice(0, slashIdx).trim() : trimmedRule;
-  const maskStr = slashIdx !== -1 ? trimmedRule.slice(slashIdx + 1).trim() : undefined;
+  const subnet =
+    slashIdx !== -1 ? trimmedRule.slice(0, slashIdx).trim() : trimmedRule;
+  const maskStr =
+    slashIdx !== -1 ? trimmedRule.slice(slashIdx + 1).trim() : undefined;
+
+  if (maskStr !== undefined && !/^\d{1,3}$/.test(maskStr)) {
+    return false;
+  }
 
   const client = parseIp(clientIp);
   const target = parseIp(subnet);
@@ -53,44 +83,86 @@ export function matchCidr(clientIp: string, rule: string): boolean {
     return false;
   }
   const maxBits = client.version === 4 ? 32 : 128;
-  const bits = maskStr !== undefined ? parseInt(maskStr, 10) : maxBits;
-  if (isNaN(bits) || bits < 0 || bits > maxBits) {
+  const bits = maskStr !== undefined ? Number.parseInt(maskStr, 10) : maxBits;
+  if (!Number.isInteger(bits) || bits < 0 || bits > maxBits) {
     return false;
   }
   if (bits === 0) return true;
   const shift = BigInt(maxBits - bits);
-  return (client.value >> shift) === (target.value >> shift);
+  return client.value >> shift === target.value >> shift;
 }
 
-export function extractClientIp(req: Request): string {
+function isTrustedProxyIp(ip: string, trustedProxies: string[]): boolean {
+  if (trustedProxies.length === 0) return false;
+  return trustedProxies.some((rule) => matchCidr(ip, rule));
+}
+
+export interface ExtractedClientIp {
+  ip: string;
+  fromForwardedHeader: boolean;
+}
+
+/**
+ * Extract effective client IP safely:
+ * - By default (`trustedProxies` empty), NEVER trust `X-Forwarded-For` or `X-Real-IP`.
+ * - When `req.socket.remoteAddress` matches `trustedProxies`, traverse `X-Forwarded-For`
+ *   from right to left and return the rightmost hop not in `trustedProxies`.
+ */
+export function extractClientIpDetails(
+  req: Request,
+  trustedProxies: string[] = []
+): ExtractedClientIp {
+  const sockRaw = req.socket?.remoteAddress;
+  const socketIp = sockRaw ? stripIpv4MappedPrefix(sockRaw) : "127.0.0.1";
+
+  if (!isTrustedProxyIp(socketIp, trustedProxies)) {
+    return { ip: socketIp, fromForwardedHeader: false };
+  }
+
   const forwarded = req.headers["x-forwarded-for"];
-  if (typeof forwarded === "string" && forwarded.trim()) {
-    const first = forwarded.split(",")[0].trim();
-    if (first) {
-      return first.startsWith("::ffff:") ? first.slice(7) : first;
+  const rawForwarded = Array.isArray(forwarded)
+    ? forwarded.join(",")
+    : forwarded;
+  if (typeof rawForwarded === "string" && rawForwarded.trim()) {
+    const hops = rawForwarded
+      .split(",")
+      .map((h) => stripIpv4MappedPrefix(h))
+      .filter((h) => h.length > 0);
+    if (hops.length > 0) {
+      for (let i = hops.length - 1; i >= 0; i--) {
+        if (!isTrustedProxyIp(hops[i], trustedProxies)) {
+          return { ip: hops[i], fromForwardedHeader: true };
+        }
+      }
+      return { ip: hops[0], fromForwardedHeader: true };
     }
   }
+
   const realIp = req.headers["x-real-ip"];
   if (typeof realIp === "string" && realIp.trim()) {
-    const ip = realIp.trim();
-    return ip.startsWith("::ffff:") ? ip.slice(7) : ip;
+    return {
+      ip: stripIpv4MappedPrefix(realIp),
+      fromForwardedHeader: true,
+    };
   }
-  const sock = req.socket?.remoteAddress;
-  if (sock) {
-    return sock.startsWith("::ffff:") ? sock.slice(7) : sock;
-  }
-  return "127.0.0.1";
+
+  return { ip: socketIp, fromForwardedHeader: false };
 }
 
-export function isIpAllowed(clientIp: string, allowedRules: string[]): boolean {
+export function extractClientIp(
+  req: Request,
+  trustedProxies: string[] = []
+): string {
+  return extractClientIpDetails(req, trustedProxies).ip;
+}
+
+export function isIpAllowed(
+  clientIp: string,
+  allowedRules: string[],
+  options?: { allowDirectLoopback?: boolean }
+): boolean {
   if (allowedRules.length === 0) return true;
-  // Always permit loopback addresses
-  if (
-    clientIp === "127.0.0.1" ||
-    clientIp === "::1" ||
-    clientIp === "localhost" ||
-    clientIp === "::ffff:127.0.0.1"
-  ) {
+  if (options?.allowDirectLoopback !== false && isLoopbackIp(clientIp)) {
     return true;
   }
   return allowedRules.some((rule) => matchCidr(clientIp, rule));
@@ -98,7 +170,11 @@ export function isIpAllowed(clientIp: string, allowedRules: string[]): boolean {
 
 export function createIpWhitelistMiddleware(
   allowedRules: string[],
-  options?: { contextName?: string; envVarName?: string }
+  options?: {
+    contextName?: string;
+    envVarName?: string;
+    trustedProxies?: string[];
+  }
 ): RequestHandler {
   if (allowedRules.length === 0) {
     return (_req: Request, _res: Response, next: NextFunction) => next();
@@ -106,10 +182,19 @@ export function createIpWhitelistMiddleware(
 
   const context = options?.contextName ?? "Dashboard";
   const envVar = options?.envVarName ?? "MCP_DASHBOARD_ALLOWED_IPS";
+  const trustedProxies = options?.trustedProxies ?? [];
 
   return (req: Request, res: Response, next: NextFunction) => {
-    const clientIp = extractClientIp(req);
-    if (isIpAllowed(clientIp, allowedRules)) {
+    const { ip: clientIp, fromForwardedHeader } = extractClientIpDetails(
+      req,
+      trustedProxies
+    );
+    if (
+      isIpAllowed(clientIp, allowedRules, {
+        // Only direct socket loopback is unconditionally permitted; forwarded IPs must match allowedRules.
+        allowDirectLoopback: !fromForwardedHeader,
+      })
+    ) {
       next();
       return;
     }
@@ -128,12 +213,23 @@ export function createIpWhitelistMiddleware(
       return;
     }
 
-    res.status(403).setHeader("Content-Type", "text/html; charset=utf-8").send(`<!DOCTYPE html>
+    const safeClientIp = escapeHtml(clientIp.slice(0, 128));
+    const safeContext = escapeHtml(context);
+    const safeEnvVar = escapeHtml(envVar);
+
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'none'; style-src 'unsafe-inline'"
+    );
+    res.status(403).send(`<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>403 Forbidden — ${context}</title>
+<title>403 Forbidden — ${safeContext}</title>
 <style>
   :root { --bg: #0b1020; --panel: #121a30; --border: #263458; --text: #e6edf7; --muted: #93a4c4; --crit: #ef4444; --mono: ui-monospace, Menlo, monospace; }
   body { margin: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 20px; box-sizing: border-box; }
@@ -147,9 +243,9 @@ export function createIpWhitelistMiddleware(
 <body>
 <div class="box">
   <h1>403 Forbidden</h1>
-  <p>Access to the MikroTik MCP ${context} is restricted by an IP whitelist.</p>
-  <p>Your client IP address <code>${clientIp}</code> is not in the allowed list.</p>
-  <p>To grant access, add this IP or subnet (CIDR) to <code>${envVar}</code> in the container environment.</p>
+  <p>Access to the MikroTik MCP ${safeContext} is restricted by an IP whitelist.</p>
+  <p>Your client IP address <code>${safeClientIp}</code> is not in the allowed list.</p>
+  <p>To grant access, add this IP or subnet (CIDR) to <code>${safeEnvVar}</code> in the container environment.</p>
   <div class="badge">IP Whitelist Enforced</div>
 </div>
 </body>

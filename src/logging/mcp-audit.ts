@@ -15,9 +15,9 @@ const MAX_OBJECT_KEYS = 25;
 const MAX_DEPTH = 4;
 
 const SENSITIVE_KEY_RE =
-  /password|secret|private[-_]?key|preshared[-_]?key|passphrase|token|api[-_]?key|credential|auth|sensitive/i;
+  /password|secret|private[-_]?key|pre[-_]?shared[-_]?key|passphrase|token|api[-_]?key|md5[-_]?key|psk|credential|auth|sensitive|community|webhook[-_]?url|(?:^|[-_])pin(?:$|[-_])/i;
 const OPAQUE_KEY_RE =
-  /^(?:script|per[-_]?router[-_]?scripts|source|input|contents?|on[-_]?event|(?:up|down|test)[-_]script|file[-_]contents?|script[-_]source)$/i;
+  /^(?:script|per[-_]?router[-_]?scripts|per[-_]?router[-_]?vars|source|input|contents?|on[-_]?event|(?:up|down|test)[-_]script|file[-_]contents?|script[-_]source)$/i;
 
 /**
  * Best-effort detection, not a RouterOS/URL/JSON parser. Once a protected
@@ -236,14 +236,31 @@ export function classifyToolExecution(
   }
 
   if (toolName === "mikrotik_discover_routers") {
-    const mutating = Boolean(args.auto_register);
+    const mutating = Boolean(args.auto_register) || Boolean(args.probe);
     const isFleetCall = Boolean(args.all_routers);
     return {
       routerId: isFleetCall ? "fleet" : routerId,
       multiRouter: isFleetCall || undefined,
-      action: mutating ? "discover_register" : "discover",
-      target: args.probe ? "probe" : "passive",
+      action: args.auto_register
+        ? "discover_register"
+        : args.probe
+          ? "discover_probe"
+          : "discover",
+      target: args.probe || args.auto_register ? "probe" : "passive",
       mutating,
+      skipRouterProvisioning: true,
+      skipRouterMarker: true,
+      skipRouterLock: true,
+    };
+  }
+
+  if (toolName === "mikrotik_fleet_updates") {
+    const checkOnline = Boolean(args.check_online);
+    return {
+      routerId: "fleet",
+      multiRouter: true,
+      action: checkOnline ? "fleet_updates:check_online" : "fleet_updates",
+      mutating: checkOnline,
       skipRouterProvisioning: true,
       skipRouterMarker: true,
       skipRouterLock: true,
@@ -281,6 +298,7 @@ export function classifyToolExecution(
   if (toolName === "mikrotik_fleet_incidents") {
     const action = String(args.action ?? "list");
     const mutating = new Set([
+      "check_now",
       "acknowledge",
       "resolve",
       "clear",
@@ -318,14 +336,12 @@ export function classifyToolExecution(
     toolName === "mikrotik_torch" ||
     toolName === "mikrotik_security_audit" ||
     toolName === "mikrotik_fleet_diff" ||
-    toolName === "mikrotik_fleet_updates" ||
     toolName === "mikrotik_topology_map"
   ) {
     const isFleetCall =
       toolName === "mikrotik_fleet_overview" ||
       toolName === "mikrotik_compare_routers" ||
       toolName === "mikrotik_fleet_diff" ||
-      toolName === "mikrotik_fleet_updates" ||
       toolName === "mikrotik_topology_map" ||
       (toolName === "mikrotik_analyze_logs" && Boolean(args.all_routers)) ||
       ((toolName === "mikrotik_test_connection" ||
@@ -375,10 +391,8 @@ export function classifyToolExecution(
     const action = String(args.action ?? "unknown");
     const readOnlyActions = new Set([
       "list_files",
-      "read_file",
       "list_scripts",
       "list_scheduler",
-      "check_updates",
     ]);
     const mutating = !readOnlyActions.has(action);
     return {
@@ -388,7 +402,10 @@ export function classifyToolExecution(
       mutating,
       skipRouterProvisioning: false,
       skipRouterMarker:
-        !mutating || action === "reboot" || action === "shutdown",
+        !mutating ||
+        action === "reboot" ||
+        action === "shutdown" ||
+        action === "read_file",
     };
   }
 
@@ -419,6 +436,7 @@ export function classifyToolExecution(
       "netwatch_enable",
       "netwatch_disable",
       "poe_set",
+      "cable_test",
     ]).has(tool);
     return {
       routerId,
@@ -435,9 +453,17 @@ export function classifyToolExecution(
     const cleanPath = String(args.path ?? "")
       .trim()
       .replace(/^\/+|\/+$/g, "");
+    const bodyObj =
+      args.body && typeof args.body === "object" && !Array.isArray(args.body)
+        ? (args.body as Record<string, unknown>)
+        : undefined;
+    const writesFile = bodyObj
+      ? Object.keys(bodyObj).some((k) => /^[?=]*(?:file|append)$/i.test(k.trim()))
+      : false;
     const isReadOnly =
       method === "GET" ||
       (method === "POST" &&
+        !writesFile &&
         (cleanPath === "print" ||
           cleanPath.endsWith("/print") ||
           cleanPath === "console/inspect"));
@@ -455,12 +481,24 @@ export function classifyToolExecution(
     const cleanCmd = String(args.command ?? "")
       .trim()
       .replace(/^\/+|\/+$/g, "");
+    const paramsObj =
+      args.params && typeof args.params === "object" && !Array.isArray(args.params)
+        ? (args.params as Record<string, unknown>)
+        : undefined;
+    const writesViaParams = paramsObj
+      ? Object.keys(paramsObj).some((k) => /^[?=]*(?:file|append)$/i.test(k.trim()))
+      : false;
+    const writesViaQueries = Array.isArray(args.queries)
+      ? args.queries.some((q) => /^[?=]*(?:file|append)=/i.test(String(q).trim()))
+      : false;
     const isReadOnly =
-      cleanCmd === "print" ||
-      cleanCmd.endsWith("/print") ||
-      cleanCmd === "listen" ||
-      cleanCmd.endsWith("/listen") ||
-      cleanCmd === "console/inspect";
+      !writesViaParams &&
+      !writesViaQueries &&
+      (cleanCmd === "print" ||
+        cleanCmd.endsWith("/print") ||
+        cleanCmd === "listen" ||
+        cleanCmd.endsWith("/listen") ||
+        cleanCmd === "console/inspect");
     return {
       routerId,
       action: cleanCmd,
@@ -507,10 +545,11 @@ export function classifyToolExecution(
   };
 }
 
-const POWER_CMD_RE = /(?:^|\/|\s)system(?:\/|\s+)(?:reboot|shutdown)\b/i;
+export const POWER_CMD_RE =
+  /(?:^|[/\s;{":])sys(?:tem)?(?:\/|\s+)(?:reb(?:oot)?|shut(?:down)?|reset-configuration)\b/i;
 
 /**
- * Detect router reboot/shutdown attempts for `MCP_DENY_POWER_ACTIONS=true`.
+ * Detect router reboot/shutdown/reset-configuration attempts for `MCP_DENY_POWER_ACTIONS=true`.
  */
 export function isPowerActionInvocation(
   toolName: string,
@@ -519,13 +558,27 @@ export function isPowerActionInvocation(
   const args = rawArgs ?? {};
   if (toolName === "mikrotik_manage_files_and_backups") {
     const action = String(args.action ?? "").toLowerCase();
-    return action === "reboot" || action === "shutdown";
+    if (action === "reboot" || action === "shutdown") return true;
+    if (action === "upsert_script" || action === "upsert_scheduler") {
+      if (POWER_CMD_RE.test(String(args.contents ?? ""))) return true;
+      if (args.params && POWER_CMD_RE.test(JSON.stringify(args.params))) {
+        return true;
+      }
+    }
+    return false;
   }
   if (toolName === "mikrotik_rest_request") {
-    return POWER_CMD_RE.test(String(args.path ?? ""));
+    if (POWER_CMD_RE.test(String(args.path ?? ""))) return true;
+    if (args.body && POWER_CMD_RE.test(JSON.stringify(args.body))) return true;
+    return false;
   }
   if (toolName === "mikrotik_api_command") {
-    return POWER_CMD_RE.test(String(args.command ?? ""));
+    if (POWER_CMD_RE.test(String(args.command ?? ""))) return true;
+    if (args.params && POWER_CMD_RE.test(JSON.stringify(args.params))) return true;
+    if (Array.isArray(args.queries) && POWER_CMD_RE.test(args.queries.join(" "))) {
+      return true;
+    }
+    return false;
   }
   if (toolName === "mikrotik_execute_script") {
     return POWER_CMD_RE.test(String(args.script ?? ""));
@@ -538,6 +591,9 @@ export function isPowerActionInvocation(
       for (const s of Object.values(perRouter as Record<string, unknown>)) {
         if (POWER_CMD_RE.test(String(s ?? ""))) return true;
       }
+    }
+    if (args.per_router_vars && POWER_CMD_RE.test(JSON.stringify(args.per_router_vars))) {
+      return true;
     }
   }
   return false;

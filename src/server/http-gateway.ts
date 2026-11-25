@@ -243,9 +243,10 @@ export async function startHttpGateway(
 
   if ((runtime.allowedClientIps ?? []).length > 0) {
     app.use(
-      createIpWhitelistMiddleware(runtime.allowedClientIps, {
+      createIpWhitelistMiddleware(runtime.allowedClientIps ?? [], {
         contextName: "MCP Gateway",
         envVarName: "MCP_ALLOWED_CLIENT_IPS",
+        trustedProxies: runtime.trustedProxies ?? [],
       })
     );
   }
@@ -566,7 +567,8 @@ export async function startHttpGateway(
       manager,
       authMiddlewares,
       runtime.readOnlyMode ?? false,
-      runtime.dashboardAllowedIps ?? []
+      runtime.dashboardAllowedIps ?? [],
+      runtime.trustedProxies ?? []
     );
   }
 

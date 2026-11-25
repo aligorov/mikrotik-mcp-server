@@ -353,10 +353,10 @@ describe("MCP Audit Logging & RouterOS Logging Provisioning", () => {
       for (const nextUsername of ["mcp.new+2", "mcp.final.3"]) {
         registry.upsert({ ...registry.resolve("r1"), username: nextUsername });
         logger.invalidateRouter("r1");
-        const before = updates.length;
+        const prevLen: number = updates.length;
         await logger.ensureRouterAuditLogging(manager, "r1");
-        assert.equal(updates.length, before + 3);
-        assert.deepEqual(updates.slice(before).map((change) => change.id), ["*R0", "*R1", "*R2"]);
+        assert.equal(updates.length, prevLen + 3);
+        assert.deepEqual(updates.slice(prevLen).map((change) => change.id), ["*R0", "*R1", "*R2"]);
         buildRouterMcpLoggingRules(nextUsername).forEach((desired, i) => {
           assert.equal(rules[i].regex, desired.regex);
           assert.equal(rules[i].comment, desired.comment);
@@ -365,21 +365,21 @@ describe("MCP Audit Logging & RouterOS Logging Provisioning", () => {
         await logger.ensureRouterAuditLogging(manager, "r1");
         logger.invalidateRouter("r1");
         await logger.ensureRouterAuditLogging(manager, "r1");
-        assert.equal(updates.length, before + 3, "rechecking repaired rules is idempotent");
+        assert.equal(updates.length, prevLen + 3, "rechecking repaired rules is idempotent");
       }
       for (const disabled of [true, "true", "yes"]) {
         rules[0].disabled = disabled;
         rules[1].disabled = "no";
         rules[2].disabled = false;
-        const before = updates.length;
+        const prevLen: number = updates.length;
         logger.invalidateRouter("r1");
         await logger.ensureRouterAuditLogging(manager, "r1");
-        assert.equal(updates.length, before + 1);
+        assert.equal(updates.length, prevLen + 1);
         assert.equal(rules[0].disabled, "false");
         assert.equal(rules[0].comment, buildRouterMcpLoggingRules("mcp.final.3")[0].comment);
         logger.invalidateRouter("r1");
         await logger.ensureRouterAuditLogging(manager, "r1");
-        assert.equal(updates.length, before + 1);
+        assert.equal(updates.length, prevLen + 1);
       }
       rules[0].comment = "[MCP-LOG] stale comment";
       const before = updates.length;
@@ -651,7 +651,7 @@ describe("MCP Audit Logging & RouterOS Logging Provisioning", () => {
       name: "mikrotik_get_logs",
       arguments: { router: "r1", source: "mcp_disk_log", response_format: "json" },
     });
-    const diskLogsJson = JSON.parse((diskLogsRes.content[0] as { text: string }).text);
+    const diskLogsJson = JSON.parse(((diskLogsRes.content as Array<{ text: string }>)[0]).text);
     assert.ok(diskLogsJson.items.some((i: Record<string, string>) => i.message.includes("[MCP] tool=mikrotik_manage_firewall")));
     assert.ok(diskLogsJson.items.some((i: Record<string, string>) => i.message.includes("filter rule added by api:mcp@::")));
 
@@ -660,7 +660,7 @@ describe("MCP Audit Logging & RouterOS Logging Provisioning", () => {
       name: "mikrotik_get_logs",
       arguments: { router: "r1", source: "router_log", mcp_only: true, response_format: "json" },
     });
-    const mcpOnlyJson = JSON.parse((mcpOnlyRouterLogs.content[0] as { text: string }).text);
+    const mcpOnlyJson = JSON.parse(((mcpOnlyRouterLogs.content as Array<{ text: string }>)[0]).text);
     assert.ok(mcpOnlyJson.items.length >= 2);
     assert.ok(mcpOnlyJson.items.every((i: Record<string, string>) => !i.topics.includes("account") && !i.topics.includes("dhcp")));
 
@@ -669,7 +669,7 @@ describe("MCP Audit Logging & RouterOS Logging Provisioning", () => {
       name: "mikrotik_get_logs",
       arguments: { router: "r1", source: "gateway_audit", mcp_only: true, response_format: "json" },
     });
-    const gwAuditJson = JSON.parse((gwAuditRes.content[0] as { text: string }).text);
+    const gwAuditJson = JSON.parse(((gwAuditRes.content as Array<{ text: string }>)[0]).text);
     assert.ok(gwAuditJson.items.some((i: Record<string, unknown>) => i.tool === "mikrotik_manage_firewall" && i.status === "ok"));
     assert.ok(gwAuditJson.items.some((i: Record<string, unknown>) => i.tool === "mikrotik_execute_script" && i.status === "error"));
     assert.ok(fs.existsSync(auditPath));

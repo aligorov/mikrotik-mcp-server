@@ -53,6 +53,14 @@ describe("Hardening script safety structure (offline)", () => {
     assert.ok(beforeHook.some((line) => line.includes('src-address-list="Bruteforce_Drop"')));
   });
 
+  it("keeps base input accept/drop rules ahead of a reused filter Anti-BF hook on re-import", () => {
+    const beforeBaseHook = commands.split("\n").filter((line) => line.includes("place-before=$baseHook"));
+    assert.equal(beforeBaseHook.length, 3);
+    assert.ok(beforeBaseHook[0]?.includes("connection-state=established,related,untracked"));
+    assert.ok(beforeBaseHook[1]?.includes("connection-state=invalid action=drop"));
+    assert.ok(beforeBaseHook[2]?.includes("in-interface-list=LAN action=accept"));
+  });
+
   it("limits the XMAS detector to FIN/PSH/URG without SYN/RST/ACK", () => {
     const xmasRule = commands.split("\n").find((line) => line.includes('log-prefix="PORTSCAN_XMAS"'));
     assert.ok(xmasRule?.includes("tcp-flags=fin,psh,urg,!syn,!rst,!ack"));

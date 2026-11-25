@@ -841,12 +841,15 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
     const promptsList = await client.listPrompts();
     assert.equal(promptsList.prompts.length, 7);
 
+    const firstText = (res: Record<string, unknown>): string =>
+      (res.content as Array<{ text: string }>)[0].text;
+
     // 2. Test connectivity over BOTH REST & Binary API
     const connRes = await client.callTool({
       name: "mikrotik_test_connection",
       arguments: { router: "r1", protocol: "both", response_format: "json" },
     });
-    const connJson = JSON.parse((connRes.content[0] as { text: string }).text);
+    const connJson = JSON.parse(firstText(connRes));
     assert.equal(connJson.data.rest.ok, true);
     assert.equal(connJson.data.api.ok, true);
     assert.equal(connJson.data.rest.identity, "edge-primary");
@@ -856,7 +859,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
       name: "mikrotik_router_snapshot",
       arguments: { router: "r1", response_format: "json" },
     });
-    const snapJson = JSON.parse((snapRes.content[0] as { text: string }).text);
+    const snapJson = JSON.parse(firstText(snapRes));
     assert.equal(snapJson.data.identity.name, "edge-primary");
     assert.ok(Array.isArray(snapJson.data.vpn_wifi_ha.vrrp));
     assert.equal(snapJson.data.vpn_wifi_ha.vrrp[0].vrid, "10");
@@ -871,7 +874,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
         response_format: "json",
       },
     });
-    const cmpJson = JSON.parse((cmpRes.content[0] as { text: string }).text);
+    const cmpJson = JSON.parse(firstText(cmpRes));
     assert.equal(cmpJson.data.checks.system.version_match, true);
     assert.equal(cmpJson.data.checks.vrrp.primary_vrrp[0].name, "vrrp1");
     assert.equal(cmpJson.data.checks.vrrp.primary_connection_tracking.enabled, "auto");
@@ -900,7 +903,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
         response_format: "json",
       },
     });
-    const valJson = JSON.parse((valRes.content[0] as { text: string }).text);
+    const valJson = JSON.parse(firstText(valRes));
     assert.equal(valJson.data.valid, true);
 
     // 7. Chunked config export (> 512 bytes via /export + /file/read + /file/remove)
@@ -908,7 +911,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
       name: "mikrotik_export_config",
       arguments: { router: "r1", max_bytes: 512, response_format: "json" },
     });
-    const expJson = JSON.parse((expRes.content[0] as { text: string }).text);
+    const expJson = JSON.parse(firstText(expRes));
     assert.equal(expJson.has_more, true);
     assert.equal(expJson.next_offset, 512);
     assert.equal(r1State.files.size, 0); // cleaned up ephemeral export file
@@ -932,7 +935,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
         response_format: "json",
       },
     });
-    const torchJson = JSON.parse((torchRes.content[0] as { text: string }).text);
+    const torchJson = JSON.parse(firstText(torchRes));
     assert.equal(torchJson.items.length, 2);
     assert.ok(r1State.apiCommands.includes("/tool/torch"));
     assert.ok(r1State.apiCommands.includes("/cancel"));
@@ -947,7 +950,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
         response_format: "json",
       },
     });
-    const watchJson = JSON.parse((watchRes.content[0] as { text: string }).text);
+    const watchJson = JSON.parse(firstText(watchRes));
     assert.ok(watchJson.items.every((item: Record<string, string>) => item.topics.includes("vrrp")));
 
     // 10. Audit fixes: dns_lookup via /execute [:resolve], saved_script .id resolution, write_file overwrite & delete_file
@@ -956,7 +959,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
       arguments: { router: "r1", tool: "dns_lookup", target: "example.com", response_format: "json" },
     });
     assert.notEqual(dnsRes.isError, true);
-    const dnsJson = JSON.parse((dnsRes.content[0] as { text: string }).text);
+    const dnsJson = JSON.parse(firstText(dnsRes));
     assert.equal(dnsJson.data.query, "example.com");
     assert.equal(dnsJson.data.result.ret, "93.184.216.34\r\n");
     const dnsReq = r1State.restRequests.find((r) => r.path === "/rest/execute");
@@ -1116,7 +1119,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
       },
     });
     assert.notEqual(deepCmpRes.isError, true);
-    const deepCmpJson = JSON.parse((deepCmpRes.content[0] as { text: string }).text);
+    const deepCmpJson = JSON.parse(firstText(deepCmpRes));
     assert.equal(deepCmpJson.data.checks.firewall_filter.differing_fields.length, 1);
     assert.equal(deepCmpJson.data.checks.scripts.only_in_primary.length, 1);
     assert.equal(deepCmpJson.data.checks.scripts.only_in_secondary.length, 1);
@@ -1153,7 +1156,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
       name: "mikrotik_list_routers",
       arguments: { response_format: "json" },
     });
-    const parsed = JSON.parse((routersRes.content[0] as { text: string }).text);
+    const parsed = JSON.parse(((routersRes.content as Array<{ text: string }>)[0]).text);
     assert.equal(parsed.routers[0].id, "stdio-r1");
     assert.equal(parsed.routers[0].password_configured, true);
     assert.equal(parsed.routers[0].password, undefined);

@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { RouterManager } from "../clients/router-manager.js";
-import { exportFullRouterConfig } from "./generic-tools.js";
+import { POWER_CMD_RE } from "../logging/mcp-audit.js";
+import { exportFullRouterConfig, wrapScriptWithSafeMode } from "./generic-tools.js";
 import {
   AnyParamsRecordSchema,
   MAX_RESPONSE_BYTES,
@@ -43,7 +44,8 @@ async function safeSectionQuery(
 
 export function registerArchitectTools(
   server: McpServer,
-  manager: RouterManager
+  manager: RouterManager,
+  options?: { denyPowerActions?: boolean }
 ): void {
   const SnapshotSchema = z
     .object({
@@ -1491,6 +1493,12 @@ Supports:
           );
         };
 
+        if (args.as_string === false && (args.safe_mode || Boolean(args.canary_router))) {
+          throw new Error(
+            "as_string=false (fire-and-forget async /execute) cannot be combined with safe_mode=true or canary_router because RouterOS returns immediately before script completion or rollback."
+          );
+        }
+
         const plan = targetIds.map((id) => {
           const rawScript = args.per_router_scripts?.[id] ?? args.script;
           if (!rawScript) {
@@ -1500,9 +1508,16 @@ Supports:
           }
           const profile = manager.registry.resolve(id);
           const script = renderTemplate(rawScript, profile, args.per_router_vars?.[id]);
+          if (options?.denyPowerActions && !args.dry_run && POWER_CMD_RE.test(script)) {
+            throw new Error(
+              `Access denied: rendered script for router '${id}' contains reboot/shutdown/reset-configuration blocked by gateway policy (MCP_DENY_POWER_ACTIONS=true).`
+            );
+          }
+          const finalScript = args.safe_mode ? wrapScriptWithSafeMode(script) : script;
           return {
             profile,
             script,
+            finalScript,
           };
         });
 
@@ -1523,12 +1538,12 @@ Supports:
         if (args.validate_first || args.dry_run) {
           await progress.report(progressCount, totalSteps, "Phase 1: Validating syntax across targets...");
           const checks = await Promise.all(
-            plan.map(async ({ profile, script }) => {
+            plan.map(async ({ profile, finalScript }) => {
               try {
                 const res = await manager.runCommand({
                   routerId: profile.id,
                   commandPath: "console/inspect",
-                  params: { request: "error", input: script },
+                  params: { request: "error", input: finalScript },
                   protocol: args.protocol,
                 });
                 const rawErrors = Array.isArray(res.data) ? res.data : [res.data];
@@ -1621,18 +1636,15 @@ Supports:
         const runSingleTarget = async (item: {
           profile: ReturnType<typeof manager.registry.resolve>;
           script: string;
+          finalScript: string;
         }): Promise<Record<string, unknown>> => {
-          const { profile, script } = item;
+          const { profile, script, finalScript } = item;
           const startedAt = Date.now();
           return manager.withRouterLock(profile.id, async () => {
             await manager.auditLogger.ensureRouterAuditLogging(manager, profile.id);
             let status: "ok" | "error" = "ok";
             let errorText: string | undefined;
             try {
-              const finalScript = args.safe_mode
-                ? `:onerror safeErr in={\n  /safe-mode/take on-error=unroll\n  ${script}\n  /safe-mode/release\n} do={\n  /safe-mode/unroll\n  :error ("Execution failed and safe-mode was unrolled: " . $safeErr)\n}`
-                : script;
-
               const params: Record<string, unknown> = { script: finalScript };
               if (args.as_string) {
                 params["as-string"] = "";

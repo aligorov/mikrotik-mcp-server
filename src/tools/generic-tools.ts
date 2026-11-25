@@ -2,6 +2,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { MikroTikError } from "../clients/errors.js";
 import { RouterManager } from "../clients/router-manager.js";
+import { POWER_CMD_RE } from "../logging/mcp-audit.js";
 import {
   AnyParamsRecordSchema,
   FilterRecordSchema,
@@ -250,9 +251,14 @@ export async function exportFullRouterConfig(
   }
 }
 
+export function wrapScriptWithSafeMode(script: string): string {
+  return `:onerror safeErr in={\n  /safe-mode/take on-error=unroll\n  ${script}\n  /safe-mode/release\n} do={\n  /safe-mode/unroll\n  :error ("Execution failed and safe-mode was unrolled: " . $safeErr)\n}`;
+}
+
 export function registerGenericTools(
   server: McpServer,
-  manager: RouterManager
+  manager: RouterManager,
+  options?: { denyPowerActions?: boolean }
 ): void {
   const ConsoleInspectSchema = z
     .object({
@@ -565,17 +571,23 @@ Set safe_mode=true to wrap inline script execution in native RouterOS 7.18+ /saf
           const proto = manager.resolveProtocol(profile, args.protocol);
           // Resolve .id from script name (or use explicit .id) so both REST and Binary API target reliably
           let scriptTarget = args.script.trim();
-          if (!scriptTarget.startsWith("*")) {
-            const found = await manager.queryMenu({
-              routerId: profile.id,
-              menuPath: "system/script",
-              proplist: [".id", "name"],
-              filterParams: { name: scriptTarget },
-              protocol: proto,
-            });
-            if (found.items[0]?.[".id"]) {
-              scriptTarget = String(found.items[0][".id"]);
-            }
+          const filterParams: Record<string, string> = scriptTarget.startsWith("*")
+            ? { ".id": scriptTarget }
+            : { name: scriptTarget };
+          const found = await manager.queryMenu({
+            routerId: profile.id,
+            menuPath: "system/script",
+            proplist: [".id", "name", ...(options?.denyPowerActions ? ["source"] : [])],
+            filterParams,
+            protocol: proto,
+          });
+          if (options?.denyPowerActions && POWER_CMD_RE.test(String(found.items[0]?.source ?? ""))) {
+            return toolErrorResult(
+              "Access denied: saved script contains reboot/shutdown/reset-configuration commands blocked by gateway policy (MCP_DENY_POWER_ACTIONS=true)."
+            );
+          }
+          if (found.items[0]?.[".id"]) {
+            scriptTarget = String(found.items[0][".id"]);
           }
           const res = await manager.runCommand({
             routerId: profile.id,
@@ -600,10 +612,15 @@ Set safe_mode=true to wrap inline script execution in native RouterOS 7.18+ /saf
           });
         }
 
-        let finalScript = args.script;
-        if (args.safe_mode) {
-          finalScript = `:onerror safeErr in={\n  /safe-mode/take on-error=unroll\n  ${args.script}\n  /safe-mode/release\n} do={\n  /safe-mode/unroll\n  :error ("Execution failed and safe-mode was unrolled: " . $safeErr)\n}`;
+        if (args.safe_mode && !args.as_string) {
+          throw new Error(
+            "safe_mode=true requires synchronous execution (as_string=true); background async /execute returns immediately without waiting for Safe Mode commit or unroll."
+          );
         }
+
+        const finalScript = args.safe_mode
+          ? wrapScriptWithSafeMode(args.script)
+          : args.script;
 
         const params: Record<string, unknown> = {
           script: finalScript,

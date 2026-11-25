@@ -119,10 +119,9 @@ export function loadGatewayRuntimeConfig(
   const readOnlyMode =
     argv.includes("--read-only") ||
     parseBooleanEnv(process.env.MCP_READONLY_MODE, false);
-  const denyPowerActions = parseBooleanEnv(
-    process.env.MCP_DENY_POWER_ACTIONS,
-    false
-  );
+  const denyPowerActions =
+    argv.includes("--deny-power") ||
+    parseBooleanEnv(process.env.MCP_DENY_POWER_ACTIONS, false);
 
   const allowInsecureNoAuth = parseBooleanEnv(
     process.env.MCP_ALLOW_INSECURE_NO_AUTH,
@@ -154,24 +153,30 @@ export function loadGatewayRuntimeConfig(
   const snapshotDir =
     getFlagValue("--snapshot-dir") ??
     (process.env.MCP_SNAPSHOT_DIR?.trim() || undefined);
-  const watchEnabled = parseBooleanEnv(process.env.MCP_WATCH_ENABLED, false);
+  const watchEnabled =
+    argv.includes("--watch") ||
+    parseBooleanEnv(process.env.MCP_WATCH_ENABLED, false);
   const watchIntervalSec = Math.max(
     15,
-    parseOptionalIntEnv(process.env.MCP_WATCH_INTERVAL_SEC) ?? 60
+    parseOptionalIntEnv(
+      getFlagValue("--watch-interval") ?? process.env.MCP_WATCH_INTERVAL_SEC
+    ) ?? 60
   );
   const alertWebhookUrl = process.env.MCP_ALERT_WEBHOOK_URL?.trim() || undefined;
   const alertWebhookSecret =
     process.env.MCP_ALERT_WEBHOOK_SECRET?.trim() || undefined;
-  const dashboardEnabled = parseBooleanEnv(
-    process.env.MCP_DASHBOARD_ENABLED,
-    true
-  );
+  const dashboardEnabled = argv.includes("--no-dashboard")
+    ? false
+    : parseBooleanEnv(process.env.MCP_DASHBOARD_ENABLED, true);
   const dashboardAllowedIps = parseListEnv(
     getFlagValue("--dashboard-allowed-ips") ??
       process.env.MCP_DASHBOARD_ALLOWED_IPS
   );
   const allowedClientIps = parseListEnv(
     getFlagValue("--allowed-client-ips") ?? process.env.MCP_ALLOWED_CLIENT_IPS
+  );
+  const trustedProxies = parseListEnv(
+    getFlagValue("--trusted-proxies") ?? process.env.MCP_TRUSTED_PROXIES
   );
 
   return {
@@ -200,6 +205,7 @@ export function loadGatewayRuntimeConfig(
     dashboardEnabled,
     dashboardAllowedIps,
     allowedClientIps,
+    trustedProxies,
   };
 }
 

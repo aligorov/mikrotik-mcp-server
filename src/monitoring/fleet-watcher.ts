@@ -101,6 +101,28 @@ function validateWebhookUrl(raw?: string): string | undefined {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`Alert webhook URL must use http:// or https://`);
   }
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (
+    host === "169.254.169.254" ||
+    host === "metadata.google.internal" ||
+    host === "fd00:ec2::254"
+  ) {
+    throw new Error(`Alert webhook URL cannot target cloud metadata endpoint '${host}'.`);
+  }
+  const allowPrivate =
+    process.env.MCP_ALLOW_PRIVATE_WEBHOOKS?.trim().toLowerCase() === "true";
+  if (
+    !allowPrivate &&
+    (host === "localhost" ||
+      host === "0.0.0.0" ||
+      host === "::" ||
+      host === "::1" ||
+      host.startsWith("127."))
+  ) {
+    throw new Error(
+      `Alert webhook URL cannot target loopback/local address '${host}' unless MCP_ALLOW_PRIVATE_WEBHOOKS=true.`
+    );
+  }
   return parsed.toString();
 }
 
@@ -330,7 +352,7 @@ export class FleetWatcher {
           title: card.title,
           details: card.details,
         },
-        { headers, timeout: 8000 }
+        { headers, timeout: 8000, maxRedirects: 0 }
       );
       this.lastWebhookError = undefined;
     } catch (err) {

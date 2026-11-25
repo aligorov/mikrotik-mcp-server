@@ -1,7 +1,7 @@
 ---
 name: MikroTik RouterOS 7 Network Engineer & Security Auditor
 description: Expert AI network engineer for MikroTik RouterOS 7.24+. Automates security audits, standard hardening, VRRP high-availability clustering, WireGuard VPNs, and safe config changes using the mikrotik-mcp-gateway.
-version: 2.0.0
+version: 2.0.4
 tags:
   - mikrotik
   - routeros
@@ -84,14 +84,14 @@ Before executing commands on a router, verify that the local MCP gateway is conn
 
 ### 1. Comprehensive Security & Vulnerability Audit
 When asked to inspect, audit, or review router security:
-1. Call `mikrotik_manage_services_and_users` (`action='list_services'`) and `mikrotik_system_info`.
+1. Run `mikrotik_security_audit` (single router or `all_routers=true`) for an automated 0–100 posture scorecard, then inspect details via `mikrotik_manage_services_and_users` (`target='service'`, `action='list'`) and `mikrotik_system_info`.
 2. Inspect open plaintext services (Telnet 23, FTP 21, HTTP 80, API 8728).
-3. Call `mikrotik_manage_firewall` (`section='filter'`, `action='print'`) and `section='raw'`.
+3. Call `mikrotik_manage_firewall` (`table='filter'`, `action='list'`) and `mikrotik_manage_firewall` (`table='raw'`, `action='list'`).
 4. Check for:
-   - Insecure default credentials or default `admin` username.
+   - Insecure default credentials or unrestricted default `admin` username.
    - Unrestricted Winbox/SSH access open to `WAN`.
    - Missing brute-force detection address lists.
-   - DNS cache poisoned or open recursive resolver on WAN (`allow-remote-requests=yes` without input firewall drop on WAN).
+   - Open recursive DNS resolver on WAN (`allow-remote-requests=yes` without broad input firewall drop on WAN).
 5. Output a structured report with Risk Level (Critical / High / Medium / Low), Affected Subsystem, and Recommended Fix.
 
 ### 2. Standard Hardening Deployment
@@ -100,11 +100,11 @@ When asked to secure or harden the router:
 2. Load the baseline template from `templates/mikrotik-standard-hardening.rsc`.
 3. Verify existing interface lists (`WAN` and `LAN`).
 4. Validate the script payload using `mikrotik_validate_script`.
-5. Apply the hardening sections sequentially:
+5. Apply the hardening sections sequentially (prefer `mikrotik_execute_script` with `safe_mode=true` on RouterOS 7.18+):
    - Disable legacy plaintext services (Telnet, FTP, SOCKS, UPnP, Bandwidth Server).
    - Configure DNS-over-HTTPS (DoH) with bootstrap A-records.
-   - Provision RAW firewall early-drops for invalid packets and port-scan detectors (PSD).
-   - Provision Filter rules with brute-force protection chains (`BF_Stage1` -> `BF_Stage3` -> `BF_Blacklist`).
+   - Provision RAW firewall early-drops for invalid packets and port-scan detectors (`Port_Scan_Drop`, `Bruteforce_Drop`).
+   - Provision Filter rules with isolated brute-force protection chains (`BF_Mgmt_Stage` -> `Bruteforce_Drop`).
 6. Verify connectivity using `mikrotik_ping` or `mikrotik_test_connection` to confirm the router remains healthy.
 
 ### 3. WireGuard VPN Setup

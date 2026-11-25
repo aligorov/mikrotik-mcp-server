@@ -7,6 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
+import { z } from "zod";
 import { RouterOsBinaryClient } from "../src/clients/binary-client.js";
 import { RouterOsRestClient, buildRestPath } from "../src/clients/rest-client.js";
 import { RouterManager, sortItemsByOrderBy } from "../src/clients/router-manager.js";
@@ -25,7 +26,7 @@ import {
 import { buildPaginatedResult, buildSingleResult, buildUrlPathWithId } from "../src/tools/helpers.js";
 
 function createTestProfile(
-  overrides: Partial<RouterProfile> & { id: string; host: string }
+  overrides: Partial<z.input<typeof RouterProfileSchema>> & { id: string; host: string }
 ): RouterProfile {
   return RouterProfileSchema.parse({
     username: "mcp",

@@ -37,7 +37,7 @@ export interface TopologyNode {
   detail?: string;
   snmp?: {
     enabled: boolean;
-    community?: string;
+    communityConfigured?: boolean;
     version?: string;
     engineId?: string;
   };
@@ -403,7 +403,7 @@ export async function buildFleetTopology(
       subnets: r.subnets,
       snmp: {
         enabled: snmpActive,
-        community: snmpComm,
+        communityConfigured: Boolean(snmpComm),
         version: snmpVer,
         engineId: snmpEngine,
       },

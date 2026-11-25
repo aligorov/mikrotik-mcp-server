@@ -578,7 +578,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     ];
     if (node.snmp) {
       rows.push(["SNMP Status", node.snmp.enabled ? '<span class="pill ok">Enabled</span>' : '<span class="pill warn">Disabled</span>']);
-      if (node.snmp.community) rows.push(["SNMP Community", esc(node.snmp.community)]);
+      if (node.snmp.communityConfigured) rows.push(["SNMP Community", '<span class="meta">Configured (redacted)</span>']);
       if (node.snmp.version) rows.push(["SNMP Trap Version", esc(node.snmp.version)]);
       if (node.snmp.engineId) rows.push(["SNMP Engine ID", esc(node.snmp.engineId)]);
     }
@@ -878,12 +878,22 @@ export function mountDashboardRoutes(
   manager: RouterManager,
   authMiddlewares: RequestHandler[],
   globalReadOnly: boolean,
-  allowedIps: string[] = []
+  allowedIps: string[] = [],
+  trustedProxies: string[] = []
 ): void {
   const ipCheck = createIpWhitelistMiddleware(allowedIps, {
     contextName: "Web Dashboard",
     envVarName: "MCP_DASHBOARD_ALLOWED_IPS",
+    trustedProxies,
   });
+
+  const isReadOnlyRequest = (req: Request): boolean => {
+    const scopes = req.auth?.scopes ?? [];
+    return (
+      globalReadOnly ||
+      (!scopes.includes("mikrotik:admin") && scopes.includes("mikrotik:read"))
+    );
+  };
 
   app.get("/dashboard", ipCheck, (_req: Request, res: Response) => {
     res.setHeader("Content-Type", "text/html; charset=utf-8");
@@ -897,11 +907,7 @@ export function mountDashboardRoutes(
   });
 
   app.get("/api/dashboard/overview", ipCheck, ...authMiddlewares, (req: Request, res: Response) => {
-    const scopes = req.auth?.scopes ?? [];
-    const accessMode =
-      globalReadOnly || (!scopes.includes("mikrotik:admin") && scopes.includes("mikrotik:read"))
-        ? "readonly"
-        : "admin";
+    const accessMode = isReadOnlyRequest(req) ? "readonly" : "admin";
     const defaultId = manager.registry.getDefaultRouterId() ?? null;
     const routers = manager.registry.list().map((p) => ({
       id: p.id,
@@ -956,57 +962,113 @@ export function mountDashboardRoutes(
     }
   });
 
-  app.get("/api/dashboard/snapshots", ipCheck, ...authMiddlewares, (_req: Request, res: Response) => {
+  app.get("/api/dashboard/snapshots", ipCheck, ...authMiddlewares, (req: Request, res: Response) => {
+    const readOnly = isReadOnlyRequest(req);
     res.status(200).json({
-      storageDir: manager.snapshotStore.baseDir,
+      storageDir: readOnly ? "(local-snapshot-store)" : manager.snapshotStore.baseDir,
       snapshots: manager.snapshotStore.listSnapshots(),
     });
   });
 
   app.post("/api/dashboard/snapshots/capture", ipCheck, ...authMiddlewares, async (req: Request, res: Response) => {
-    try {
-      const scopes = req.auth?.scopes ?? [];
-      if (globalReadOnly || (!scopes.includes("mikrotik:admin") && scopes.includes("mikrotik:read"))) {
-        res.status(403).json({ error: "Read-only token cannot capture new snapshots." });
-        return;
-      }
-      const routerId = req.body?.routerId || manager.registry.getDefaultRouterId();
-      if (!routerId || !manager.registry.has(routerId)) {
-        res.status(400).json({ error: `Invalid or unknown router '${routerId}'` });
-        return;
-      }
-      const label = req.body?.label;
-      const showSensitive = Boolean(req.body?.showSensitive);
-      const exported = await exportFullRouterConfig(manager, {
-        routerId,
-        showSensitive,
+    const startedAt = Date.now();
+    const routerId = String(req.body?.routerId || manager.registry.getDefaultRouterId() || "");
+    if (isReadOnlyRequest(req)) {
+      manager.auditLogger.record({
+        ts: new Date().toISOString(),
+        router: routerId || undefined,
+        protocol: "dashboard",
+        tool: "dashboard_snapshots",
+        action: "snapshot:capture",
+        mutating: true,
+        status: "error",
+        durationMs: Date.now() - startedAt,
+        error: "Read-only token cannot capture new snapshots.",
       });
-      let version: string | undefined;
-      let board: string | undefined;
-      try {
-        const resInfo = await manager.queryMenu({
+      res.status(403).json({ error: "Read-only token cannot capture new snapshots." });
+      return;
+    }
+    if (!routerId || !manager.registry.has(routerId)) {
+      res.status(400).json({ error: `Invalid or unknown router '${routerId}'` });
+      return;
+    }
+    const label = typeof req.body?.label === "string" ? req.body.label : undefined;
+    const showSensitive = Boolean(req.body?.showSensitive);
+    try {
+      const meta = await manager.withRouterLock(routerId, async () => {
+        await manager.auditLogger.ensureRouterAuditLogging(manager, routerId);
+        const exported = await exportFullRouterConfig(manager, {
           routerId,
-          menuPath: "system/resource",
-          proplist: ["version", "board-name"],
+          showSensitive,
         });
-        if (resInfo.items.length > 0) {
-          version = resInfo.items[0].version ? String(resInfo.items[0].version) : undefined;
-          board = resInfo.items[0]["board-name"] ? String(resInfo.items[0]["board-name"]) : undefined;
+        let version: string | undefined;
+        let board: string | undefined;
+        try {
+          const resInfo = await manager.queryMenu({
+            routerId,
+            menuPath: "system/resource",
+            proplist: ["version", "board-name"],
+          });
+          if (resInfo.items.length > 0) {
+            version = resInfo.items[0].version ? String(resInfo.items[0].version) : undefined;
+            board = resInfo.items[0]["board-name"] ? String(resInfo.items[0]["board-name"]) : undefined;
+          }
+        } catch {
+          // best effort
         }
-      } catch {
-        // best effort
-      }
-      const meta = manager.snapshotStore.saveSnapshot({
+        return manager.snapshotStore.saveSnapshot({
+          routerId,
+          rsc: exported.rsc,
+          label,
+          showSensitive,
+          routerVersion: version,
+          boardName: board,
+        });
+      });
+      const entry = manager.auditLogger.record({
+        ts: new Date().toISOString(),
+        router: routerId,
+        protocol: "dashboard",
+        tool: "dashboard_snapshots",
+        action: "snapshot:capture",
+        target: meta.id,
+        mutating: true,
+        status: "ok",
+        durationMs: Date.now() - startedAt,
+        args: { routerId, label, showSensitive },
+      });
+      await manager.auditLogger.emitRouterMarker(manager, {
         routerId,
-        rsc: exported.rsc,
-        label,
-        showSensitive,
-        routerVersion: version,
-        boardName: board,
+        tool: entry.tool,
+        action: entry.action,
+        target: entry.target,
+        status: "ok",
       });
       res.status(200).json({ ok: true, snapshot: meta });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      const errorText = err instanceof Error ? err.message : String(err);
+      const entry = manager.auditLogger.record({
+        ts: new Date().toISOString(),
+        router: routerId,
+        protocol: "dashboard",
+        tool: "dashboard_snapshots",
+        action: "snapshot:capture",
+        target: label,
+        mutating: true,
+        status: "error",
+        durationMs: Date.now() - startedAt,
+        args: { routerId, label, showSensitive },
+        error: errorText,
+      });
+      await manager.auditLogger.emitRouterMarker(manager, {
+        routerId,
+        tool: entry.tool,
+        action: entry.action,
+        target: entry.target,
+        status: "error",
+        error: entry.error,
+      });
+      res.status(500).json({ error: errorText });
     }
   });
 
@@ -1015,6 +1077,12 @@ export function mountDashboardRoutes(
       const routerId = String(req.params.routerId);
       const snapshotId = String(req.params.snapshotId);
       const snap = manager.snapshotStore.readSnapshotFull(routerId, snapshotId);
+      if (isReadOnlyRequest(req) && snap.meta.showSensitive) {
+        res.status(403).json({
+          error: "Read-only token cannot view snapshots captured with showSensitive=true.",
+        });
+        return;
+      }
       res.status(200).json({ meta: snap.meta, rsc: snap.rsc });
     } catch (err) {
       res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
@@ -1026,6 +1094,10 @@ export function mountDashboardRoutes(
       const routerId = String(req.params.routerId);
       const snapshotId = String(req.params.snapshotId);
       const snap = manager.snapshotStore.readSnapshotFull(routerId, snapshotId);
+      if (isReadOnlyRequest(req) && snap.meta.showSensitive) {
+        res.status(403).send("Read-only token cannot download snapshots captured with showSensitive=true.");
+        return;
+      }
       res.setHeader("Content-Type", "text/plain; charset=utf-8");
       res.setHeader("Content-Disposition", `attachment; filename="${snap.meta.id}.rsc"`);
       res.status(200).send(snap.rsc);
@@ -1035,25 +1107,60 @@ export function mountDashboardRoutes(
   });
 
   app.get("/api/dashboard/snapshots/:routerId/:snapshotId/diff", ipCheck, ...authMiddlewares, async (req: Request, res: Response) => {
+    const startedAt = Date.now();
+    const routerId = String(req.params.routerId);
+    const snapshotId = String(req.params.snapshotId);
+    const to = String(req.query.to || "live");
+    const readOnly = isReadOnlyRequest(req);
     try {
-      const routerId = String(req.params.routerId);
-      const snapshotId = String(req.params.snapshotId);
-      const to = String(req.query.to || "live");
+      if (readOnly && to === "live") {
+        res.status(403).json({
+          error: "Read-only token cannot run live router export diff; compare two stored non-sensitive snapshots instead.",
+        });
+        return;
+      }
       const fromSnap = manager.snapshotStore.readSnapshotFull(routerId, snapshotId);
+      if (readOnly && fromSnap.meta.showSensitive) {
+        res.status(403).json({
+          error: "Read-only token cannot diff snapshots captured with showSensitive=true.",
+        });
+        return;
+      }
       let toRsc: string;
       let toLabel: string;
       let toMeta: Record<string, unknown>;
 
       if (to === "live") {
-        const exported = await exportFullRouterConfig(manager, {
-          routerId,
-          showSensitive: fromSnap.meta.showSensitive,
+        const exported = await manager.withRouterLock(routerId, async () => {
+          await manager.auditLogger.ensureRouterAuditLogging(manager, routerId);
+          return exportFullRouterConfig(manager, {
+            routerId,
+            showSensitive: fromSnap.meta.showSensitive,
+          });
         });
         toRsc = exported.rsc;
         toLabel = `live:${routerId}`;
         toMeta = { source: "live", routerId };
+        manager.auditLogger.record({
+          ts: new Date().toISOString(),
+          router: routerId,
+          protocol: "dashboard",
+          tool: "dashboard_snapshots",
+          action: "snapshot:diff_live",
+          target: fromSnap.meta.id,
+          mutating: true,
+          status: "ok",
+          durationMs: Date.now() - startedAt,
+          args: { routerId, snapshotId, showSensitive: fromSnap.meta.showSensitive },
+        });
       } else {
         const toSnap = manager.snapshotStore.readSnapshotFull(routerId, to);
+        if (readOnly && toSnap.meta.showSensitive) {
+          res.status(403).json({
+            error: "Read-only token cannot diff snapshots captured with showSensitive=true.",
+          });
+          return;
+        }
         toRsc = toSnap.rsc;
         toLabel = `${routerId}/${toSnap.meta.id}`;
         toMeta = { source: "snapshot", id: toSnap.meta.id, createdAt: toSnap.meta.createdAt };
@@ -1072,23 +1179,78 @@ export function mountDashboardRoutes(
         ...diff,
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      const errorText = err instanceof Error ? err.message : String(err);
+      if (to === "live") {
+        manager.auditLogger.record({
+          ts: new Date().toISOString(),
+          router: routerId,
+          protocol: "dashboard",
+          tool: "dashboard_snapshots",
+          action: "snapshot:diff_live",
+          target: snapshotId,
+          mutating: true,
+          status: "error",
+          durationMs: Date.now() - startedAt,
+          error: errorText,
+        });
+      }
+      res.status(500).json({ error: errorText });
     }
   });
 
-  app.delete("/api/dashboard/snapshots/:routerId/:snapshotId", ipCheck, ...authMiddlewares, (req: Request, res: Response) => {
+  app.delete("/api/dashboard/snapshots/:routerId/:snapshotId", ipCheck, ...authMiddlewares, async (req: Request, res: Response) => {
+    const startedAt = Date.now();
+    const routerId = String(req.params.routerId);
+    const snapshotId = String(req.params.snapshotId);
+    if (isReadOnlyRequest(req)) {
+      manager.auditLogger.record({
+        ts: new Date().toISOString(),
+        router: routerId,
+        protocol: "dashboard",
+        tool: "dashboard_snapshots",
+        action: "snapshot:delete",
+        target: snapshotId,
+        mutating: true,
+        status: "error",
+        durationMs: Date.now() - startedAt,
+        error: "Read-only token cannot delete snapshots.",
+      });
+      res.status(403).json({ error: "Read-only token cannot delete snapshots." });
+      return;
+    }
     try {
-      const scopes = req.auth?.scopes ?? [];
-      if (globalReadOnly || (!scopes.includes("mikrotik:admin") && scopes.includes("mikrotik:read"))) {
-        res.status(403).json({ error: "Read-only token cannot delete snapshots." });
-        return;
-      }
-      const routerId = String(req.params.routerId);
-      const snapshotId = String(req.params.snapshotId);
-      const removed = manager.snapshotStore.deleteSnapshot(routerId, snapshotId);
+      const runDelete = async () => manager.snapshotStore.deleteSnapshot(routerId, snapshotId);
+      const removed = manager.registry.has(routerId)
+        ? await manager.withRouterLock(routerId, runDelete)
+        : await runDelete();
+      manager.auditLogger.record({
+        ts: new Date().toISOString(),
+        router: routerId,
+        protocol: "dashboard",
+        tool: "dashboard_snapshots",
+        action: "snapshot:delete",
+        target: snapshotId,
+        mutating: true,
+        status: "ok",
+        durationMs: Date.now() - startedAt,
+        args: { routerId, snapshotId },
+      });
       res.status(200).json({ ok: removed, snapshotId });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      const errorText = err instanceof Error ? err.message : String(err);
+      manager.auditLogger.record({
+        ts: new Date().toISOString(),
+        router: routerId,
+        protocol: "dashboard",
+        tool: "dashboard_snapshots",
+        action: "snapshot:delete",
+        target: snapshotId,
+        mutating: true,
+        status: "error",
+        durationMs: Date.now() - startedAt,
+        error: errorText,
+      });
+      res.status(500).json({ error: errorText });
     }
   });
 
@@ -1099,13 +1261,40 @@ export function mountDashboardRoutes(
     });
   });
 
-  app.post("/api/dashboard/incidents/sweep", ipCheck, ...authMiddlewares, async (_req: Request, res: Response) => {
+  app.post("/api/dashboard/incidents/sweep", ipCheck, ...authMiddlewares, async (req: Request, res: Response) => {
+    const startedAt = Date.now();
+    if (isReadOnlyRequest(req)) {
+      res.status(403).json({ error: "Read-only token cannot trigger active fleet sweeps." });
+      return;
+    }
     try {
       const summary = await manager.fleetWatcher.runCheckNow();
+      manager.auditLogger.record({
+        ts: new Date().toISOString(),
+        router: "fleet",
+        protocol: "dashboard",
+        tool: "dashboard_incidents",
+        action: "incidents:sweep",
+        mutating: true,
+        status: "ok",
+        durationMs: Date.now() - startedAt,
+      });
       res.status(200).json(summary);
     } catch (err) {
+      const errorText = err instanceof Error ? err.message : String(err);
+      manager.auditLogger.record({
+        ts: new Date().toISOString(),
+        router: "fleet",
+        protocol: "dashboard",
+        tool: "dashboard_incidents",
+        action: "incidents:sweep",
+        mutating: true,
+        status: "error",
+        durationMs: Date.now() - startedAt,
+        error: errorText,
+      });
       res.status(500).json({
-        error: err instanceof Error ? err.message : String(err),
+        error: errorText,
       });
     }
   });

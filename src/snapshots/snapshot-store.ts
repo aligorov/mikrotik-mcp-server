@@ -10,6 +10,7 @@ export interface SnapshotMeta {
   id: string;
   routerId: string;
   createdAt: string;
+  seq?: number;
   label?: string;
   menuPath?: string;
   showSensitive: boolean;
@@ -323,11 +324,14 @@ export function computeUnifiedDiff(
  */
 export class ConfigSnapshotStore {
   readonly baseDir: string;
+  readonly defaultRetention: number;
+  private seqCounter = 0;
 
-  constructor(baseDir?: string) {
+  constructor(baseDir?: string, defaultRetention: number = DEFAULT_RETENTION) {
     this.baseDir = path.resolve(
       baseDir || path.join(process.cwd(), ".mikrotik-snapshots")
     );
+    this.defaultRetention = Math.max(1, Math.floor(defaultRetention));
   }
 
   private routerDir(routerId: string): string {
@@ -376,10 +380,18 @@ export class ConfigSnapshotStore {
       .digest("hex");
 
     const previous = existing[0];
+    const maxPrevSeq = existing.reduce(
+      (max, item) => Math.max(max, typeof item.seq === "number" ? item.seq : 0),
+      0
+    );
+    const nextSeq = Math.max(this.seqCounter + 1, maxPrevSeq + 1);
+    this.seqCounter = nextSeq;
+
     const meta: SnapshotMeta = {
       id,
       routerId: safeRouter,
       createdAt: now.toISOString(),
+      seq: nextSeq,
       ...(cleanLabel ? { label: cleanLabel } : {}),
       ...(input.menuPath ? { menuPath: input.menuPath } : {}),
       showSensitive: Boolean(input.showSensitive),
@@ -393,7 +405,7 @@ export class ConfigSnapshotStore {
 
     const { rscPath, metaPath } = this.snapshotPaths(safeRouter, id);
     const writeAtomic = (target: string, content: string) => {
-      const tmp = `${target}.tmp.${process.pid}.${Date.now()}`;
+      const tmp = `${target}.tmp.${process.pid}.${Date.now()}.${nextSeq}`;
       fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
       fs.chmodSync(tmp, 0o600);
       fs.renameSync(tmp, target);
@@ -402,7 +414,7 @@ export class ConfigSnapshotStore {
     writeAtomic(rscPath, input.rsc);
     writeAtomic(metaPath, JSON.stringify(meta, null, 2));
 
-    const retention = Math.max(1, input.retention ?? DEFAULT_RETENTION);
+    const retention = Math.max(1, input.retention ?? this.defaultRetention);
     this.pruneRouterSnapshots(safeRouter, retention);
 
     return meta;
@@ -450,7 +462,14 @@ export class ConfigSnapshotStore {
       }
     }
 
-    return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return out.sort((a, b) => {
+      const byTime = b.createdAt.localeCompare(a.createdAt);
+      if (byTime !== 0) return byTime;
+      const seqA = typeof a.seq === "number" ? a.seq : -1;
+      const seqB = typeof b.seq === "number" ? b.seq : -1;
+      if (seqA !== seqB) return seqB - seqA;
+      return b.id.localeCompare(a.id);
+    });
   }
 
   resolveSnapshotId(routerId: string, snapshotId: string): SnapshotMeta {

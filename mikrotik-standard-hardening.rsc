@@ -291,9 +291,17 @@
         # Uncomment next line ONLY if you expose HTTPS (443/tcp) on WAN:
         # :if ([:len [:tostr $httpsHook]] = 0) do={ /ip firewall filter add chain=input in-interface-list=WAN connection-state=new protocol=tcp dst-port=443 src-address-list="!BF_Allowlist" action=jump jump-target=$httpsChain place-before=($wanInDrop->0) comment="[STD-SEC] Anti-BF: rate/flood guard for WAN HTTPS 443" }
     } else={
-        /ip firewall filter add chain=input connection-state=established,related,untracked action=accept comment="[STD-SEC] accept established,related,untracked"
-        /ip firewall filter add chain=input connection-state=invalid action=drop comment="[STD-SEC] drop invalid"
-        /ip firewall filter add chain=input in-interface-list=LAN action=accept comment="[STD-SEC] accept LAN"
+        :local baseHook $mgmtHook
+        :if ([:len [:tostr $baseHook]] = 0) do={ :set baseHook $httpsHook }
+        :if ([:len [:tostr $baseHook]] > 0) do={
+            /ip firewall filter add chain=input connection-state=established,related,untracked action=accept place-before=$baseHook comment="[STD-SEC] accept established,related,untracked"
+            /ip firewall filter add chain=input connection-state=invalid action=drop place-before=$baseHook comment="[STD-SEC] drop invalid"
+            /ip firewall filter add chain=input in-interface-list=LAN action=accept place-before=$baseHook comment="[STD-SEC] accept LAN"
+        } else={
+            /ip firewall filter add chain=input connection-state=established,related,untracked action=accept comment="[STD-SEC] accept established,related,untracked"
+            /ip firewall filter add chain=input connection-state=invalid action=drop comment="[STD-SEC] drop invalid"
+            /ip firewall filter add chain=input in-interface-list=LAN action=accept comment="[STD-SEC] accept LAN"
+        }
         :if ([:len [:tostr $mgmtHook]] = 0) do={
             /ip firewall filter add chain=input in-interface-list=WAN connection-state=new protocol=tcp dst-port=21,22,23,8291,8728,8729 src-address-list="!BF_Allowlist" action=jump jump-target=$mgmtChain comment="[STD-SEC] Anti-BF: protect WAN management ports (except BF_Allowlist)"
         }

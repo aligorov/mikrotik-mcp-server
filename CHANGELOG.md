@@ -2,6 +2,16 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [2.0.4] - 2026-11-25
+
+### Fixed (Full Security, RBAC, Audit & Reliability Remediation — `AUDIT-2026-11-25.md`)
+- **Trusted Proxy & IP Whitelist Hardening (`H1`, `M1`)**: Ignore `X-Forwarded-For` / `X-Real-IP` by default unless peer IP matches `MCP_TRUSTED_PROXIES` (`--trusted-proxies`), parse `X-Forwarded-For` right-to-left skipping trusted hops, disable automatic loopback bypass for forwarded headers, handle uppercase `::FFFF:` IPv4-mapped IPv6 addresses, strictly validate CIDR prefix masks, HTML-escape `403 Forbidden` error responses, and add `Content-Security-Policy` + `X-Content-Type-Options: nosniff` + `X-Frame-Options: DENY`.
+- **Read-Only RBAC & Secret Protection (`H2`, `M4`, `M5`)**: Classify `POST .../print` / Binary `/print` with `file`/`append` parameters, `mikrotik_diagnostics(tool='cable_test')`, `mikrotik_discover_routers(probe=true)`, `mikrotik_manage_files_and_backups(action='read_file'|'check_updates')`, `mikrotik_fleet_updates(check_online=true)`, and `mikrotik_fleet_incidents(action='check_now')` as mutating; block `showSensitive=true` snapshots, `GET .../diff?to=live`, and `POST /api/dashboard/incidents/sweep` for read-only tokens; scrub secret fields (`private-key`, `preshared-key`, `password`, `secret`, `passphrase`, Wi-Fi/BGP/SNMP/LTE secrets) in read-only tool outputs; replace raw `snmp.community` with `communityConfigured: boolean`; use per-seed credentials during `all_routers` discovery probing; wrap Dashboard mutations in `withRouterLock` and record them in `McpAuditLogger`; redact `wpa*-pre-shared-key`, `tcp-md5-key`, `community`, `pin`, `webhook_url`, and `per_router_vars` in audit logs.
+- **Runtime Config & SSRF Guards (`H3`, `L1`, `L4`)**: Wire `snapshotDir`, `FleetWatcher` (`MCP_WATCH_*`, `MCP_ALERT_WEBHOOK_*`), and `--deny-power` / `--watch` / `--watch-interval` / `--no-dashboard` from `src/index.ts`; prevent `docker/entrypoint.sh` from generating an admin `.bearer_token` when only `MCP_READONLY_TOKENS` is set; enforce `maxRedirects: 0` + size limits in `RouterOsRestClient` and block metadata/loopback webhook SSRF in `FleetWatcher` unless `MCP_ALLOW_PRIVATE_WEBHOOKS=true`.
+- **Security Audit Engine (`H4`)**: Replace permissive `some(drop|reject)` checks in `mikrotik_security_audit` with `isBroadWanDropRule()`, detect unconditional `accept` before WAN `drop` (`firewall-input-accept-before-drop`), flag open DNS resolvers accurately, and add checks for unrestricted default `admin`, `/ip/ssh strong-crypto`, unauthenticated `bandwidth-server`, `smb`, SNMP `write-access` / open `public`, and missing `/ipv6/firewall/filter` drop rules.
+- **Power-Action Guard, Snapshots & Safe Rollout (`M2`, `M3`, `M6`)**: Block power actions in `/execute` `body.script` / `params.script`, `per_router_vars`, `upsert_script`/`upsert_scheduler`, `saved_script` `source`, CLI abbreviations (`/sys reboot`), and `/system/reset-configuration`; add persistent monotonic `seq` tie-breaker in `ConfigSnapshotStore`; reject `as_string=false` with `safe_mode=true` or `canary_router` and validate wrapped scripts in `mikrotik_fleet_execute` Phase 1.
+- **Hardening Script, Strict Test Types & Packaging (`L2`, `L3`, `L5`, `L6`, `L7`)**: Keep base `input` rules before reused Anti-BF jump hook on re-import in `mikrotik-standard-hardening.rsc`; add `tsconfig.test.json` to `npm test` (`100/100` passing tests with `0` TS errors); add `.mikrotik-snapshots` to ignore files; fix `agensi-package/SKILL.md` tool parameters and rebuild `mikrotik-agensi-skill.zip`; sync `README.md`, `.env.example`, and `--help`.
+
 ## [2.0.0] - 2026-11-22
 
 ### Added (Stage 1: Core Hardening & Discovery)
@@ -16,7 +26,7 @@ All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) a
   - Global read-only mode (`MCP_READONLY_MODE=true` / `--read-only`).
   - Power action protection (`MCP_DENY_POWER_ACTIONS=true`): blocks accidental router reboot and shutdown actions.
 - **ZeroTier & Cloud Orchestrator (`mikrotik_manage_cloud_and_zerotier`)**:
-  - Manage MikroTik Cloud DDNS (`/ip/cloud`), Back-To-Home VPN (`/ip/cloud/back-to-home-vpn`), WireGuard Cloud proxy, and ZeroTier networks/peers (`/zerotier`, `/zerotier/interface`, `/zerotier/peer`).
+  - Manage MikroTik Cloud DDNS (`/ip/cloud`), Back-To-Home VPN (`/ip/cloud/back-to-home-users`), and ZeroTier instances, networks/interfaces, and controllers (`/zerotier`, `/zerotier/interface`, `/zerotier/controller`).
 - **Extended Hardware & Network Diagnostics (`mikrotik_diagnostics`)**:
   - `sfp_ddm`: SFP/SFP+ optical diagnostic monitoring (Tx/Rx optical power, bias current, voltage, temperature, wavelength).
   - `poe_status` & `poe_set`: PoE-out monitoring and remote port power toggling (`auto`, `forced-on`, `off`, `power-cycle`).
@@ -44,7 +54,7 @@ All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) a
   - Correlates WireGuard peers, VRRP virtual router IDs, BGP autonomous systems, OSPF areas, and MNDP neighbors into an interactive topology graph returned in both Mermaid flowchart format and structured JSON graph format.
 - **Proactive Fleet Health Watcher (`FleetWatcher` & `mikrotik_fleet_incidents`)**:
   - Continuous background monitoring loop (`MCP_WATCH_ENABLED=true`, `MCP_WATCH_INTERVAL_SEC=60`).
-  - Detects unreachable routers, high CPU (>90%), memory exhaustion (<15%), storage/flash wear, stale WireGuard handshakes (>180s), VRRP state flips, and BGP session drops.
+  - Detects unreachable routers, high CPU (>=90%), memory exhaustion (<10%), storage/flash wear, stale WireGuard handshakes (>600s), VRRP state flips, and BGP session drops.
   - Incident lifecycle management (`open`, `acknowledged`, `resolved`) with automatic resolution upon recovery and webhook alert dispatch with cooldown.
 - **Built-in Web Dashboard (`/dashboard`)**:
   - Dark-mode, zero-dependency responsive single-page web console mounted directly on the MCP HTTP gateway.
