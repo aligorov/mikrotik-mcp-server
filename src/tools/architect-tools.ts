@@ -3,7 +3,13 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { RouterManager } from "../clients/router-manager.js";
 import { POWER_CMD_RE } from "../logging/mcp-audit.js";
-import { exportFullRouterConfig, wrapScriptWithSafeMode } from "./generic-tools.js";
+import {
+  executeScriptWithManagedSafeMode,
+  exportFullRouterConfig,
+  wrapScriptWithSafeMode,
+  type SafeModeCommitStatus,
+} from "./generic-tools.js";
+import { validateRouterOsScript } from "./script-validator.js";
 import {
   AnyParamsRecordSchema,
   MAX_RESPONSE_BYTES,
@@ -667,11 +673,19 @@ Ideal for designing and troubleshooting multi-router links ("связки роу
       script: z
         .string()
         .min(1)
-        .describe("RouterOS 7.24+ script or CLI line(s) to syntax-check via /console/inspect request=error"),
+        .describe("RouterOS 7.24+ script, CLI line(s), or .rsc snippet to syntax-check via /console/inspect request=highlight (and /import verbose=yes dry-run for .rsc)"),
+      format: z
+        .enum(["auto", "inline", "rsc"])
+        .default("auto")
+        .describe("Script format: 'auto' (auto-detect .rsc exports/multi-context configs), 'inline', or 'rsc' (forces /import verbose=yes dry-run)"),
+      import_dry_run: z
+        .boolean()
+        .optional()
+        .describe("Explicitly enable or disable /import verbose=yes dry-run check (defaults to enabled for .rsc)"),
       include_highlight: z
         .boolean()
         .default(false)
-        .describe("Also return /console/inspect token highlighting details"),
+        .describe("Include highlight token details in response"),
       protocol: ProtocolSchema,
       response_format: ResponseFormatSchema,
     })
@@ -681,9 +695,9 @@ Ideal for designing and troubleshooting multi-router links ("связки роу
     "mikrotik_validate_script",
     {
       title: "Validate RouterOS 7.24+ Script Syntax on Live Router",
-      description: `Validate RouterOS script or CLI commands against the target router's live parser (/console/inspect request=error) WITHOUT executing them.
+      description: `Validate RouterOS script, CLI commands, or .rsc exports against the target router's live parser WITHOUT executing configuration changes.
 
-Returns exact parser errors/positions if invalid, or confirms valid syntax for that router's exact RouterOS version and installed packages.`,
+Uses /console/inspect request=highlight (since request=error returns empty in RouterOS 7.24+) and, for .rsc scripts, also runs /import verbose=yes dry-run. Fails closed (status='unknown', valid=false) if router verification cannot confirm syntax.`,
       inputSchema: ValidateScriptSchema,
       annotations: {
         readOnlyHint: true,
@@ -695,49 +709,27 @@ Returns exact parser errors/positions if invalid, or confirms valid syntax for t
     async (args) =>
       runToolSafely(async () => {
         const targetRouter = resolveRouterParam(args);
-        const res = await manager.runCommand({
+        const report = await validateRouterOsScript(manager, {
           routerId: targetRouter,
-          commandPath: "console/inspect",
-          params: {
-            request: "error",
-            input: args.script,
-          },
+          script: args.script,
+          format: args.format,
+          importDryRun: args.import_dry_run,
           protocol: args.protocol,
         });
 
-        const errors = Array.isArray(res.data) ? res.data : [res.data];
-        const filteredErrors = (errors as Record<string, unknown>[]).filter(
-          (e) =>
-            e &&
-            (e.show !== undefined ||
-              e.from !== undefined ||
-              e.to !== undefined ||
-              e.message !== undefined ||
-              Object.keys(e).length > 0)
-        );
-
-        let highlight: unknown;
-        if (args.include_highlight) {
-          const hl = await manager.runCommand({
-            routerId: targetRouter,
-            commandPath: "console/inspect",
-            params: {
-              request: "highlight",
-              input: args.script,
-            },
-            protocol: args.protocol,
-          });
-          highlight = hl.data;
-        }
-
         return buildSingleResult({
-          title: "RouterOS Script Syntax Validation",
-          router: res.routerId,
-          protocol: res.protocol,
+          title: `RouterOS Script Syntax Validation (${report.status.toUpperCase()})`,
+          router: report.router,
+          protocol: report.protocol,
           data: {
-            valid: filteredErrors.length === 0,
-            errors: filteredErrors,
-            ...(highlight !== undefined ? { highlight } : {}),
+            valid: report.valid,
+            status: report.status,
+            detected_format: report.detectedFormat,
+            errors: report.highlight.issues,
+            ...(report.reason ? { reason: report.reason } : {}),
+            ...(args.include_highlight ? { highlight: report.highlight } : {}),
+            ...(report.importDryRun ? { import_dry_run: report.importDryRun } : {}),
+            safe_mode_estimate: report.safeModeEstimate,
           },
           responseFormat: args.response_format,
         });
@@ -1378,7 +1370,15 @@ Queries both routers in parallel and checks:
       validate_first: z
         .boolean()
         .default(true)
-        .describe("Pre-flight syntax-check scripts on ALL target routers via /console/inspect before mutating ANY router (default: true)"),
+        .describe("Pre-flight syntax-check scripts on ALL target routers via /console/inspect request=highlight (and /import verbose=yes dry-run for .rsc) before mutating ANY router (default: true)"),
+      script_format: z
+        .enum(["auto", "inline", "rsc"])
+        .default("auto")
+        .describe("Script format for pre-flight validation ('auto', 'inline', or 'rsc')"),
+      import_dry_run: z
+        .boolean()
+        .optional()
+        .describe("Explicitly enable or disable /import verbose=yes dry-run validation before fleet execution"),
       dry_run: z
         .boolean()
         .default(false)
@@ -1513,7 +1513,12 @@ Supports:
               `Access denied: rendered script for router '${id}' contains reboot/shutdown/reset-configuration blocked by gateway policy (MCP_DENY_POWER_ACTIONS=true).`
             );
           }
-          const finalScript = args.safe_mode ? wrapScriptWithSafeMode(script) : script;
+          const finalScript = args.safe_mode
+            ? wrapScriptWithSafeMode(script, {
+                verifyAfter: args.verify_after,
+                verifyPing: args.verify_ping,
+              })
+            : script;
           return {
             profile,
             script,
@@ -1531,37 +1536,37 @@ Supports:
         const validationResults: Array<{
           router: string;
           valid: boolean;
+          status: "valid" | "invalid" | "unknown";
+          detected_format: "inline" | "rsc";
           errors: unknown[];
+          safe_mode_estimate?: unknown;
           error?: string;
         }> = [];
 
         if (args.validate_first || args.dry_run) {
           await progress.report(progressCount, totalSteps, "Phase 1: Validating syntax across targets...");
           const checks = await Promise.all(
-            plan.map(async ({ profile, finalScript }) => {
+            plan.map(async ({ profile, script, finalScript }) => {
               try {
-                const res = await manager.runCommand({
+                const report = await validateRouterOsScript(manager, {
                   routerId: profile.id,
-                  commandPath: "console/inspect",
-                  params: { request: "error", input: finalScript },
+                  script: finalScript,
+                  rawScript: script,
+                  format: args.script_format,
+                  importDryRun: args.import_dry_run,
                   protocol: args.protocol,
                 });
-                const rawErrors = Array.isArray(res.data) ? res.data : [res.data];
-                const filteredErrors = (rawErrors as Record<string, unknown>[]).filter(
-                  (e) =>
-                    e &&
-                    (e.show !== undefined ||
-                      e.from !== undefined ||
-                      e.to !== undefined ||
-                      e.message !== undefined ||
-                      Object.keys(e).length > 0)
-                );
                 progressCount++;
-                await progress.report(progressCount, totalSteps, `Validated ${profile.id}`);
+                await progress.report(progressCount, totalSteps, `Validated ${profile.id} (${report.status})`);
                 return {
                   router: profile.id,
-                  valid: filteredErrors.length === 0,
-                  errors: filteredErrors,
+                  valid: report.valid,
+                  status: report.status,
+                  detected_format: report.detectedFormat,
+                  errors: report.highlight.issues,
+                  safe_mode_estimate: report.safeModeEstimate,
+                  ...(report.importDryRun ? { import_dry_run: report.importDryRun } : {}),
+                  ...(report.reason ? { error: report.reason } : {}),
                 };
               } catch (err) {
                 progressCount++;
@@ -1569,6 +1574,8 @@ Supports:
                 return {
                   router: profile.id,
                   valid: false,
+                  status: "unknown" as const,
+                  detected_format: "inline" as const,
                   errors: [],
                   error: err instanceof Error ? err.message : String(err),
                 };
@@ -1577,7 +1584,7 @@ Supports:
           );
           validationResults.push(...checks);
 
-          const allValid = validationResults.every((v) => v.valid);
+          const allValid = validationResults.every((v) => v.valid && v.status === "valid");
           if (args.dry_run) {
             return buildSingleResult({
               title: `Fleet Dry-Run Validation (${validationResults.filter((v) => v.valid).length}/${validationResults.length} valid)`,
@@ -1595,10 +1602,10 @@ Supports:
 
           if (!allValid) {
             const failedList = validationResults
-              .filter((v) => !v.valid)
+              .filter((v) => !v.valid || v.status !== "valid")
               .map(
                 (v) =>
-                  `${v.router}: ${v.error ?? JSON.stringify(v.errors)}`
+                  `${v.router} [${v.status}]: ${v.error ?? JSON.stringify(v.errors)}`
               )
               .join("; ");
             return toolErrorResult(
@@ -1607,7 +1614,7 @@ Supports:
           }
         }
 
-        // Phase 1.5: Optional pre-change snapshots
+        // Phase 1.5: Optional pre-change snapshots (fails closed if any snapshot is truncated or incomplete)
         const preSnapshots: Record<string, string> = {};
         if (args.snapshot_before) {
           await progress.report(progressCount, totalSteps, "Capturing pre-change config snapshots...");
@@ -1621,14 +1628,38 @@ Supports:
                 routerId: profile.id,
                 rsc: exported.rsc,
                 label: "pre-fleet-execute",
+                truncated: exported.truncated,
+                incomplete: exported.incomplete,
+                menuErrors: exported.menuErrors,
               });
               progressCount++;
               await progress.report(progressCount, totalSteps, `Snapshotted ${profile.id}`);
-              return { id: profile.id, snapshotId: meta.id };
+              return {
+                id: profile.id,
+                snapshotId: meta.id,
+                truncated: exported.truncated,
+                incomplete: exported.incomplete,
+                menuErrors: exported.menuErrors,
+              };
             })
           );
           for (const s of snapResults) {
             preSnapshots[s.id] = s.snapshotId;
+          }
+          const badSnapshots = snapResults.filter((s) => s.truncated || s.incomplete);
+          if (badSnapshots.length > 0) {
+            const details = badSnapshots
+              .map((s) => {
+                const reasons: string[] = [];
+                if (s.truncated) reasons.push("truncated");
+                if (s.menuErrors.length > 0) reasons.push(s.menuErrors.join(", "));
+                if (reasons.length === 0) reasons.push("empty/incomplete");
+                return `${s.id} (snapshot ${s.snapshotId}: ${reasons.join("; ")})`;
+              })
+              .join("; ");
+            return toolErrorResult(
+              `Pre-change snapshot verification failed (incomplete or truncated export) — aborted fleet execution with ZERO routers modified. Details: ${details}`
+            );
           }
         }
 
@@ -1638,75 +1669,43 @@ Supports:
           script: string;
           finalScript: string;
         }): Promise<Record<string, unknown>> => {
-          const { profile, script, finalScript } = item;
+          const { profile, script } = item;
           const startedAt = Date.now();
           return manager.withRouterLock(profile.id, async () => {
             await manager.auditLogger.ensureRouterAuditLogging(manager, profile.id);
             let status: "ok" | "error" = "ok";
+            let commitStatus: SafeModeCommitStatus = args.safe_mode ? "unknown" : "not_applicable";
             let errorText: string | undefined;
             try {
-              const params: Record<string, unknown> = { script: finalScript };
-              if (args.as_string) {
-                params["as-string"] = "";
-              }
-
-              const res = await manager.runCommand({
+              const execRes = await executeScriptWithManagedSafeMode(manager, {
                 routerId: profile.id,
-                commandPath: "execute",
-                params,
+                script,
+                safeMode: args.safe_mode,
+                asString: args.as_string,
+                verifyAfter: args.verify_after,
+                verifyPing: args.verify_ping,
                 protocol: args.protocol,
                 timeoutMs: 65000,
               });
+              commitStatus = execRes.commitStatus;
 
-              const retText =
-                res.data && typeof res.data === "object" && !Array.isArray(res.data)
-                  ? String((res.data as Record<string, unknown>).ret ?? "").trim()
-                  : "";
-              if (
-                args.as_string &&
-                /^(?:syntax error \(|expected end of command)/i.test(retText)
-              ) {
-                throw new Error(`RouterOS /execute failed: ${retText}`);
-              }
-
-              // Optional post-flight verification
-              let verification: Record<string, unknown> | undefined;
-              if (args.verify_after || args.verify_ping) {
-                verification = {};
-                if (args.verify_after) {
-                  const idRes = await manager.queryMenu({
-                    routerId: profile.id,
-                    menuPath: "system/identity",
-                    proplist: ["name"],
-                    protocol: args.protocol,
-                  });
-                  verification.reachable = true;
-                  verification.identity = idRes.items[0]?.name;
-                }
-                if (args.verify_ping) {
-                  const pingRes = await manager.runCommand({
-                    routerId: profile.id,
-                    commandPath: "ping",
-                    params: { address: args.verify_ping, count: 2 },
-                    protocol: args.protocol,
-                    timeoutMs: 15000,
-                  });
-                  const rows = Array.isArray(pingRes.data)
-                    ? (pingRes.data as Record<string, unknown>[])
-                    : [pingRes.data as Record<string, unknown>];
-                  const received = rows.some(
-                    (r) =>
-                      Number(r.received ?? 0) > 0 ||
-                      (r.time !== undefined && String(r.status ?? "") !== "timeout")
-                  );
-                  verification.ping_target = args.verify_ping;
-                  verification.ping_ok = received;
-                  if (!received) {
-                    throw new Error(
-                      `Post-flight verify_ping to '${args.verify_ping}' failed (0 replies) on '${profile.id}'.`
-                    );
-                  }
-                }
+              if (!execRes.ok) {
+                status = "error";
+                errorText = execRes.error ?? "Execution failed";
+                progressCount++;
+                await progress.report(progressCount, totalSteps, `Failed on ${profile.id} (${commitStatus})`);
+                return {
+                  router: profile.id,
+                  protocol: execRes.protocol,
+                  status: "error",
+                  commit_status: commitStatus,
+                  durationMs: Date.now() - startedAt,
+                  safe_mode: args.safe_mode,
+                  safe_mode_estimate: execRes.safeModeEstimate,
+                  ...(preSnapshots[profile.id] ? { pre_snapshot_id: preSnapshots[profile.id] } : {}),
+                  ...(execRes.output !== undefined ? { output: execRes.output } : {}),
+                  error: errorText,
+                };
               }
 
               progressCount++;
@@ -1714,13 +1713,15 @@ Supports:
 
               return {
                 router: profile.id,
-                protocol: res.protocol,
+                protocol: execRes.protocol,
                 status: "ok",
+                commit_status: commitStatus,
                 durationMs: Date.now() - startedAt,
                 safe_mode: args.safe_mode,
+                safe_mode_estimate: execRes.safeModeEstimate,
                 ...(preSnapshots[profile.id] ? { pre_snapshot_id: preSnapshots[profile.id] } : {}),
-                ...(verification ? { verification } : {}),
-                output: res.data,
+                ...(execRes.verification ? { verification: execRes.verification } : {}),
+                output: execRes.output,
               };
             } catch (err) {
               status = "error";
@@ -1730,6 +1731,7 @@ Supports:
               return {
                 router: profile.id,
                 status: "error",
+                commit_status: commitStatus,
                 durationMs: Date.now() - startedAt,
                 safe_mode: args.safe_mode,
                 ...(preSnapshots[profile.id] ? { pre_snapshot_id: preSnapshots[profile.id] } : {}),
@@ -1742,7 +1744,7 @@ Supports:
                 protocol: args.protocol,
                 tool: "mikrotik_fleet_execute",
                 action: `fleet_execute:${args.execution_mode}`,
-                target: args.safe_mode ? "safe_mode" : "inline",
+                target: args.safe_mode ? `safe_mode:${commitStatus}` : "inline",
                 mutating: true,
                 status,
                 durationMs: Date.now() - startedAt,
@@ -1765,6 +1767,8 @@ Supports:
         let remainingPlan = plan;
         let canaryAborted = false;
 
+        let canaryOutcome: Record<string, unknown> | undefined;
+
         // Canary Phase (optional): execute & verify canary_router first
         if (args.canary_router) {
           const canaryItem = plan.find((p) => p.profile.id === args.canary_router)!;
@@ -1772,6 +1776,12 @@ Supports:
           await progress.report(progressCount, totalSteps, `Canary: executing on ${canaryItem.profile.id}...`);
           const canaryRes = await runSingleTarget(canaryItem);
           canaryRes.canary = true;
+          canaryOutcome = {
+            router: args.canary_router,
+            status: canaryRes.status,
+            commit_status: canaryRes.commit_status ?? (args.safe_mode ? "unknown" : "not_applicable"),
+            ...(canaryRes.error ? { error: canaryRes.error } : {}),
+          };
           executionResults.push(canaryRes);
           if (canaryRes.status !== "ok") {
             canaryAborted = true;
@@ -1779,7 +1789,8 @@ Supports:
               executionResults.push({
                 router: item.profile.id,
                 status: "skipped",
-                reason: `Skipped because canary_router '${args.canary_router}' failed`,
+                commit_status: "not_applicable",
+                reason: `Skipped because canary_router '${args.canary_router}' failed (canary commit_status=${String(canaryOutcome.commit_status)})`,
               });
             }
           }
@@ -1823,7 +1834,13 @@ Supports:
             execution_mode: args.execution_mode,
             safe_mode: args.safe_mode,
             validated_before_run: args.validate_first,
-            ...(args.canary_router ? { canary_router: args.canary_router, canary_aborted: canaryAborted } : {}),
+            ...(args.canary_router
+              ? {
+                  canary_router: args.canary_router,
+                  canary_aborted: canaryAborted,
+                  ...(canaryOutcome ? { canary_outcome: canaryOutcome } : {}),
+                }
+              : {}),
             ...(args.snapshot_before ? { pre_snapshots: preSnapshots } : {}),
             total: plan.length,
             succeeded,

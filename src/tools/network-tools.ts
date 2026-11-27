@@ -1,3 +1,4 @@
+import net from "node:net";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { RouterManager } from "../clients/router-manager.js";
@@ -16,6 +17,287 @@ import {
   executeCrudAction,
   runToolSafely,
 } from "./helpers.js";
+
+interface ParsedCidr {
+  family: 4 | 6;
+  value: bigint;
+  prefixLen: number;
+}
+
+function ipv4ToBigInt(ip: string): bigint | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  let out = 0n;
+  for (const p of parts) {
+    if (!/^\d+$/.test(p)) return null;
+    const n = Number.parseInt(p, 10);
+    if (n < 0 || n > 255) return null;
+    out = (out << 8n) | BigInt(n);
+  }
+  return out;
+}
+
+function ipv6ToBigInt(rawIp: string): bigint | null {
+  const ip = rawIp.split("%")[0];
+  if (!net.isIPv6(ip)) return null;
+  const halves = ip.split("::");
+  if (halves.length > 2) return null;
+  const parsePart = (s: string): bigint[] =>
+    s
+      ? s.split(":").flatMap((g) => {
+          if (g.includes(".")) {
+            const v4 = ipv4ToBigInt(g);
+            if (v4 === null) throw new Error("bad v4");
+            return [(v4 >> 16n) & 0xffffn, v4 & 0xffffn];
+          }
+          return [BigInt(Number.parseInt(g, 16))];
+        })
+      : [];
+  try {
+    const left = parsePart(halves[0] ?? "");
+    const right = halves.length === 2 ? parsePart(halves[1] ?? "") : [];
+    const fill = halves.length === 2 ? Math.max(0, 8 - left.length - right.length) : 0;
+    const groups = [...left, ...Array<bigint>(fill).fill(0n), ...right];
+    if (groups.length !== 8) return null;
+    let out = 0n;
+    for (const g of groups) {
+      if (g < 0n || g > 0xffffn) return null;
+      out = (out << 16n) | g;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+export function parseIpOrCidr(raw: string): ParsedCidr | null {
+  const clean = raw.trim();
+  const slashIdx = clean.indexOf("/");
+  const addr = (slashIdx >= 0 ? clean.slice(0, slashIdx) : clean).trim();
+  const ipFamily = net.isIP(addr);
+  if (ipFamily !== 4 && ipFamily !== 6) return null;
+  const maxBits = ipFamily === 4 ? 32 : 128;
+  let prefixLen = maxBits;
+  if (slashIdx >= 0) {
+    const lenStr = clean.slice(slashIdx + 1).trim();
+    if (!/^\d+$/.test(lenStr)) return null;
+    prefixLen = Number.parseInt(lenStr, 10);
+    if (prefixLen < 0 || prefixLen > maxBits) return null;
+  }
+  const value = ipFamily === 4 ? ipv4ToBigInt(addr) : ipv6ToBigInt(addr);
+  if (value === null) return null;
+  return { family: ipFamily, value, prefixLen };
+}
+
+function cidrMatchesQuery(
+  routeDstRaw: string,
+  query: ParsedCidr
+): { matches: boolean; exact: boolean; isMoreSpecificSubroute: boolean; prefixLen: number } {
+  const routeCidr = parseIpOrCidr(routeDstRaw);
+  if (!routeCidr || routeCidr.family !== query.family) {
+    return { matches: false, exact: false, isMoreSpecificSubroute: false, prefixLen: -1 };
+  }
+  const maxBits = query.family === 4 ? 32 : 128;
+  const minPrefix = Math.min(routeCidr.prefixLen, query.prefixLen);
+  const shift = BigInt(maxBits - minPrefix);
+  const sameNetwork = (routeCidr.value >> shift) === (query.value >> shift);
+  if (!sameNetwork) {
+    return { matches: false, exact: false, isMoreSpecificSubroute: false, prefixLen: routeCidr.prefixLen };
+  }
+  const exact = routeCidr.prefixLen === query.prefixLen && routeCidr.value === query.value;
+  // Query matches either a covering route (route prefix <= query prefix) or a sub-route inside query CIDR
+  const isSubroute = routeCidr.prefixLen > query.prefixLen;
+  return {
+    matches: true,
+    exact,
+    isMoreSpecificSubroute: isSubroute,
+    prefixLen: routeCidr.prefixLen,
+  };
+}
+
+function isRosTrue(val: unknown): boolean {
+  if (typeof val === "boolean") return val;
+  const s = String(val ?? "").trim().toLowerCase();
+  return s === "true" || s === "yes" || s === "1";
+}
+
+export interface RouteDiagnosticSummary {
+  total_examined: number;
+  matched_count: number;
+  active_routes: Record<string, unknown>[];
+  ecmp_groups: Array<{
+    dst_address: string;
+    routing_table: string;
+    next_hop_count: number;
+    immediate_gws: string[];
+    gateways: string[];
+  }>;
+  filtered_routes: Record<string, unknown>[];
+  unreachable_routes: Record<string, unknown>[];
+  candidate_inactive_routes: Record<string, unknown>[];
+  actual_next_hops: Array<{
+    dst_address: string;
+    routing_table: string;
+    vrf_interface?: string;
+    immediate_gw: string;
+    gateway?: string;
+    belongs_to?: string;
+    distance?: unknown;
+    ecmp: boolean;
+  }>;
+}
+
+/**
+ * Filter and classify `/routing/route` rows by prefix (CIDR / longest-prefix match),
+ * routing table / VRF, active vs filtered vs unreachable state, and ECMP next hops.
+ */
+export function analyzeRoutingRoutes(
+  rows: Record<string, unknown>[],
+  opts: {
+    prefix?: string;
+    routingTable?: string;
+    vrfInterface?: string;
+    includeFiltered?: boolean;
+    includeInactive?: boolean;
+  }
+): RouteDiagnosticSummary {
+  const queryCidr = opts.prefix ? parseIpOrCidr(opts.prefix) : null;
+  if (opts.prefix && !queryCidr) {
+    throw new Error(`Invalid IP/CIDR prefix '${opts.prefix}'.`);
+  }
+
+  let matched = rows.filter((r) => {
+    if (opts.routingTable) {
+      const rt = String(r["routing-table"] ?? "");
+      if (rt !== opts.routingTable && String(r["vrf-interface"] ?? "") !== opts.routingTable) {
+        return false;
+      }
+    }
+    if (opts.vrfInterface) {
+      if (String(r["vrf-interface"] ?? "") !== opts.vrfInterface) {
+        return false;
+      }
+    }
+    if (queryCidr) {
+      const dst = String(r["dst-address"] ?? "");
+      return cidrMatchesQuery(dst, queryCidr).matches;
+    }
+    return true;
+  });
+
+  // Sort most-specific prefix first, then active first, then lowest distance
+  matched = [...matched].sort((a, b) => {
+    const ca = parseIpOrCidr(String(a["dst-address"] ?? ""));
+    const cb = parseIpOrCidr(String(b["dst-address"] ?? ""));
+    const pa = ca ? ca.prefixLen : -1;
+    const pb = cb ? cb.prefixLen : -1;
+    if (pb !== pa) return pb - pa;
+    const aa = isRosTrue(a.active) ? 1 : 0;
+    const ab = isRosTrue(b.active) ? 1 : 0;
+    if (ab !== aa) return ab - aa;
+    return Number(a.distance ?? 999) - Number(b.distance ?? 999);
+  });
+
+  const activeRoutes: Record<string, unknown>[] = [];
+  const filteredRoutes: Record<string, unknown>[] = [];
+  const unreachableRoutes: Record<string, unknown>[] = [];
+  const candidateInactiveRoutes: Record<string, unknown>[] = [];
+
+  for (const r of matched) {
+    const active = isRosTrue(r.active);
+    const filtered =
+      isRosTrue(r.filtered) || String(r.contribution ?? "").toLowerCase() === "filtered";
+    const unreachable =
+      isRosTrue(r.unreachable) ||
+      (!active &&
+        !filtered &&
+        !isRosTrue(r.disabled) &&
+        !isRosTrue(r.blackhole) &&
+        !r["immediate-gw"]);
+
+    if (active) {
+      activeRoutes.push(r);
+    } else if (filtered) {
+      if (opts.includeFiltered !== false) filteredRoutes.push(r);
+    } else if (unreachable) {
+      if (opts.includeInactive !== false) unreachableRoutes.push(r);
+    } else if (opts.includeInactive !== false) {
+      candidateInactiveRoutes.push(r);
+    }
+  }
+
+  // Group ECMP active routes or routes whose immediate-gw lists multiple gateways
+  const ecmpMap = new Map<
+    string,
+    { dst_address: string; routing_table: string; immediate_gws: Set<string>; gateways: Set<string>; rows: number }
+  >();
+  for (const r of activeRoutes) {
+    const dst = String(r["dst-address"] ?? "");
+    const rt = String(r["routing-table"] ?? "main");
+    const key = `${rt}|${dst}`;
+    const entry = ecmpMap.get(key) ?? {
+      dst_address: dst,
+      routing_table: rt,
+      immediate_gws: new Set<string>(),
+      gateways: new Set<string>(),
+      rows: 0,
+    };
+    entry.rows++;
+    const imm = String(r["immediate-gw"] ?? "").trim();
+    if (imm) {
+      for (const hop of imm.split(",").map((s) => s.trim()).filter(Boolean)) {
+        entry.immediate_gws.add(hop);
+      }
+    }
+    const gw = String(r.gateway ?? "").trim();
+    if (gw) {
+      for (const g of gw.split(",").map((s) => s.trim()).filter(Boolean)) {
+        entry.gateways.add(g);
+      }
+    }
+    ecmpMap.set(key, entry);
+  }
+
+  const ecmpKeys = new Set<string>();
+  const ecmpGroups = Array.from(ecmpMap.entries())
+    .filter(([, e]) => e.rows > 1 || e.immediate_gws.size > 1)
+    .map(([key, e]) => {
+      ecmpKeys.add(key);
+      return {
+        dst_address: e.dst_address,
+        routing_table: e.routing_table,
+        next_hop_count: Math.max(e.rows, e.immediate_gws.size),
+        immediate_gws: Array.from(e.immediate_gws),
+        gateways: Array.from(e.gateways),
+      };
+    });
+
+  const actualNextHops = activeRoutes.map((r) => {
+    const dst = String(r["dst-address"] ?? "");
+    const rt = String(r["routing-table"] ?? "main");
+    return {
+      dst_address: dst,
+      routing_table: rt,
+      ...(r["vrf-interface"] ? { vrf_interface: String(r["vrf-interface"]) } : {}),
+      immediate_gw: String(r["immediate-gw"] ?? ""),
+      ...(r.gateway ? { gateway: String(r.gateway) } : {}),
+      ...(r["belongs-to"] ? { belongs_to: String(r["belongs-to"]) } : {}),
+      ...(r.distance !== undefined ? { distance: r.distance } : {}),
+      ecmp: isRosTrue(r.ecmp) || ecmpKeys.has(`${rt}|${dst}`),
+    };
+  });
+
+  return {
+    total_examined: rows.length,
+    matched_count: matched.length,
+    active_routes: activeRoutes,
+    ecmp_groups: ecmpGroups,
+    filtered_routes: filteredRoutes,
+    unreachable_routes: unreachableRoutes,
+    candidate_inactive_routes: candidateInactiveRoutes,
+    actual_next_hops: actualNextHops,
+  };
+}
 
 export function registerNetworkTools(
   server: McpServer,
@@ -304,6 +586,7 @@ export function registerNetworkTools(
       ...RouterParamShape,
       target: z
         .enum([
+          "routing_route",
           "ip_route",
           "ipv6_route",
           "routing_table",
@@ -318,7 +601,7 @@ export function registerNetworkTools(
           "bfd_session",
           "routing_filter_rule",
         ])
-        .describe("RouterOS 7 routing subsystem menu"),
+        .describe("RouterOS 7 routing subsystem menu ('routing_route' is the unified read-only RIB view /routing/route)"),
       action: z.enum(["list", "add", "set", "remove", "enable", "disable"]),
       id: z.string().optional().describe("Item .id or name"),
       params: AnyParamsRecordSchema.describe("Route/routing parameters for add/set"),
@@ -348,7 +631,13 @@ export function registerNetworkTools(
     },
     async (args) =>
       runToolSafely(async () => {
+        if (args.target === "routing_route" && args.action !== "list") {
+          throw new Error(
+            "/routing/route is the unified read-only RIB view and only supports action='list'. To configure static routes, target 'ip_route' or 'ipv6_route'."
+          );
+        }
         const menuMap: Record<string, string> = {
+          routing_route: "routing/route",
           ip_route: "ip/route",
           ipv6_route: "ipv6/route",
           routing_table: "routing/table",
@@ -376,6 +665,121 @@ export function registerNetworkTools(
           protocol: args.protocol,
           limit: args.limit,
           offset: args.offset,
+          responseFormat: args.response_format,
+        });
+      })
+  );
+
+  const DiagnoseRouteSchema = z
+    .object({
+      ...RouterParamShape,
+      prefix: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("IPv4/IPv6 CIDR prefix or target host IP (e.g. '10.20.0.0/16', '8.8.8.8', '2001:db8::1')"),
+      routing_table: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Filter by RouterOS routing table / VRF table (e.g. 'main', 'vrf-blue')"),
+      vrf_interface: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional filter by VRF interface name (vrf-interface)"),
+      afi: z
+        .enum(["all", "ip", "ip6"])
+        .default("all")
+        .describe("Address family filter ('all', 'ip', or 'ip6')"),
+      include_filtered: z
+        .boolean()
+        .default(true)
+        .describe("Include routes rejected/filtered by routing filters (default: true)"),
+      include_inactive: z
+        .boolean()
+        .default(true)
+        .describe("Include unreachable and non-active candidate routes (default: true)"),
+      protocol: ProtocolSchema,
+      response_format: ResponseFormatSchema,
+    })
+    .strict();
+
+  server.registerTool(
+    "mikrotik_diagnose_route",
+    {
+      title: "Diagnose RouterOS 7 Routing Table / Prefix / VRF (/routing/route)",
+      description: `Read RouterOS 7.24+ unified /routing/route table by prefix (exact + longest-prefix CIDR match) and VRF/routing-table.
+
+Shows active routes, actual resolved next hops (immediate-gw), ECMP multipath groups, filtered routes, unreachable routes, and inactive candidates.`,
+      inputSchema: DiagnoseRouteSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      runToolSafely(async () => {
+        const filterParams: Record<string, string> = {};
+        if (args.afi !== "all") {
+          filterParams.afi = args.afi;
+        }
+        const res = await manager.queryMenu({
+          routerId: resolveRouterParam(args),
+          menuPath: "routing/route",
+          proplist: [
+            ".id",
+            "dst-address",
+            "gateway",
+            "immediate-gw",
+            "routing-table",
+            "vrf-interface",
+            "afi",
+            "belongs-to",
+            "contribution",
+            "distance",
+            "scope",
+            "target-scope",
+            "active",
+            "filtered",
+            "unreachable",
+            "disabled",
+            "static",
+            "connect",
+            "bgp",
+            "ospf",
+            "ecmp",
+            "blackhole",
+            "hw-offloaded",
+          ],
+          filterParams: Object.keys(filterParams).length > 0 ? filterParams : undefined,
+          protocol: args.protocol,
+          readOnly: true,
+        });
+
+        const summary = analyzeRoutingRoutes(res.items, {
+          prefix: args.prefix,
+          routingTable: args.routing_table,
+          vrfInterface: args.vrf_interface,
+          includeFiltered: args.include_filtered,
+          includeInactive: args.include_inactive,
+        });
+
+        return buildSingleResult({
+          title: `Route Diagnostics${args.prefix ? ` (${args.prefix})` : ""}${args.routing_table ? ` [${args.routing_table}]` : ""}`,
+          router: res.routerId,
+          protocol: res.protocol,
+          data: {
+            query: {
+              prefix: args.prefix ?? null,
+              routing_table: args.routing_table ?? null,
+              vrf_interface: args.vrf_interface ?? null,
+              afi: args.afi,
+            },
+            ...summary,
+          },
           responseFormat: args.response_format,
         });
       })

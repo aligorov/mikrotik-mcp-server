@@ -5,10 +5,13 @@ import { RouterManager } from "../clients/router-manager.js";
 import {
   ProtocolSchema,
   ResponseFormatSchema,
+  RouterParamShape,
   buildSingleResult,
   createProgressReporter,
+  resolveRouterParam,
   runToolSafely,
 } from "./helpers.js";
+import { analyzeFirmwareChangelog } from "./changelog-analyzer.js";
 
 function escapeRosString(val: string): string {
   return val
@@ -469,6 +472,14 @@ Optionally set 'generate_sync_script=true' to produce draft idempotent .rsc scri
         .boolean()
         .default(false)
         .describe("Run /system/package/update/check-for-updates once on each router in parallel before reading status"),
+      include_changelog: z
+        .boolean()
+        .default(false)
+        .describe("Fetch official RouterOS changelog analysis (fixed vs not yet fixed on current firmware) per unique installed version"),
+      include_upstream_preview: z
+        .boolean()
+        .default(true)
+        .describe("When include_changelog=true and a router is on channel latest, also compare against testing/development for pending fixes"),
       protocol: ProtocolSchema,
       response_format: ResponseFormatSchema,
     })
@@ -613,6 +624,34 @@ Highlights version skew across nodes (critical for VRRP HA conntrack sync) and p
           (r) => "ros_upgrade_available" in r && r.ros_upgrade_available
         ).length;
 
+        let changelogAnalyses: Record<string, unknown> | undefined;
+        if (args.include_changelog) {
+          changelogAnalyses = {};
+          for (const row of rows) {
+            if (!row.reachable || !("installed_version" in row) || !row.installed_version) {
+              continue;
+            }
+            const report = await analyzeFirmwareChangelog({
+              installedVersion: String(row.installed_version),
+              channel: row.channel ? String(row.channel) : "stable",
+              targetVersion: row.latest_version ? String(row.latest_version) : undefined,
+              boardName: row.board ? String(row.board) : undefined,
+              currentFirmware: row.current_firmware ? String(row.current_firmware) : undefined,
+              upgradeFirmware: row.upgrade_firmware ? String(row.upgrade_firmware) : undefined,
+              includeUpstreamPreview: args.include_upstream_preview,
+              lookbackReleases: 4,
+            });
+            changelogAnalyses[row.router] = {
+              installed_version: report.installed_version,
+              compared_target_version: report.compared_target_version,
+              fixed_cves: report.fixed_cves,
+              pending_cves: report.pending_cves,
+              summary: report.summary,
+              warnings: report.warnings,
+            };
+          }
+        }
+
         return buildSingleResult({
           title: `Fleet Updates Matrix (${distinctVersions.length <= 1 ? "Version Parity OK" : `${distinctVersions.length} Versions Skew`}, ${rosPending} ROS / ${fwPending} FW pending)`,
           router: "fleet",
@@ -623,7 +662,160 @@ Highlights version skew across nodes (critical for VRRP HA conntrack sync) and p
             ros_upgrades_available: rosPending,
             firmware_upgrades_needed: fwPending,
             routers: rows,
+            ...(changelogAnalyses ? { changelog_summary_by_router: changelogAnalyses } : {}),
           },
+          responseFormat: args.response_format,
+        });
+      })
+  );
+
+  const AnalyzeFirmwareChangelogSchema = z
+    .object({
+      ...RouterParamShape,
+      routers: z
+        .array(z.string().min(1).max(64))
+        .max(50)
+        .optional()
+        .describe("Optional router IDs to inspect"),
+      all_routers: z
+        .boolean()
+        .default(false)
+        .describe("Analyze changelogs for all configured routers"),
+      installed_version: z
+        .string()
+        .optional()
+        .describe("Optional manual installed RouterOS version override (e.g. '7.25.2') for offline/what-if checks"),
+      target_version: z
+        .string()
+        .optional()
+        .describe("Optional target version override (e.g. '7.26beta8' or '7.25.2')"),
+      channel: z
+        .enum(["long-term", "stable", "testing", "development"])
+        .optional()
+        .describe("Optional update channel override"),
+      include_upstream_preview: z
+        .boolean()
+        .default(true)
+        .describe("When router is already on latest in its channel, also inspect testing/development head to show upcoming fixes not yet backported (default: true)"),
+      keywords: z
+        .array(z.string().min(1).max(64))
+        .max(20)
+        .optional()
+        .describe("Optional keywords/subsystems/CVE filters (e.g. ['rest', 'vrrp', 'bridge', 'rb5009', 'cve'])"),
+      lookback_releases: z
+        .number()
+        .int()
+        .min(1)
+        .max(20)
+        .default(5)
+        .describe("How many recent releases at/below current firmware to include under 'fixed_in_current_firmware' (default 5)"),
+      protocol: ProtocolSchema,
+      response_format: ResponseFormatSchema,
+    })
+    .strict();
+
+  server.registerTool(
+    "mikrotik_analyze_firmware_changelog",
+    {
+      title: "Analyze Official RouterOS Firmware Changelogs (Fixed vs Pending)",
+      description: `Compare each router's installed RouterOS version & RouterBOARD firmware against official MikroTik changelogs (upgrade.mikrotik.com / cdn.mikrotik.com).
+
+Clearly separates:
+  - 'fixed_in_current_firmware': bugs, stability fixes, and CVEs already fixed in <= installed_version
+  - 'unfixed_on_current_firmware': known bugs and CVEs still unresolved on the current version (fixed only in newer channel/upstream releases)
+  - 'routerboot_upgrade_needed': RouterBOARD BIOS parity check ('current-firmware' vs 'upgrade-firmware')`,
+      inputSchema: AnalyzeFirmwareChangelogSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      runToolSafely(async () => {
+        if (args.installed_version && !args.all_routers && !args.routers?.length) {
+          const report = await analyzeFirmwareChangelog({
+            installedVersion: args.installed_version,
+            channel: args.channel ?? "stable",
+            targetVersion: args.target_version,
+            includeUpstreamPreview: args.include_upstream_preview,
+            keywords: args.keywords,
+            lookbackReleases: args.lookback_releases,
+          });
+          return buildSingleResult({
+            title: `RouterOS Changelog Analysis (${report.installed_version} -> ${report.compared_target_version})`,
+            router: "manual",
+            protocol: "gateway",
+            data: report,
+            responseFormat: args.response_format,
+          });
+        }
+
+        const targetProfiles = args.all_routers
+          ? manager.registry.list()
+          : args.routers && args.routers.length > 0
+            ? Array.from(new Set(args.routers)).map((id) => manager.registry.resolve(id))
+            : [manager.registry.resolve(resolveRouterParam(args))];
+
+        if (targetProfiles.length === 0) {
+          throw new Error("No routers matched for firmware changelog analysis.");
+        }
+
+        const analyses = await Promise.all(
+          targetProfiles.map(async (profile) => {
+            try {
+              const proto = manager.resolveProtocol(profile, args.protocol);
+              const [res, rb, upd] = await Promise.all([
+                querySafe(manager, profile.id, "system/resource", ["version", "board-name"], proto),
+                querySafe(manager, profile.id, "system/routerboard", ["model", "current-firmware", "upgrade-firmware"], proto),
+                querySafe(manager, profile.id, "system/package/update", ["channel", "installed-version", "latest-version"], proto),
+              ]);
+              const r0 = Array.isArray(res) ? res[0] : undefined;
+              const rb0 = Array.isArray(rb) ? rb[0] : undefined;
+              const u0 = Array.isArray(upd) ? upd[0] : undefined;
+
+              const installed = String(
+                args.installed_version ?? u0?.["installed-version"] ?? r0?.version ?? "unknown"
+              );
+              const channel = String(args.channel ?? u0?.channel ?? "stable");
+              const target = args.target_version ?? (u0?.["latest-version"] ? String(u0["latest-version"]) : undefined);
+
+              const report = await analyzeFirmwareChangelog({
+                installedVersion: installed,
+                channel,
+                targetVersion: target,
+                boardName: r0?.["board-name"] ? String(r0["board-name"]) : rb0?.model ? String(rb0.model) : undefined,
+                currentFirmware: rb0?.["current-firmware"] ? String(rb0["current-firmware"]) : undefined,
+                upgradeFirmware: rb0?.["upgrade-firmware"] ? String(rb0["upgrade-firmware"]) : undefined,
+                includeUpstreamPreview: args.include_upstream_preview,
+                keywords: args.keywords,
+                lookbackReleases: args.lookback_releases,
+              });
+              return {
+                router: profile.id,
+                reachable: Boolean(r0),
+                board: r0?.["board-name"] ?? rb0?.model,
+                ...report,
+              };
+            } catch (err) {
+              return {
+                router: profile.id,
+                reachable: false,
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+          })
+        );
+
+        const isSingle = analyses.length === 1 && !args.all_routers && !args.routers?.length;
+        return buildSingleResult({
+          title: isSingle
+            ? `RouterOS Changelog Analysis: ${analyses[0].router}`
+            : `Fleet RouterOS Changelog Analysis (${analyses.length} router(s))`,
+          router: isSingle ? String(analyses[0].router) : "fleet",
+          protocol: "gateway",
+          data: isSingle ? analyses[0] : { total: analyses.length, routers: analyses },
           responseFormat: args.response_format,
         });
       })

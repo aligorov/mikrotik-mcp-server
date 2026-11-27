@@ -6,14 +6,15 @@ const ROS7_API_REFERENCE = `# MikroTik RouterOS 7.24+ Official API & REST API Re
 
 Official documentation: https://manual.mikrotik.com/ (and legacy RouterOS portal https://help.mikrotik.com/docs/spaces/ROS/pages/328059/RouterOS).
 
-## 1. User Group Policies Required
+## 1. User Group Policies Required (Separated Read & Write Recommended)
 To connect via REST API and Binary API in RouterOS 7.24+:
-- User group MUST have BOTH \`rest-api\` and \`api\` policies (plus \`read\`, \`write\`, \`test\`, \`ftp\`, \`sensitive\` as needed).
-- Example:
-  \`/user/group/add name=mcp policy=read,write,test,ftp,api,rest-api,!local,!telnet,!ssh,!winbox\`
+- Dedicated **read-only account** (\`readUsername\` / \`readPassword\`): \`/user/group/add name=mcp-read policy=read,api,rest-api,!write,!local,!telnet,!ssh,!winbox\`
+- Write / full automation account (\`username\` / \`password\`): \`/user/group/add name=mcp-write policy=read,write,test,ftp,api,rest-api,!local,!telnet,!ssh,!winbox\`
+- Separating read and write accounts lets RouterOS itself reject writes attempted via the read account, and allows read-only REST traffic to queue independently from writes.
 
 ## 2. REST API (/rest)
 - Served by \`www\` (HTTP) or \`www-ssl\` (HTTPS), granularly toggled in \`/ip/service/webserver\` (\`rest-plain\`, \`rest-secure\`).
+- RouterOS processes REST requests per user sequentially — the gateway serializes REST concurrency at 1 request at a time per (router, account).
 - Auth: HTTP Basic Auth. Always send \`Content-Type: application/json\` when sending a body (otherwise 415).
 - HTTP Methods:
   - \`GET /rest/<menu>\` or \`GET /rest/<menu>/<id>\`: print records (supports \`?.proplist=a,b\`).
@@ -23,29 +24,31 @@ To connect via REST API and Binary API in RouterOS 7.24+:
   - \`POST /rest/<menu>/<cmd>\`: execute any command, including \`print\` with JSON body \`{ ".proplist": "a,b", ".query": [...], "order-by": "..." }\` and singleton \`set\` (e.g. \`POST /rest/ip/dns/set\`).
 - REST \`.query\` RPN stack operators: \`#&\` (AND), \`#|\` (OR), \`!\` (NOT). Example: \`["chain=dstnat", "chain=srcnat", "#|"]\`.
 - ROS 7.24+ \`order-by\` on \`print\`: up to 3 fields, prefix \`-\` for descending (e.g. \`"-link-downs,name"\`).
-- Hard 60-second request limit in REST API -> returns \`400 Session closed\`. Use \`/execute\` without \`as-string\` for async tasks, or use Binary API.
+- Hard 60-second request limit in REST API -> returns \`400 Session closed\`. Client timeouts do NOT abort an already-started RouterOS command; after a mutating timeout, reconcile router state before retrying.
 - File reads > 60 KiB: use \`POST /rest/file/read\` with \`{"file": "...", "chunk-size": "32768", "offset": "0"}\`.
 
 ## 3. Binary API (8728 plaintext / 8729 api-ssl TLS)
 - Length-prefixed words, sentences terminated by \`0x00\`.
 - Single-step login: \`/login\` with \`=name=\` and \`=password=\`.
 - Reply types: \`!re\`, \`!done\`, \`!trap\` (\`=message=\`, \`=category=\`), \`!fatal\`, and \`!empty\` (introduced ROS 7.18+).
-- Required for session-bound \`mikrotik_safe_mode\` (\`take\`/\`release\`/\`unroll\`) and streaming diagnostics (\`/interface/monitor-traffic\`, \`/tool/torch\`, \`/tool/profile\`, \`/log/listen\`) with \`.tag\` multiplexing and \`/cancel\`.
+- Required for session-bound \`mikrotik_safe_mode\` (\`take\`/\`release\`/\`unroll\`) and streaming diagnostics (\`/interface/monitor-traffic\`, \`/tool/torch\`, \`/tool/profile\`, \`/log/listen\`). Note: \`/tool/torch\` temporarily disables IPv4 FastTrack while active, and \`/interface/monitor-traffic once\` works over REST as well.
 
-## 4. Gateway Safety & Fleet Features (v2.0)
-- **Config Time-Machine**: \`mikrotik_config_snapshots\` stores \`.rsc\` snapshots locally on the gateway volume and computes clean unified diffs against live routers.
-- **Fleet Execution**: \`mikrotik_fleet_execute\` supports \`per_router_scripts\`, \`per_router_vars\` (\`{{router.id}}\`, \`{{vars.key}}\`), \`canary_router\`, \`snapshot_before=true\`, \`validate_first=true\`, \`safe_mode=true\`, and \`verify_after\` / \`verify_ping\`.
-- **Read-Only Access**: Tokens configured in \`MCP_READONLY_TOKENS\` (or \`MCP_READONLY_MODE=true\`) are restricted to read-only inspection, audits, topology, and diagnostics.
+## 4. Gateway Safety, Persistence & Diagnostics (v2.0)
+- **SQLite Single Source of Truth**: Settings, router profiles, and SHA-256 Bearer token policies persist in SQLite (\`MCP_DB_PATH\` / \`--db-path\`), managed via \`mikrotik_manage_gateway_policy\`. ENV/YAML seeds once when DB is empty.
+- **Snapshots & Backups**: \`.rsc\` (\`mikrotik_config_snapshots\` / \`mikrotik_export_config\`) is for comparison and migration; encrypted \`.backup\` (\`mikrotik_manage_files_and_backups action='save_backup'\`) is for same-device / same-version disaster recovery. Fleet execution aborts if a requested pre-snapshot is truncated or contains \`#error exporting\`.
+- **Safe Mode Limits**: Safe Mode retains at most **100 changes**; verify checks (\`verify_after\`, \`verify_ping\`) run strictly BEFORE \`/safe-mode/release\`, reporting \`commit_status\` (\`committed\` | \`rolled_back\` | \`unknown\`).
+- **Route, Switching & Changelog Tools**: Use \`mikrotik_diagnose_route\` (\`/routing/route\` prefix/VRF/ECMP/filtered/unreachable), \`mikrotik_diagnostics\` (\`stp_status\`, \`lacp_status\`), and \`mikrotik_analyze_firmware_changelog\`.
+- **Read-Only Access**: Tokens with \`readonly\` role (or \`MCP_READONLY_MODE=true\`) are restricted to non-mutating inspection, audits, topology, and diagnostics.
 `;
 
 const ROS7_SCRIPTING_GUIDE = `# MikroTik RouterOS 7.24+ Scripting Best Practices
 
 1. **Error handling (ROS 7)**: Use \`:onerror errVar in={ ... } do={ ... }\` (and optional \`:onerror err,attr in={...} do={...}\` for fetch HTTP code/headers) instead of legacy v6 \`:do {} on-error={}\`.
-2. **Atomic Safe Mode (ROS 7.18+)**: Pass \`safe_mode=true\` to \`mikrotik_execute_script\` or \`mikrotik_fleet_execute\` to automatically wrap changes in \`/safe-mode/take on-error=unroll ... /safe-mode/release\` with automatic \`/safe-mode/unroll\` on failure.
+2. **Atomic Safe Mode (ROS 7.18+, 100-change limit)**: Pass \`safe_mode=true\` to \`mikrotik_execute_script\` or \`mikrotik_fleet_execute\`. Verification runs strictly BEFORE \`/safe-mode/release\` (\`verify_after\`, \`verify_ping\`); keep batches well below 100 configuration mutations.
 3. **Retries**: Use built-in \`:retry command={ ... } delay=1 max=3\`.
 4. **Arrays & Membership (ROS 7.24+)**: Use \`in\` and \`has\` array operators, and \`order-by=\` on \`print\` (up to 3 properties, \`-\` for descending).
 5. **Scheduler (ROS 7.24+)**: \`days\` is supported as an interval modifier alongside \`w\`, \`d\`, \`h\`, \`m\`, \`s\`.
-6. **Live Syntax Validation**: Before saving or running scripts, validate via \`mikrotik_validate_script\` (or \`mikrotik_fleet_execute(dry_run=true)\`) which runs \`/console/inspect request=error\` against the exact target router(s).
+6. **Live Syntax Validation**: Before saving or running scripts, validate via \`mikrotik_validate_script\` (or \`mikrotik_fleet_execute(dry_run=true)\`), which uses \`/console/inspect request=highlight\` plus \`/import verbose=yes dry-run\` for \`.rsc\` and fails closed on \`unknown\` results.
 7. **Fleet Templates**: In \`mikrotik_fleet_execute\`, write a single script using \`{{router.id}}\`, \`{{router.host}}\`, \`{{router.tags}}\`, and \`{{vars.<name>}}\` with \`per_router_vars\`.
 8. **Idempotency**: Always check existing items (\`[find where ...]\`) before \`add\` so scripts can safely re-run.
 `;

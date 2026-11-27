@@ -14,9 +14,9 @@ RUN APP_VERSION="$(node -p "require('./package.json').version")" && \
       --define:process.env.MIKROTIK_MCP_VERSION="\"${APP_VERSION}\"" \
       --outfile=/build/index.cjs
 
-FROM alpine:3.20
+FROM alpine:3.21
 
-ARG APP_VERSION=2.0.4
+ARG APP_VERSION=2.0.5
 
 LABEL org.opencontainers.image.source="https://github.com/aligorov/routeros-aligorov" \
       org.opencontainers.image.version="${APP_VERSION}" \
@@ -28,6 +28,7 @@ ENV NODE_ENV=production \
     MCP_HOST=0.0.0.0 \
     MCP_PORT=3000 \
     MCP_PATH=/mcp \
+    MCP_DB_PATH=/app/data/gateway.db \
     MCP_AUDIT_LOG_PATH=/app/data/mcp-audit.jsonl \
     MCP_SNAPSHOT_DIR=/app/data/snapshots \
     MIKROTIK_ROUTER_AUDIT_LOG=true \

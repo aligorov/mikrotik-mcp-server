@@ -41,7 +41,7 @@ function resolveServerVersion(): string {
   } catch {
     // Fallback when running as a standalone bundle without package.json nearby
   }
-  return "2.0.4";
+  return "2.0.5";
 }
 
 export const SERVER_VERSION = resolveServerVersion();
@@ -180,8 +180,8 @@ function installAuditToolWrapper(server: McpServer, manager: RouterManager, life
         }
       }
 
-      // Gateway Policy Gate: Read-Only session enforcement
-      if (lifecycle.accessMode === "readonly") {
+      // Gateway Policy Gate: Read-Only session / DB policy enforcement
+      if (manager.getEffectiveAccessMode(lifecycle.accessMode ?? "admin") === "readonly") {
         const snapGuardErr =
           name === "mikrotik_config_snapshots"
             ? checkReadOnlySnapshotGuard(manager, resolvedRouter, rawArgs)
@@ -209,7 +209,10 @@ function installAuditToolWrapper(server: McpServer, manager: RouterManager, life
       }
 
       // Gateway Policy Gate: Power action (reboot/shutdown) protection
-      if (lifecycle.denyPowerActions && isPowerActionInvocation(name, rawArgs)) {
+      if (
+        manager.getEffectiveDenyPowerActions(Boolean(lifecycle.denyPowerActions)) &&
+        isPowerActionInvocation(name, rawArgs)
+      ) {
         const denyMsg =
           "Access denied: router reboot/shutdown power actions are blocked by gateway policy (MCP_DENY_POWER_ACTIONS=true).";
         manager.auditLogger.record({

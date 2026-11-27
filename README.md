@@ -154,49 +154,52 @@ node dist/index.js --stdio --config ./routers.yaml
 
 ## Capabilities Overview
 
-### 46 MCP Tools
+### 49 MCP Tools
 
-- **Gateway, Profiles & Discovery**:
+- **Gateway, Profiles, Policy & Discovery**:
   - `mikrotik_list_routers` — list configured router profiles and health overview
-  - `mikrotik_test_connection` — probe REST and/or Binary API connectivity across single or multiple fleet routers
-  - `mikrotik_manage_router_profile` — add, update, remove, set/clear default router profiles with atomic persistence
+  - `mikrotik_test_connection` — probe REST, Binary API, and separated read-only account connectivity across single or fleet routers
+  - `mikrotik_manage_router_profile` — add, update, remove, set/clear default router profiles with atomic SQLite/file persistence
+  - `mikrotik_manage_gateway_policy` — inspect and update SQLite gateway settings and SHA-256 Bearer token policies (`get`, `update_settings`, `upsert_token_policy`, `enable_token_policy`, `disable_token_policy`, `revoke_token_policy`)
   - `mikrotik_discover_routers` — multi-vector auto-discovery (MNDP/LLDP, WireGuard peers, OSPF, BGP, DHCP leases) with safe probing and auto-registration
 - **Security & Hardening**:
   - `mikrotik_security_audit` — comprehensive 10+ vector automated security audit (0–100 hardening score, actionable remediation commands)
   - `mikrotik_safe_mode` — RouterOS 7.18+ native Safe Mode controller (`status`, `take on-error=unroll`, `release`, `unroll`)
-- **Fleet Orchestration & Config Time-Machine**:
-  - `mikrotik_config_snapshots` — capture, list, read, and diff local configuration `.rsc` snapshots with automatic banner stripping
+- **Fleet Orchestration, Changelog Analysis & Config Time-Machine**:
+  - `mikrotik_config_snapshots` — capture, list, read, and diff local configuration `.rsc` snapshots with partial-export detection (`truncated`, `#error exporting`)
   - `mikrotik_fleet_diff` — N-way multiset drift comparison against baseline golden router + idempotent `.rsc` sync generator
-  - `mikrotik_fleet_updates` — cross-fleet RouterOS version and RouterBOOT firmware alignment matrix
-  - `mikrotik_fleet_execute` — parallel/sequential script rollout with canary testing (`canary_router`), dynamic template interpolation (`{{router.id}}`, `{{vars.xxx}}`), pre-change snapshots, and post-flight verification
+  - `mikrotik_fleet_updates` — cross-fleet RouterOS version, RouterBOOT firmware alignment, and optional official changelog analysis
+  - `mikrotik_analyze_firmware_changelog` — analyze official RouterOS changelogs (`fixed_in_current_firmware` vs `unfixed_on_current_firmware`, CVEs, and RouterBOOT parity)
+  - `mikrotik_fleet_execute` — parallel/sequential script rollout with canary testing (`canary_router`), verify-before-release Safe Mode (`committed` | `rolled_back` | `unknown`), 100-change limit warnings, incomplete pre-snapshot abort, and template interpolation (`{{router.id}}`, `{{vars.xxx}}`)
   - `mikrotik_fleet_overview` — fail-fast cross-router status and interconnect map
   - `mikrotik_compare_routers` — side-by-side section-by-section router comparison
 - **Observability, Monitoring & Network Topology**:
   - `mikrotik_topology_map` — live L2/L3/WireGuard/VRRP/BGP/OSPF network topology graph in Mermaid and JSON formats
-  - `mikrotik_fleet_incidents` — fleet incident management, status querying, and manual health sweep
+  - `mikrotik_fleet_incidents` — fleet incident management with real RouterOS 7.24+ VRRP role tracking (`master`, `backup`, `failure`, `invalid`) and poll-failure incident preservation
   - `mikrotik_router_snapshot` — comprehensive state snapshot (system, storage health, NAND flash wear, interfaces, routing, firewall)
   - `mikrotik_watch_logs` — real-time streaming RouterOS log listener
   - `mikrotik_analyze_logs` — single-router or cross-fleet log pattern analysis
   - `mikrotik_manage_logging` — `/system/logging` and logging actions
 - **Universal Protocol & Script Primitives**:
   - `mikrotik_console_inspect` — syntax validation and command execution via console inspector
-  - `mikrotik_rest_request` — direct RouterOS 7 REST API call
+  - `mikrotik_rest_request` — direct RouterOS 7 REST API call (1-concurrent per `(device, account)` queue, 60s ceiling awareness)
   - `mikrotik_api_command` — direct RouterOS Binary API sentence execution
-  - `mikrotik_execute_script` — run RouterOS scripts with optional `:onerror` Safe Mode auto-rollback
-  - `mikrotik_validate_script` — pre-flight syntax check via `/console/inspect request=error`
-  - `mikrotik_export_config` — multi-page chunked `/export` configuration exporter
+  - `mikrotik_execute_script` — run RouterOS scripts with managed Safe Mode and explicit `commit_status`
+  - `mikrotik_validate_script` — fail-closed pre-flight syntax check via `/console/inspect request=highlight` plus `/import verbose=yes dry-run` for `.rsc`
+  - `mikrotik_export_config` — multi-page chunked `/export` exporter with partial-export detection and `.rsc` vs encrypted `.backup` guidance
   - `mikrotik_item_action` — universal CRUD item manipulator across any RouterOS menu path
 - **System, Services, Users, Files & Containers**:
   - `mikrotik_system_info` — hardware, resources, RouterBOARD, and package information
   - `mikrotik_get_logs` — fetch and filter logs from router memory, disk, or MCP gateway audit trail
   - `mikrotik_manage_services_and_users` — `/ip/service`, `/user`, and `/user/group` management
-  - `mikrotik_manage_files_and_backups` — `/file` and `/system/backup` management
+  - `mikrotik_manage_files_and_backups` — `/file` and `/system/backup` (requires password for `save_backup` unless explicitly `allow_unencrypted=true` / `dont-encrypt='yes'`)
   - `mikrotik_manage_containers_and_apps` — `/container` and `/app` Docker-in-RouterOS management
 - **Networking, Interfaces, Routing & QoS**:
   - `mikrotik_list_interfaces` — interface list with status and traffic counters
   - `mikrotik_manage_interface` — Ethernet, Bridge, VLAN, VRRP, bonding, and interface lists
-  - `mikrotik_manage_ip` — addresses, ARP, pools, routes, and services
-  - `mikrotik_manage_routing` — BGP, OSPF, routing tables, and rules
+  - `mikrotik_manage_ip` — addresses, ARP, pools, routes, and services with post-timeout write state reconciliation
+  - `mikrotik_manage_routing` — `/routing/route` (read-only), IPv4/IPv6 routes, BGP, OSPF, BFD, routing tables, and rules
+  - `mikrotik_diagnose_route` — unified `/routing/route` diagnostic lookup by IP/CIDR prefix and VRF/routing-table (active, ECMP, `immediate-gw`, filtered, and unreachable routes)
   - `mikrotik_manage_queues` — CAKE, PCQ, FQ-CoDel, HTB tree, simple queues, and interface queues
   - `mikrotik_manage_dhcp_dns` — DHCP server/client, leases, options, and DNS static records
 - **Firewall & Security Filtering**:
@@ -209,9 +212,9 @@ node dist/index.js --stdio --config ./routers.yaml
 - **Diagnostics & Hardware Telemetry**:
   - `mikrotik_ping` — ICMP ping with loss and latency stats
   - `mikrotik_traceroute` — hop-by-hop route tracing
-  - `mikrotik_monitor_traffic` — live interface throughput monitor
-  - `mikrotik_torch` — real-time packet sniffer/torch tool
-  - `mikrotik_diagnostics` — SFP DDM optics, PoE status/control, CPU profiling, top connections, switch chip capabilities, Netwatch, cable-test, and IP scan
+  - `mikrotik_monitor_traffic` — live interface throughput monitor (Binary API streaming or REST `once`)
+  - `mikrotik_torch` — real-time packet sniffer/torch tool (notes temporary IPv4 FastTrack deactivation while active)
+  - `mikrotik_diagnostics` — SFP DDM optics, PoE status/control, CPU profiling, top connections, switch/L3HW info, bridge STP root & port roles (`stp_status`), LACP partner telemetry (`lacp_status`), Netwatch, cable-test, and IP scan
 
 ### Web Dashboard (`/dashboard`)
 Mounted directly on the HTTP gateway when running in HTTP transport mode (`http://host:3000/dashboard`):

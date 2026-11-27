@@ -96,15 +96,29 @@ export function orderRouterOsBodyKeys(body: unknown): unknown {
 /**
  * RouterOS 7.24+ REST API client (HTTP / HTTPS with Basic Auth).
  */
+export const REST_MAX_TIMEOUT_MS = 60_000;
+
+interface AccountQueueState {
+  active: number;
+  waitQueue: Array<() => void>;
+}
+
+/**
+ * Thread-safe async HTTP REST client for RouterOS 7.1+ `/rest` API.
+ * Strictly serializes requests (maxConcurrent=1) per (device, account) key because
+ * RouterOS executes requests for a single user sequentially, while permitting
+ * separate accounts (e.g. readUsername vs username) on the same router to run independently.
+ */
 export class RouterOsRestClient {
+  private static readonly accountQueues = new Map<string, AccountQueueState>();
+
   private readonly profile: RouterProfile;
   private readonly client: AxiosInstance;
   private readonly baseUrl: string;
+  private readonly accountQueueKey: string;
   private readonly httpAgent?: http.Agent;
   private readonly httpsAgent?: https.Agent;
-  private activeRequests = 0;
-  private readonly waitQueue: Array<() => void> = [];
-  private readonly maxConcurrent = 3;
+  private readonly maxConcurrent = 1;
 
   constructor(profile: RouterProfile) {
     this.profile = profile;
@@ -115,6 +129,7 @@ export class RouterOsRestClient {
     const hostAuthority =
       net.isIP(profile.host) === 6 ? `[${profile.host}]` : profile.host;
     this.baseUrl = `${rest.protocol}://${hostAuthority}${portSuffix}`;
+    this.accountQueueKey = `${this.baseUrl}${rest.basePath}|${profile.username}`;
 
     if (rest.protocol === "https") {
       let ca: Buffer | undefined;
@@ -133,15 +148,15 @@ export class RouterOsRestClient {
         rejectUnauthorized: rest.tlsVerify,
         ca,
         keepAlive: true,
-        maxSockets: 3,
+        maxSockets: 1,
       });
     } else {
-      this.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 3 });
+      this.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 1 });
     }
 
     this.client = axios.create({
       baseURL: this.baseUrl,
-      timeout: rest.timeoutMs,
+      timeout: Math.min(rest.timeoutMs, REST_MAX_TIMEOUT_MS),
       maxRedirects: 0,
       maxContentLength: 64 * 1024 * 1024,
       maxBodyLength: 16 * 1024 * 1024,
@@ -168,21 +183,41 @@ export class RouterOsRestClient {
     return `${this.baseUrl}${this.profile.rest.basePath}`;
   }
 
+  private getQueue(): AccountQueueState {
+    let q = RouterOsRestClient.accountQueues.get(this.accountQueueKey);
+    if (!q) {
+      q = { active: 0, waitQueue: [] };
+      RouterOsRestClient.accountQueues.set(this.accountQueueKey, q);
+    }
+    return q;
+  }
+
+  get activeRequests(): number {
+    return RouterOsRestClient.accountQueues.get(this.accountQueueKey)?.active ?? 0;
+  }
+
   private async withSlot<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.activeRequests >= this.maxConcurrent) {
+    const queue = this.getQueue();
+    if (queue.active >= this.maxConcurrent) {
       await new Promise<void>((resolve) => {
-        this.waitQueue.push(resolve);
+        queue.waitQueue.push(resolve);
       });
     } else {
-      this.activeRequests++;
+      queue.active++;
     }
     try {
       return await fn();
     } finally {
-      const next = this.waitQueue.shift();
+      const next = queue.waitQueue.shift();
       // Transfer the reserved slot directly; new arrivals must not overtake a waiter.
-      if (next) next();
-      else this.activeRequests--;
+      if (next) {
+        next();
+      } else {
+        queue.active--;
+        if (queue.active <= 0 && queue.waitQueue.length === 0) {
+          RouterOsRestClient.accountQueues.delete(this.accountQueueKey);
+        }
+      }
     }
   }
 
@@ -199,10 +234,15 @@ export class RouterOsRestClient {
 
   async request<T = unknown>(opts: RestRequestOptions): Promise<T> {
     const restPath = buildRestPath(this.profile.rest.basePath, opts.path);
+    // RouterOS REST aborts commands at 60s on the router; cap client timeout to match 60s ceiling.
+    const effectiveTimeoutMs = Math.min(
+      Math.max(100, opts.timeoutMs ?? this.profile.rest.timeoutMs),
+      REST_MAX_TIMEOUT_MS
+    );
     const config: AxiosRequestConfig = {
       method: opts.method,
       url: restPath,
-      timeout: opts.timeoutMs ?? this.profile.rest.timeoutMs,
+      timeout: effectiveTimeoutMs,
     };
 
     if (opts.queryParams) {
@@ -231,9 +271,14 @@ export class RouterOsRestClient {
       };
     }
 
+    const hasFileSideEffect =
+      effectiveBody !== undefined &&
+      effectiveBody !== null &&
+      typeof effectiveBody === "object" &&
+      "file" in effectiveBody;
     const isIdempotentRead =
       opts.method === "GET" ||
-      (opts.method === "POST" && restPath.endsWith("/print"));
+      (opts.method === "POST" && restPath.endsWith("/print") && !hasFileSideEffect);
 
     return this.withSlot(async () => {
       try {
@@ -246,10 +291,10 @@ export class RouterOsRestClient {
             const retryResp = await this.client.request<T>(config);
             return retryResp.data;
           } catch (retryErr) {
-            throw this.normalizeError(retryErr, opts.method, restPath);
+            throw this.normalizeError(retryErr, opts.method, restPath, isIdempotentRead, effectiveTimeoutMs);
           }
         }
-        throw this.normalizeError(err, opts.method, restPath);
+        throw this.normalizeError(err, opts.method, restPath, isIdempotentRead, effectiveTimeoutMs);
       }
     });
   }
@@ -325,7 +370,9 @@ export class RouterOsRestClient {
   private normalizeError(
     err: unknown,
     method: string,
-    restPath: string
+    restPath: string,
+    isIdempotentRead = false,
+    effectiveTimeoutMs = this.profile.rest.timeoutMs
   ): MikroTikError {
     if (axios.isAxiosError(err)) {
       // Never attach raw AxiosError as `cause`, because Axios config embeds Basic Auth credentials
@@ -360,22 +407,28 @@ export class RouterOsRestClient {
 
       if (err.code === "ECONNABORTED" || err.code === "ETIMEDOUT") {
         return new MikroTikError(
-          `${method} ${restPath} timed out after ${this.profile.rest.timeoutMs}ms`,
+          `${method} ${restPath} timed out after ${effectiveTimeoutMs}ms`,
           {
             routerId: this.profile.id,
             protocol: "rest",
-            hint: "Check router reachability, or remember REST API aborts commands >60s (use async /execute or Binary API).",
+            timedOut: true,
+            ambiguousWriteOutcome: !isIdempotentRead,
+            hint: !isIdempotentRead
+              ? "Client timeout does NOT cancel an already-started RouterOS command, and REST aborts at 60s. Reconcile router state before retrying this write."
+              : "Check router reachability, or remember REST API aborts commands >60s (use async /execute or Binary API).",
             cause: safeCause,
           }
         );
       }
 
+      const resetAfterSend = this.isTransientReset(err);
       return new MikroTikError(
         `${method} ${restPath} network/TLS error: ${err.message}`,
         {
           routerId: this.profile.id,
           protocol: "rest",
           detail: err.code,
+          ambiguousWriteOutcome: !isIdempotentRead && resetAfterSend,
           hint: "Check host/port, /ip/service (www/www-ssl), firewall rules, or set rest.tlsVerify=false for self-signed certificates.",
           cause: safeCause,
         }

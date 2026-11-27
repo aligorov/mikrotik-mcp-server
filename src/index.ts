@@ -1,9 +1,29 @@
 #!/usr/bin/env node
+import os from "node:os";
+import path from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { loadGatewayRuntimeConfig, RouterRegistry } from "./config/loader.js";
+import {
+  initializeGatewayFromDatabase,
+  loadGatewayRuntimeConfig,
+} from "./config/loader.js";
 import { RouterManager } from "./clients/router-manager.js";
 import { createMikrotikMcpServer, SERVER_VERSION } from "./server/mcp-factory.js";
 import { startHttpGateway } from "./server/http-gateway.js";
+import type { GatewayRuntimeConfig } from "./config/schema.js";
+
+function resolveGatewayDbPath(runtime: GatewayRuntimeConfig): string {
+  if (runtime.dbPath) return runtime.dbPath;
+  if (runtime.auditLogPath) {
+    return path.join(path.dirname(runtime.auditLogPath), "gateway.db");
+  }
+  if (runtime.snapshotDir) {
+    return path.join(path.dirname(runtime.snapshotDir), "gateway.db");
+  }
+  if (runtime.persistPath) {
+    return path.join(path.dirname(path.resolve(runtime.persistPath)), "gateway.db");
+  }
+  return path.join(os.homedir(), ".mikrotik-mcp", "gateway.db");
+}
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -28,7 +48,8 @@ HTTP & Security options:
   --trusted-proxies <cidrs>         Trusted reverse-proxy IP/CIDRs allowed to supply X-Forwarded-For
 
 Router & Storage options:
-  --config <path>                   Path to routers YAML/JSON configuration file
+  --config <path>                   Path to routers YAML/JSON configuration file (initial seed if DB empty)
+  --db-path <path>                  SQLite gateway state DB path (single source of truth for settings/profiles/policies)
   --audit-log <path>                Path to JSONL MCP audit log
   --snapshot-dir <path>             Directory for local .rsc configuration snapshots
 
@@ -60,9 +81,13 @@ Info:
     process.exit(0);
   }
 
-  const runtime = loadGatewayRuntimeConfig(args);
-  const registry = RouterRegistry.fromEnvironment(runtime);
+  const initialRuntime = loadGatewayRuntimeConfig(args);
+  const dbPath = resolveGatewayDbPath(initialRuntime);
+  const initialized = initializeGatewayFromDatabase(initialRuntime, dbPath);
+  const runtime = initialized.runtime;
+  const registry = initialized.registry;
   const manager = new RouterManager(registry, {
+    db: initialized.db,
     auditLogPath: runtime.auditLogPath,
     routerAuditLog: Boolean(runtime.routerAuditLog),
     routerLogMarkers: Boolean(runtime.routerLogMarkers),
@@ -74,6 +99,9 @@ Info:
       webhookSecret: runtime.alertWebhookSecret,
     },
   });
+  console.error(
+    `[mikrotik-mcp-gateway] SQLite single source of truth: ${initialized.db.dbPath} (${initialized.bootstrappedNow ? "migrated initial config" : "restored state from DB"})`
+  );
   manager.warmAuditLogging();
 
   let shuttingDown = false;
@@ -112,7 +140,9 @@ Info:
   const actualPort =
     addr && typeof addr === "object" ? addr.port : runtime.httpPort;
   const authActive =
-    runtime.bearerTokens.length > 0 || (runtime.readOnlyTokens ?? []).length > 0;
+    Boolean(manager.db?.hasAnyAccessPolicy()) ||
+    runtime.bearerTokens.length > 0 ||
+    (runtime.readOnlyTokens ?? []).length > 0;
   console.error(
     `[mikrotik-mcp-gateway] Streamable HTTP gateway listening on http://${runtime.httpHost}:${actualPort}${runtime.httpPath} ` +
       `(auth=${authActive ? "bearer" : "DISABLED"}, routers=${registry.list().length})`

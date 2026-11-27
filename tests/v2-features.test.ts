@@ -739,7 +739,10 @@ describe("MikroTik Gateway v2.0: Snapshots, Watcher, Security & Dashboard", () =
     });
     t.mock.method(manager, "runCommand", async (opts: { commandPath: string; params?: Record<string, unknown> }) => {
       if (opts.commandPath === "console/inspect") {
-        inspectedInputs.push(String(opts.params?.input ?? ""));
+        const inp = String(opts.params?.input ?? "");
+        inspectedInputs.push(inp);
+        const hl = Array.from({ length: Math.max(1, inp.length) }, () => "dir").join(",");
+        return { routerId: "r1", protocol: "rest" as const, data: [{ type: "highlight", highlight: hl }] };
       }
       return { routerId: "r1", protocol: "rest" as const, data: [] };
     });

@@ -8,6 +8,8 @@ export interface MikroTikErrorContext {
   category?: number;
   hint?: string;
   cause?: unknown;
+  timedOut?: boolean;
+  ambiguousWriteOutcome?: boolean;
 }
 
 /**
@@ -21,6 +23,8 @@ export class MikroTikError extends Error {
   readonly detail?: string;
   readonly category?: number;
   readonly hint?: string;
+  readonly timedOut?: boolean;
+  readonly ambiguousWriteOutcome?: boolean;
 
   constructor(message: string, ctx: MikroTikErrorContext) {
     super(message);
@@ -31,6 +35,8 @@ export class MikroTikError extends Error {
     this.detail = ctx.detail;
     this.category = ctx.category;
     this.hint = ctx.hint;
+    this.timedOut = ctx.timedOut;
+    this.ambiguousWriteOutcome = ctx.ambiguousWriteOutcome;
     if (ctx.cause !== undefined) {
       (this as { cause?: unknown }).cause = ctx.cause;
     }

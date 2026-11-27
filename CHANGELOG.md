@@ -2,6 +2,21 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [2.0.5] - 2026-11-27
+
+### Fixed & Hardened
+- **Fail-Closed Script Validation (`P0`)**: Replaced broken `/console/inspect request=error` validation with shared `validateRouterOsScript` using `/console/inspect request=highlight` plus `/import verbose=yes dry-run` for `.rsc` exports, failing closed (`unknown`) instead of treating empty responses as valid.
+- **Canary & Managed Safe Mode (`P0`)**: Verified `verify_after` and `verify_ping` strictly **before** `/safe-mode/release` (via persistent Binary API session or inline `:onerror` pre-release checks over REST), surfaced explicit `commit_status` (`committed`, `rolled_back`, `unknown`, `not_applicable`) and `canary_outcome`, and warned about RouterOS's 100-change Safe Mode limit.
+- **VRRP Roles & Poll Failure Preservation (`P1`)**: Read explicit `master`, `backup`, `failure`, and `invalid` flags instead of deriving `MASTER`/`BACKUP` solely from `running`; preserved last confirmed telemetry and kept open incidents intact when log or submenu queries fail (`null`).
+- **REST Queuing, Separated Read/Write Accounts & Timeout Reconciliation (`P1`)**: Serialized REST requests at `maxConcurrent=1` per `(device, account)` while allowing separate `readUsername` and `username` accounts on the same router to queue independently; enforced the 60s REST ceiling, avoided side-effectful `/print` retries (`file=`), and reconciled router state after ambiguous write timeouts before reporting/retrying.
+- **Snapshots & Encrypted Backups (`P1`)**: Detected byte truncation and `#error exporting` partial export lines in `exportFullRouterConfig`, aborted `mikrotik_fleet_execute` when pre-snapshots are incomplete, required a password on `save_backup` unless `allow_unencrypted=true` / `dont-encrypt='yes'`, and documented `.rsc` vs encrypted `.backup` usage.
+
+### Added
+- **Unified `/routing/route` Diagnostics**: Added `mikrotik_diagnose_route` and read-only `routing_route` target in `mikrotik_manage_routing` supporting CIDR/longest-prefix lookup, VRF/table filtering, active/ECMP/filtered/unreachable breakdown, and resolved `immediate-gw` next hops.
+- **STP, LACP, REST Traffic & Torch FastTrack Warning**: Added `stp_status` and `lacp_status` to `mikrotik_diagnostics`, REST `once` support to `mikrotik_monitor_traffic`, and explicit IPv4 FastTrack deactivation warning to `mikrotik_torch`.
+- **Official RouterOS Firmware Changelog Analyzer**: Added `mikrotik_analyze_firmware_changelog` and `include_changelog` option in `mikrotik_fleet_updates` comparing installed version and RouterBOOT firmware against official MikroTik changelogs (`fixed_in_current_firmware` vs `unfixed_on_current_firmware`, CVEs).
+- **SQLite Single Source of Truth (`node:sqlite`)**: Added `GatewayDatabase` (`MCP_DB_PATH` / `--db-path`) and `mikrotik_manage_gateway_policy` persisting gateway settings, SHA-256 Bearer policies, and router profiles in SQLite across restarts without ENV variables (Runtime updated to Alpine 3.21 / Node 22+).
+
 ## [2.0.4] - 2026-11-25
 
 ### Fixed (Full Security, RBAC, Audit & Reliability Remediation — `AUDIT-2026-11-25.md`)

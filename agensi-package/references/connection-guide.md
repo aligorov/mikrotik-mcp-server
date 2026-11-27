@@ -4,11 +4,14 @@ Offer the user the connection option that matches their client and router setup.
 
 ## 1. Prepare the MikroTik Router (RouterOS 7.24+)
 
-Create a dedicated API/REST user group and user on the router:
+Create a dedicated API/REST user group and user on the router (optionally separating read-only queries onto a `mcp-read` user with `read,api,rest-api` policy):
 
 ```rsc
 /user/group/add name=mcp policy=read,write,test,ftp,api,rest-api,!local,!telnet,!ssh,!winbox
 /user/add name=mcp-admin group=mcp password="STRONG_PASSWORD"
+# Optional separated read-only user (MIKROTIK_READ_USERNAME / MIKROTIK_READ_PASSWORD):
+/user/group/add name=mcp-read policy=read,api,rest-api,!write,!local,!telnet,!ssh,!winbox
+/user/add name=mcp-read group=mcp-read password="READONLY_PASSWORD"
 ```
 
 Enable management APIs (choose encrypted or local plaintext):

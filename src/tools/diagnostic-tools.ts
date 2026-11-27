@@ -203,7 +203,8 @@ export function registerDiagnosticTools(
         .min(1)
         .max(25)
         .default(5)
-        .describe("Maximum capture duration in seconds before cancelling (default 5)"),
+        .describe("Maximum capture duration in seconds before cancelling (default 5; Binary API only)"),
+      protocol: ProtocolSchema,
       response_format: ResponseFormatSchema,
     })
     .strict();
@@ -211,8 +212,11 @@ export function registerDiagnosticTools(
   server.registerTool(
     "mikrotik_monitor_traffic",
     {
-      title: "Real-Time Interface Traffic Monitor (Binary API)",
-      description: `Capture live per-second RX/TX bps and pps statistics via Binary API /interface/monitor-traffic with automatic /cancel after 'samples' or 'duration_sec'. Requires Binary API (8728/8729) enabled.`,
+      title: "Real-Time Interface Traffic Monitor (REST once / Binary API Stream)",
+      description: `Capture live RX/TX bps and pps statistics via /interface/monitor-traffic.
+
+- On Binary API (8728/8729): streams 'samples' per-second snapshots up to 'duration_sec' before sending /cancel.
+- On REST API (80/443): executes a single /interface/monitor-traffic once=true sample.`,
       inputSchema: MonitorTrafficSchema,
       annotations: {
         readOnlyHint: true,
@@ -223,7 +227,36 @@ export function registerDiagnosticTools(
     },
     async (args) =>
       runToolSafely(async () => {
-        const res = await manager.streamBinary(resolveRouterParam(args), {
+        const targetRouter = resolveRouterParam(args);
+        const profile = manager.registry.resolve(targetRouter);
+        const proto = manager.resolveProtocol(profile, args.protocol);
+
+        if (proto === "rest") {
+          const res = await manager.runCommand({
+            routerId: profile.id,
+            commandPath: "interface/monitor-traffic",
+            params: { interface: args.interface, once: "" },
+            protocol: "rest",
+            timeoutMs: 15000,
+          });
+          const items = Array.isArray(res.data)
+            ? (res.data as Record<string, unknown>[])
+            : res.data && typeof res.data === "object"
+              ? [res.data as Record<string, unknown>]
+              : [];
+          return buildPaginatedResult({
+            title: `Live Traffic Monitor Once (${args.interface})`,
+            router: profile.id,
+            protocol: "rest",
+            menu: "interface/monitor-traffic",
+            allItems: items,
+            limit: args.samples,
+            offset: 0,
+            responseFormat: args.response_format,
+          });
+        }
+
+        const res = await manager.streamBinary(profile.id, {
           command: "/interface/monitor-traffic",
           params: { interface: args.interface },
           durationMs: args.duration_sec * 1000,
@@ -277,7 +310,9 @@ export function registerDiagnosticTools(
     "mikrotik_torch",
     {
       title: "Run Real-Time Torch Flow Inspector (Binary API)",
-      description: `Inspect live top traffic flows on an interface using /tool/torch over RouterOS Binary API, automatically sending /cancel after duration_sec or max_items.`,
+      description: `Inspect live top traffic flows on an interface using /tool/torch over RouterOS Binary API, automatically sending /cancel after duration_sec or max_items.
+
+WARNING: While /tool/torch is running, RouterOS temporarily disables IPv4 FastTrack packet processing for inspected traffic, which shifts packets to the CPU and can increase CPU utilization on high-throughput links.`,
       inputSchema: TorchSchema,
       annotations: {
         readOnlyHint: true,
@@ -339,12 +374,14 @@ export function registerDiagnosticTools(
           "cpu_profile",
           "top_connections",
           "switch_info",
+          "stp_status",
+          "lacp_status",
         ])
         .describe("Diagnostic operation"),
       target: z
         .string()
         .optional()
-        .describe("Hostname (dns_lookup), interface (ip_scan/mac_scan/cable_test/sfp_ddm/poe_*), CIDR/range, or netwatch .id"),
+        .describe("Hostname (dns_lookup), interface (ip_scan/mac_scan/cable_test/sfp_ddm/poe_*), bridge name (stp_status), bonding interface (lacp_status), CIDR/range, or netwatch .id"),
       params: AnyParamsRecordSchema.describe(
         "Additional tool-specific parameters (e.g. server for dns_lookup, address-range for ip_scan, duration_sec for cpu_profile, top_n/family for top_connections, poe-out for poe_set)"
       ),
@@ -358,7 +395,7 @@ export function registerDiagnosticTools(
     "mikrotik_diagnostics",
     {
       title: "Network, Hardware & Performance Diagnostics",
-      description: `Run RouterOS diagnostics: LLDP/CDP/MNDP neighbor discovery (/ip/neighbor), Netwatch probes (/tool/netwatch), DNS lookup, IP/MAC scan, Ethernet cable-test, SFP optical DDM & link telemetry ('sfp_ddm'), PoE-out monitoring & control ('poe_status', 'poe_set'), real-time CPU profiler ('cpu_profile' via Binary API /tool/profile), aggregated top firewall connections ('top_connections'), and switch/L3HW offloading info ('switch_info').`,
+      description: `Run RouterOS diagnostics: LLDP/CDP/MNDP neighbor discovery (/ip/neighbor), Netwatch probes (/tool/netwatch), DNS lookup, IP/MAC scan, Ethernet cable-test, SFP optical DDM & link telemetry ('sfp_ddm'), PoE-out monitoring & control ('poe_status', 'poe_set'), real-time CPU profiler ('cpu_profile' via Binary API /tool/profile), aggregated top firewall connections ('top_connections'), switch/L3HW offloading info ('switch_info'), bridge STP root & port roles ('stp_status'), and LACP bonding partner status ('lacp_status').`,
       inputSchema: DiagnosticsSchema,
       annotations: {
         readOnlyHint: false,
@@ -914,6 +951,178 @@ export function registerDiagnosticTools(
               data: {
                 switches: chips.items,
                 ports: ports.items,
+              },
+              responseFormat: args.response_format,
+            });
+          }
+          case "stp_status": {
+            const routerId = resolveRouterParam(args);
+            const [bridgesRes, portsRes] = await Promise.all([
+              manager.queryMenu({
+                routerId,
+                menuPath: "interface/bridge",
+                filterParams: args.target ? { name: args.target } : undefined,
+                protocol: args.protocol,
+                readOnly: true,
+              }),
+              manager.queryMenu({
+                routerId,
+                menuPath: "interface/bridge/port",
+                filterParams: args.target ? { bridge: args.target } : undefined,
+                protocol: args.protocol,
+                readOnly: true,
+              }),
+            ]);
+
+            const bridgeMonitors = await Promise.all(
+              bridgesRes.items.map(async (b) => {
+                const bridgeName = String(b.name ?? b[".id"] ?? "bridge");
+                try {
+                  const mon = await manager.runCommand({
+                    routerId: bridgesRes.routerId,
+                    commandPath: "interface/bridge/monitor",
+                    params: { numbers: bridgeName, once: "" },
+                    protocol: bridgesRes.protocol,
+                    timeoutMs: 15000,
+                  });
+                  const row = Array.isArray(mon.data)
+                    ? (mon.data[0] as Record<string, unknown> | undefined) ?? {}
+                    : (mon.data as Record<string, unknown> | undefined) ?? {};
+                  return { bridge: bridgeName, config: b, monitor: row };
+                } catch (err) {
+                  return {
+                    bridge: bridgeName,
+                    config: b,
+                    monitor_error: err instanceof Error ? err.message : String(err),
+                  };
+                }
+              })
+            );
+
+            const portIds = portsRes.items
+              .map((p) => String(p.interface ?? p[".id"] ?? ""))
+              .filter(Boolean);
+            let portMonitorMap = new Map<string, Record<string, unknown>>();
+            let portMonitorError: string | undefined;
+
+            if (portIds.length > 0) {
+              try {
+                const pm = await manager.runCommand({
+                  routerId: portsRes.routerId,
+                  commandPath: "interface/bridge/port/monitor",
+                  params: { numbers: portIds.join(","), once: "" },
+                  protocol: bridgesRes.protocol,
+                  timeoutMs: 15000,
+                });
+                const pmRows = Array.isArray(pm.data)
+                  ? (pm.data as Record<string, unknown>[])
+                  : pm.data && typeof pm.data === "object"
+                    ? [pm.data as Record<string, unknown>]
+                    : [];
+                for (let idx = 0; idx < pmRows.length; idx++) {
+                  const row = pmRows[idx];
+                  const key = String(row.interface ?? row[".id"] ?? portIds[idx] ?? idx);
+                  portMonitorMap.set(key, row);
+                }
+              } catch (err) {
+                portMonitorError = err instanceof Error ? err.message : String(err);
+              }
+            }
+
+            const portDetails = portsRes.items.map((p) => {
+              const iface = String(p.interface ?? "");
+              const mon = portMonitorMap.get(iface) ?? portMonitorMap.get(String(p[".id"] ?? ""));
+              return {
+                ...p,
+                ...(mon ? { stp_monitor: mon } : {}),
+              };
+            });
+
+            return buildSingleResult({
+              title: `STP Bridge & Port Roles (${bridgesRes.items.length} bridge(s), ${portsRes.items.length} port(s))`,
+              router: bridgesRes.routerId,
+              protocol: bridgesRes.protocol,
+              data: {
+                bridges: bridgeMonitors,
+                ports: portDetails,
+                ...(portMonitorError ? { port_monitor_error: portMonitorError } : {}),
+              },
+              responseFormat: args.response_format,
+            });
+          }
+          case "lacp_status": {
+            const routerId = resolveRouterParam(args);
+            const bondsRes = await manager.queryMenu({
+              routerId,
+              menuPath: "interface/bonding",
+              filterParams: args.target ? { name: args.target } : undefined,
+              protocol: args.protocol,
+              readOnly: true,
+            });
+
+            const decodeLacpFlags = (rawFlags: unknown): Record<string, boolean> | undefined => {
+              if (typeof rawFlags !== "string" || !rawFlags.trim()) return undefined;
+              const s = rawFlags.toUpperCase();
+              return {
+                active: s.includes("A"),
+                short_timeout: s.includes("T"),
+                aggregatable: s.includes("G"),
+                in_sync: s.includes("S"),
+                collecting: s.includes("C"),
+                distributing: s.includes("D"),
+                defaulted: s.includes("F"),
+                expired: s.includes("E"),
+              };
+            };
+
+            const bondDetails = await Promise.all(
+              bondsRes.items.map(async (bond) => {
+                const bondName = String(bond.name ?? bond[".id"] ?? "bonding");
+                try {
+                  const mon = await manager.runCommand({
+                    routerId: bondsRes.routerId,
+                    commandPath: "interface/bonding/monitor-slaves",
+                    params: { bond: bondName, once: "" },
+                    protocol: bondsRes.protocol,
+                    timeoutMs: 15000,
+                  });
+                  const rows = Array.isArray(mon.data)
+                    ? (mon.data as Record<string, unknown>[])
+                    : mon.data && typeof mon.data === "object"
+                      ? [mon.data as Record<string, unknown>]
+                      : [];
+                  const slaves = rows.map((row) => ({
+                    ...row,
+                    ...(row["partner-flags"] || row.flags
+                      ? { decoded_flags: decodeLacpFlags(row["partner-flags"] ?? row.flags) }
+                      : {}),
+                  }));
+                  return {
+                    bond: bondName,
+                    mode: bond.mode,
+                    running: bond.running,
+                    lacp_rate: bond["lacp-rate"],
+                    config: bond,
+                    slaves,
+                  };
+                } catch (err) {
+                  return {
+                    bond: bondName,
+                    mode: bond.mode,
+                    running: bond.running,
+                    config: bond,
+                    monitor_error: err instanceof Error ? err.message : String(err),
+                  };
+                }
+              })
+            );
+
+            return buildSingleResult({
+              title: `LACP / Bonding Status (${bondDetails.length} bond(s))`,
+              router: bondsRes.routerId,
+              protocol: bondsRes.protocol,
+              data: {
+                bonds: bondDetails,
               },
               responseFormat: args.response_format,
             });

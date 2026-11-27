@@ -60,7 +60,14 @@ function startMockRestRouter(opts: {
         return respond(200, []);
       }
       if (url.startsWith("/rest/console/inspect")) {
-        return respond(200, opts.inspectErrors ?? []);
+        if (opts.inspectErrors && opts.inspectErrors.length > 0) {
+          const inp = String(body.input ?? "");
+          const highlight = Array.from({ length: Math.max(1, inp.length) }, () => "error").join(",");
+          return respond(200, [{ type: "highlight", highlight }]);
+        }
+        const inp = String(body.input ?? "");
+        const highlight = Array.from({ length: Math.max(1, inp.length) }, () => "dir").join(",");
+        return respond(200, [{ type: "highlight", highlight }]);
       }
       if (url.startsWith("/rest/execute")) {
         const script = String(body.script ?? "");

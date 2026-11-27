@@ -10,6 +10,7 @@ import {
   TransportPreferenceSchema,
 } from "./schema.js";
 import { MikroTikError } from "../clients/errors.js";
+import { GatewayDatabase } from "../storage/gateway-db.js";
 
 /**
  * Expand ${VAR} and ${VAR:-default} placeholders in strings using process.env.
@@ -137,6 +138,9 @@ export function loadGatewayRuntimeConfig(
     discoverDefaultConfigFile();
   const persistPath =
     configPath ?? (process.env.MIKROTIK_PERSIST_PATH?.trim() || undefined);
+  const dbPath =
+    getFlagValue("--db-path") ??
+    (process.env.MCP_DB_PATH?.trim() || undefined);
 
   const defaultRouter = process.env.MIKROTIK_DEFAULT_ROUTER?.trim() || undefined;
   const auditLogPath =
@@ -193,6 +197,7 @@ export function loadGatewayRuntimeConfig(
     allowedOrigins,
     configPath,
     persistPath,
+    dbPath,
     defaultRouter,
     auditLogPath,
     routerAuditLog,
@@ -403,6 +408,8 @@ function loadProfilesFromEnvHosts(): RouterProfile[] {
   const defaultSingleId = process.env.MIKROTIK_ROUTER_ID?.trim() || "default";
   const username = process.env.MIKROTIK_USERNAME?.trim() || "admin";
   const password = process.env.MIKROTIK_PASSWORD ?? "";
+  const readUsername = process.env.MIKROTIK_READ_USERNAME?.trim() || undefined;
+  const readPassword = readUsername ? process.env.MIKROTIK_READ_PASSWORD : undefined;
   const caCertPath = process.env.MIKROTIK_CA_CERT_PATH?.trim() || undefined;
   // Auto-enable TLS verification when a custom CA bundle is supplied unless explicitly overridden
   const tlsVerify = parseBooleanEnv(
@@ -463,6 +470,8 @@ function loadProfilesFromEnvHosts(): RouterProfile[] {
         transportPreference,
         username,
         password,
+        ...(readUsername ? { readUsername } : {}),
+        ...(readPassword !== undefined ? { readPassword } : {}),
         rest: {
           enabled: restEnabled,
           protocol: restProtocol,
@@ -497,13 +506,15 @@ export class RouterRegistry {
   readonly persistPath?: string;
   private readonly rawFileRouters: Map<string, unknown>;
   private readonly runtimeModifiedIds = new Set<string>();
+  private db?: GatewayDatabase;
 
   constructor(
     initialProfiles: RouterProfile[] = [],
     defaultRouterId?: string,
     configPath?: string,
     rawFileRouters: Record<string, unknown> = {},
-    persistPath?: string
+    persistPath?: string,
+    db?: GatewayDatabase
   ) {
     this.configPath = configPath;
     this.persistPath = persistPath ?? configPath;
@@ -512,6 +523,11 @@ export class RouterRegistry {
       this.profiles.set(p.id, p);
     }
     this.setDefaultRouter(defaultRouterId);
+    this.db = db;
+  }
+
+  attachDatabase(db: GatewayDatabase): void {
+    this.db = db;
   }
 
   static fromEnvironment(runtime: GatewayRuntimeConfig): RouterRegistry {
@@ -575,6 +591,7 @@ export class RouterRegistry {
   setDefaultRouter(routerId?: string): void {
     if (!routerId) {
       this.defaultRouterId = undefined;
+      this.db?.setDefaultRouterId(undefined);
       return;
     }
     if (!this.profiles.has(routerId)) {
@@ -584,6 +601,7 @@ export class RouterRegistry {
       );
     }
     this.defaultRouterId = routerId;
+    this.db?.setDefaultRouterId(routerId);
   }
 
   resolve(routerId?: string): RouterProfile {
@@ -629,8 +647,10 @@ export class RouterRegistry {
     const validated = RouterProfileSchema.parse(profile);
     this.profiles.set(validated.id, validated);
     this.runtimeModifiedIds.add(validated.id);
+    this.db?.upsertRouterProfile(validated);
     if (makeDefault || this.profiles.size === 1) {
       this.defaultRouterId = validated.id;
+      this.db?.setDefaultRouterId(validated.id);
     }
     return validated;
   }
@@ -639,9 +659,13 @@ export class RouterRegistry {
     const deleted = this.profiles.delete(routerId);
     this.rawFileRouters.delete(routerId);
     this.runtimeModifiedIds.delete(routerId);
+    if (deleted) {
+      this.db?.deleteRouterProfile(routerId);
+    }
     if (deleted && this.defaultRouterId === routerId) {
       this.defaultRouterId =
         this.profiles.size === 1 ? this.profiles.keys().next().value : undefined;
+      this.db?.setDefaultRouterId(this.defaultRouterId);
     }
     return deleted;
   }
@@ -663,4 +687,45 @@ export class RouterRegistry {
   has(routerId: string): boolean {
     return this.profiles.has(routerId);
   }
+}
+
+/**
+ * Initialize SQLite-backed single source of truth for gateway settings, access policies,
+ * and router profiles. Migrates from ENV/YAML once when the DB is uninitialized; on subsequent
+ * restarts restores exclusively from SQLite without relying on ENV variables.
+ */
+export function initializeGatewayFromDatabase(
+  runtime: GatewayRuntimeConfig,
+  dbPath: string
+): {
+  db: GatewayDatabase;
+  runtime: GatewayRuntimeConfig;
+  registry: RouterRegistry;
+  bootstrappedNow: boolean;
+} {
+  const db = new GatewayDatabase(dbPath);
+  const loaded = db.bootstrapAndLoad({
+    runtime,
+    loadEnvAndFileRegistry: () => {
+      const envReg = RouterRegistry.fromEnvironment(runtime);
+      return {
+        profiles: envReg.list(),
+        defaultRouter: envReg.getDefaultRouterId(),
+      };
+    },
+  });
+  const registry = new RouterRegistry(
+    loaded.profiles,
+    loaded.defaultRouter,
+    loaded.runtime.configPath,
+    {},
+    loaded.runtime.persistPath,
+    db
+  );
+  return {
+    db,
+    runtime: loaded.runtime,
+    registry,
+    bootstrappedNow: loaded.bootstrappedNow,
+  };
 }

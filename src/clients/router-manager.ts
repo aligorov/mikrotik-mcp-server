@@ -7,6 +7,7 @@ import { MikroTikError } from "./errors.js";
 import { McpAuditLogger, McpAuditLoggerConfig } from "../logging/mcp-audit.js";
 import { ConfigSnapshotStore } from "../snapshots/snapshot-store.js";
 import { FleetWatcher, FleetWatcherConfig } from "../monitoring/fleet-watcher.js";
+import type { GatewayDatabase } from "../storage/gateway-db.js";
 
 /**
  * Fallback client-side sorter matching RouterOS 7.24+ `order-by` syntax
@@ -64,11 +65,33 @@ export interface QueryMenuOptions {
   /** Extra print args like { stats: "" } or { detail: "" } */
   extraPrintArgs?: Record<string, unknown>;
   protocol?: RequestedProtocol;
+  /** Route query via profile.readUsername when configured (default: true). */
+  readOnly?: boolean;
 }
 
 export interface RouterManagerOptions extends Partial<McpAuditLoggerConfig> {
   snapshotDir?: string;
   watcher?: Partial<FleetWatcherConfig>;
+  db?: GatewayDatabase;
+}
+
+export type RouterAccountRole = "read" | "write";
+
+function resolveProfileForAccount(
+  profile: RouterProfile,
+  account: RouterAccountRole
+): { effectiveProfile: RouterProfile; resolvedRole: RouterAccountRole } {
+  if (account === "read" && profile.readUsername) {
+    return {
+      resolvedRole: "read",
+      effectiveProfile: {
+        ...profile,
+        username: profile.readUsername,
+        password: profile.readPassword ?? "",
+      },
+    };
+  }
+  return { resolvedRole: "write", effectiveProfile: profile };
 }
 
 /**
@@ -79,6 +102,7 @@ export class RouterManager {
   readonly auditLogger: McpAuditLogger;
   readonly snapshotStore: ConfigSnapshotStore;
   readonly fleetWatcher: FleetWatcher;
+  readonly db?: GatewayDatabase;
   private readonly restClients = new Map<string, RouterOsRestClient>();
   private readonly binaryClients = new Map<string, RouterOsBinaryClient>();
   private readonly mutationLocks = new Map<string, Promise<void>>();
@@ -88,6 +112,10 @@ export class RouterManager {
     options?: RouterManagerOptions
   ) {
     this.registry = registry;
+    this.db = options?.db;
+    if (this.db) {
+      this.registry.attachDatabase(this.db);
+    }
     this.auditLogger = new McpAuditLogger({
       auditLogPath: options?.auditLogPath,
       routerAuditLog: options?.routerAuditLog ?? false,
@@ -136,7 +164,10 @@ export class RouterManager {
     }
   }
 
-  getRestClient(routerId?: string): {
+  getRestClient(
+    routerId?: string,
+    opts?: { account?: RouterAccountRole }
+  ): {
     profile: RouterProfile;
     client: RouterOsRestClient;
   } {
@@ -151,15 +182,23 @@ export class RouterManager {
         }
       );
     }
-    let client = this.restClients.get(profile.id);
+    const { resolvedRole, effectiveProfile } = resolveProfileForAccount(
+      profile,
+      opts?.account ?? "write"
+    );
+    const cacheKey = `${profile.id}:${resolvedRole}`;
+    let client = this.restClients.get(cacheKey);
     if (!client) {
-      client = new RouterOsRestClient(profile);
-      this.restClients.set(profile.id, client);
+      client = new RouterOsRestClient(effectiveProfile);
+      this.restClients.set(cacheKey, client);
     }
     return { profile, client };
   }
 
-  getBinaryClient(routerId?: string): {
+  getBinaryClient(
+    routerId?: string,
+    opts?: { account?: RouterAccountRole }
+  ): {
     profile: RouterProfile;
     client: RouterOsBinaryClient;
   } {
@@ -174,10 +213,15 @@ export class RouterManager {
         }
       );
     }
-    let client = this.binaryClients.get(profile.id);
+    const { resolvedRole, effectiveProfile } = resolveProfileForAccount(
+      profile,
+      opts?.account ?? "write"
+    );
+    const cacheKey = `${profile.id}:${resolvedRole}`;
+    let client = this.binaryClients.get(cacheKey);
     if (!client) {
-      client = new RouterOsBinaryClient(profile);
-      this.binaryClients.set(profile.id, client);
+      client = new RouterOsBinaryClient(effectiveProfile);
+      this.binaryClients.set(cacheKey, client);
     }
     return { profile, client };
   }
@@ -187,15 +231,18 @@ export class RouterManager {
    */
   async invalidateRouter(routerId: string): Promise<void> {
     this.auditLogger.invalidateRouter(routerId);
-    const rest = this.restClients.get(routerId);
-    if (rest) {
-      this.restClients.delete(routerId);
-      rest.close();
+    const prefix = `${routerId}:`;
+    for (const [key, rest] of Array.from(this.restClients.entries())) {
+      if (key === routerId || key.startsWith(prefix)) {
+        this.restClients.delete(key);
+        rest.close();
+      }
     }
-    const bin = this.binaryClients.get(routerId);
-    if (bin) {
-      this.binaryClients.delete(routerId);
-      await bin.close();
+    for (const [key, bin] of Array.from(this.binaryClients.entries())) {
+      if (key === routerId || key.startsWith(prefix)) {
+        this.binaryClients.delete(key);
+        await bin.close();
+      }
     }
   }
 
@@ -251,8 +298,10 @@ export class RouterManager {
     const proto = this.resolveProtocol(profile, opts.protocol ?? "auto");
     const cleanMenu = opts.menuPath.replace(/^\/+|\/+$/g, "");
 
+    const account: RouterAccountRole = opts.readOnly === false ? "write" : "read";
+
     if (proto === "rest") {
-      const { client } = this.getRestClient(profile.id);
+      const { client } = this.getRestClient(profile.id, { account });
       const usePostPrint =
         (opts.restQuery && opts.restQuery.length > 0) ||
         Boolean(opts.orderBy) ||
@@ -306,7 +355,7 @@ export class RouterManager {
     }
 
     // Binary API path
-    const { client } = this.getBinaryClient(profile.id);
+    const { client } = this.getBinaryClient(profile.id, { account });
     const queries = [...(opts.apiQueries ?? [])];
     if (opts.filterParams) {
       for (const [k, v] of Object.entries(opts.filterParams)) {
@@ -369,6 +418,7 @@ export class RouterManager {
     params?: Record<string, unknown>;
     protocol?: RequestedProtocol;
     timeoutMs?: number;
+    readOnly?: boolean;
   }): Promise<{
     routerId: string;
     protocol: "rest" | "api";
@@ -377,9 +427,10 @@ export class RouterManager {
     const profile = this.registry.resolve(opts.routerId);
     const proto = this.resolveProtocol(profile, opts.protocol ?? "auto");
     const cleanCmd = opts.commandPath.replace(/^\/+|\/+$/g, "");
+    const account: RouterAccountRole = opts.readOnly ? "read" : "write";
 
     if (proto === "rest") {
-      const { client } = this.getRestClient(profile.id);
+      const { client } = this.getRestClient(profile.id, { account });
       const data = await client.post<unknown>(
         cleanCmd,
         opts.params ?? {},
@@ -388,7 +439,7 @@ export class RouterManager {
       return { routerId: profile.id, protocol: "rest", data };
     }
 
-    const { client } = this.getBinaryClient(profile.id);
+    const { client } = this.getBinaryClient(profile.id, { account });
     const flatParams: Record<string, string | number | boolean | undefined> = {};
     if (opts.params) {
       for (const [k, v] of Object.entries(opts.params)) {
@@ -434,6 +485,17 @@ export class RouterManager {
     return { routerId: profile.id, ...result };
   }
 
+  getEffectiveAccessMode(sessionMode: "admin" | "readonly" = "admin"): "admin" | "readonly" {
+    if (sessionMode === "readonly") return "readonly";
+    if (this.db?.getPersistedSettings()?.readOnlyMode) return "readonly";
+    return "admin";
+  }
+
+  getEffectiveDenyPowerActions(defaultDeny = false): boolean {
+    if (defaultDeny) return true;
+    return Boolean(this.db?.getPersistedSettings()?.denyPowerActions);
+  }
+
   async closeAll(): Promise<void> {
     this.fleetWatcher.stop();
     const closings = Array.from(this.binaryClients.values()).map((c) =>
@@ -445,5 +507,6 @@ export class RouterManager {
       rest.close();
     }
     this.restClients.clear();
+    this.db?.close();
   }
 }

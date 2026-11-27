@@ -1,8 +1,12 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { MikroTikError } from "../clients/errors.js";
-import { RouterManager } from "../clients/router-manager.js";
+import { RouterManager, RequestedProtocol } from "../clients/router-manager.js";
 import { POWER_CMD_RE } from "../logging/mcp-audit.js";
+import {
+  estimateSafeModeChanges,
+  type SafeModeChangeEstimate,
+} from "./script-validator.js";
 import {
   AnyParamsRecordSchema,
   FilterRecordSchema,
@@ -158,6 +162,17 @@ export async function readRouterFileChunk(
   };
 }
 
+const EXPORT_MENU_ERROR_RE = /^#\s*error exporting\b.*$/gim;
+
+/**
+ * Scan `.rsc` text for RouterOS partial-export diagnostics (`#error exporting "/..."`)
+ * where `/export` continued past a submenu failure and exited 0.
+ */
+export function extractExportMenuErrors(rsc: string): string[] {
+  const matches = rsc.match(EXPORT_MENU_ERROR_RE);
+  return matches ? matches.map((line) => line.trim()) : [];
+}
+
 /**
  * Export full (or submenu) RouterOS configuration as `.rsc` text by writing an ephemeral
  * file on the router, reading it in chunks via `/file/read`, and removing the temporary file.
@@ -178,6 +193,8 @@ export async function exportFullRouterConfig(
   protocol: "rest" | "api";
   rsc: string;
   truncated: boolean;
+  incomplete: boolean;
+  menuErrors: string[];
 }> {
   const profile = manager.registry.resolve(opts.routerId);
   const proto = manager.resolveProtocol(profile, opts.protocol ?? "auto");
@@ -201,9 +218,11 @@ export async function exportFullRouterConfig(
     const parts: string[] = [];
     let offset = 0;
     let truncated = false;
+    let expectedFileSize: number | undefined;
     const chunkSize = 24576;
 
-    for (let guard = 0; guard < 64; guard++) {
+    const maxChunks = Math.max(64, Math.ceil(maxTotal / chunkSize) + 2);
+    for (let guard = 0; guard < maxChunks; guard++) {
       const chunk = await readRouterFileChunk(manager, {
         routerId: profile.id,
         fileName: tempName,
@@ -211,6 +230,9 @@ export async function exportFullRouterConfig(
         chunkSize,
         protocol: proto,
       });
+      if (chunk.fileSize !== undefined) {
+        expectedFileSize = chunk.fileSize;
+      }
       if (chunk.data) {
         parts.push(chunk.data);
       }
@@ -218,17 +240,26 @@ export async function exportFullRouterConfig(
         break;
       }
       offset = chunk.nextOffset;
-      if (offset >= maxTotal) {
+      if (offset >= maxTotal || guard === maxChunks - 1) {
         truncated = true;
         break;
       }
     }
 
+    const rsc = parts.join("");
+    if (!truncated && expectedFileSize !== undefined && Buffer.byteLength(rsc, "utf8") < expectedFileSize) {
+      truncated = true;
+    }
+    const menuErrors = extractExportMenuErrors(rsc);
+    const incomplete = truncated || menuErrors.length > 0 || rsc.trim().length === 0;
+
     return {
       routerId: profile.id,
       protocol: proto,
-      rsc: parts.join(""),
+      rsc,
       truncated,
+      incomplete,
+      menuErrors,
     };
   } finally {
     try {
@@ -251,8 +282,400 @@ export async function exportFullRouterConfig(
   }
 }
 
-export function wrapScriptWithSafeMode(script: string): string {
-  return `:onerror safeErr in={\n  /safe-mode/take on-error=unroll\n  ${script}\n  /safe-mode/release\n} do={\n  /safe-mode/unroll\n  :error ("Execution failed and safe-mode was unrolled: " . $safeErr)\n}`;
+export type SafeModeCommitStatus =
+  | "committed"
+  | "rolled_back"
+  | "unknown"
+  | "not_applicable";
+
+const SAFE_PING_TARGET_RE = /^[a-zA-Z0-9._:-]+$/;
+const TIMEOUT_OR_TRANSPORT_ERR_RE =
+  /timeout|timed out|ETIMEDOUT|ECONNABORTED|ECONNRESET|EPIPE|socket hang up|RestTimeout/i;
+
+function buildInlineVerificationLines(opts?: {
+  verifyAfter?: boolean;
+  verifyPing?: string;
+}): string[] {
+  const lines: string[] = [];
+  if (opts?.verifyAfter) {
+    lines.push(`:local _mcpVerifyId [/system/identity/get name]`);
+  }
+  if (opts?.verifyPing) {
+    const target = opts.verifyPing.trim();
+    if (!SAFE_PING_TARGET_RE.test(target)) {
+      throw new Error(`Invalid verify_ping target '${opts.verifyPing}'.`);
+    }
+    lines.push(
+      `:if ([/ping address="${target}" count=2] = 0) do={ :error ("Post-flight verify_ping to '${target}' failed (0 replies)") }`
+    );
+  }
+  return lines;
+}
+
+/**
+ * Wrap a script in RouterOS 7.18+ `:onerror` + `/safe-mode/take ... /safe-mode/release`.
+ * When `verifyAfter` / `verifyPing` are provided, verification checks run INSIDE `:onerror`
+ * strictly BEFORE `/safe-mode/release` so failed checks trigger `/safe-mode/unroll`.
+ */
+export function wrapScriptWithSafeMode(
+  script: string,
+  opts?: {
+    verifyAfter?: boolean;
+    verifyPing?: string;
+    deferRelease?: boolean;
+  }
+): string {
+  const verifyLines = buildInlineVerificationLines(opts);
+  const bodyLines = [script, ...verifyLines];
+  if (!opts?.deferRelease) {
+    return `:onerror safeErr in={\n  /safe-mode/take on-error=unroll\n  ${bodyLines.join("\n  ")}\n  /safe-mode/release\n} do={\n  /safe-mode/unroll\n  :error ("Execution failed and safe-mode was unrolled: " . $safeErr)\n}`;
+  }
+  return `:onerror safeErr in={\n  ${script}\n} do={\n  :error ("Execution failed in safe-mode session: " . $safeErr)\n}`;
+}
+
+export interface ManagedSafeModeExecutionResult {
+  router: string;
+  protocol: "rest" | "api";
+  ok: boolean;
+  commitStatus: SafeModeCommitStatus;
+  output?: unknown;
+  verification?: Record<string, unknown>;
+  safeModeEstimate: SafeModeChangeEstimate;
+  error?: string;
+}
+
+/**
+ * Shared script executor supporting managed Safe Mode sessions (verify BEFORE release on Binary API,
+ * or pre-release atomic `:onerror` checks inside REST `/execute`), returning explicit commit/rollback/unknown state.
+ */
+export async function executeScriptWithManagedSafeMode(
+  manager: RouterManager,
+  opts: {
+    routerId?: string;
+    script: string;
+    safeMode: boolean;
+    asString?: boolean;
+    outputFile?: string;
+    verifyAfter?: boolean;
+    verifyPing?: string;
+    protocol?: RequestedProtocol;
+    timeoutMs?: number;
+  }
+): Promise<ManagedSafeModeExecutionResult> {
+  const profile = manager.registry.resolve(opts.routerId);
+  const reqProto = opts.protocol ?? "auto";
+  // When safe_mode + external checks are requested on auto and Binary API is available,
+  // prefer persistent Binary API session so verification executes strictly BEFORE /safe-mode/release.
+  const proto: "rest" | "api" =
+    reqProto === "auto" &&
+    opts.safeMode &&
+    profile.api.enabled &&
+    Boolean(opts.verifyAfter || opts.verifyPing)
+      ? "api"
+      : manager.resolveProtocol(profile, reqProto);
+
+  const safeModeEstimate = estimateSafeModeChanges(opts.script);
+  const asString = opts.asString ?? true;
+  const timeoutMs = opts.timeoutMs ?? 65000;
+
+  if (opts.outputFile) {
+    const cleanFile = opts.outputFile.trim();
+    if (cleanFile.includes("..") || cleanFile.includes("\0")) {
+      throw new Error(`Invalid output filename '${opts.outputFile}'.`);
+    }
+  }
+
+  const runDirectVerification = async (): Promise<Record<string, unknown> | undefined> => {
+    if (!opts.verifyAfter && !opts.verifyPing) return undefined;
+    const verification: Record<string, unknown> = {};
+    if (opts.verifyAfter) {
+      const idRes = await manager.queryMenu({
+        routerId: profile.id,
+        menuPath: "system/identity",
+        proplist: ["name"],
+        protocol: proto,
+      });
+      verification.reachable = true;
+      verification.identity = idRes.items[0]?.name;
+    }
+    if (opts.verifyPing) {
+      const pingRes = await manager.runCommand({
+        routerId: profile.id,
+        commandPath: "ping",
+        params: { address: opts.verifyPing, count: 2 },
+        protocol: proto,
+        timeoutMs: 15000,
+      });
+      const rows = Array.isArray(pingRes.data)
+        ? (pingRes.data as Record<string, unknown>[])
+        : [pingRes.data as Record<string, unknown>];
+      const received = rows.some(
+        (r) =>
+          Number(r.received ?? 0) > 0 ||
+          (r.time !== undefined && String(r.status ?? "") !== "timeout")
+      );
+      verification.ping_target = opts.verifyPing;
+      verification.ping_ok = received;
+      if (!received) {
+        throw new Error(
+          `Post-flight verify_ping to '${opts.verifyPing}' failed (0 replies) on '${profile.id}'.`
+        );
+      }
+    }
+    return verification;
+  };
+
+  if (!opts.safeMode) {
+    try {
+      const params: Record<string, unknown> = { script: opts.script };
+      if (asString) params["as-string"] = "";
+      if (opts.outputFile) params.file = opts.outputFile.trim();
+
+      const res = await manager.runCommand({
+        routerId: profile.id,
+        commandPath: "execute",
+        params,
+        protocol: proto,
+        timeoutMs,
+      });
+      const retText =
+        res.data && typeof res.data === "object" && !Array.isArray(res.data)
+          ? String((res.data as Record<string, unknown>).ret ?? "").trim()
+          : "";
+      if (asString && /^(?:syntax error \(|expected end of command)/i.test(retText)) {
+        return {
+          router: profile.id,
+          protocol: proto,
+          ok: false,
+          commitStatus: "not_applicable",
+          safeModeEstimate,
+          error: `RouterOS /execute failed: ${retText}`,
+        };
+      }
+      const verification = await runDirectVerification();
+      return {
+        router: profile.id,
+        protocol: proto,
+        ok: true,
+        commitStatus: "not_applicable",
+        output: res.data,
+        ...(verification ? { verification } : {}),
+        safeModeEstimate,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        router: profile.id,
+        protocol: proto,
+        ok: false,
+        commitStatus: TIMEOUT_OR_TRANSPORT_ERR_RE.test(msg) ? "unknown" : "not_applicable",
+        safeModeEstimate,
+        error: msg,
+      };
+    }
+  }
+
+  // Safe Mode over Binary API: persistent session holds safe-mode across execute + external verification BEFORE release.
+  if (proto === "api") {
+    let safeModeTaken = false;
+    try {
+      await manager.runCommand({
+        routerId: profile.id,
+        commandPath: "safe-mode/take",
+        params: { "on-error": "unroll" },
+        protocol: "api",
+        timeoutMs: 15000,
+      });
+      safeModeTaken = true;
+
+      const params: Record<string, unknown> = {
+        script: wrapScriptWithSafeMode(opts.script, { deferRelease: true }),
+      };
+      if (asString) params["as-string"] = "";
+      if (opts.outputFile) params.file = opts.outputFile.trim();
+
+      const res = await manager.runCommand({
+        routerId: profile.id,
+        commandPath: "execute",
+        params,
+        protocol: "api",
+        timeoutMs,
+      });
+
+      const retText =
+        res.data && typeof res.data === "object" && !Array.isArray(res.data)
+          ? String((res.data as Record<string, unknown>).ret ?? "").trim()
+          : "";
+      if (
+        asString &&
+        /^(?:syntax error \(|expected end of command|Execution failed in safe-mode session|Script Error:)/i.test(
+          retText
+        )
+      ) {
+        throw new Error(`RouterOS /execute failed: ${retText}`);
+      }
+
+      const verification = await runDirectVerification();
+
+      await manager.runCommand({
+        routerId: profile.id,
+        commandPath: "safe-mode/release",
+        protocol: "api",
+        timeoutMs: 15000,
+      });
+
+      return {
+        router: profile.id,
+        protocol: "api",
+        ok: true,
+        commitStatus: "committed",
+        output: res.data,
+        ...(verification ? { verification } : {}),
+        safeModeEstimate,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!safeModeTaken) {
+        return {
+          router: profile.id,
+          protocol: "api",
+          ok: false,
+          commitStatus: TIMEOUT_OR_TRANSPORT_ERR_RE.test(msg) ? "unknown" : "not_applicable",
+          safeModeEstimate,
+          error: `Failed to acquire Safe Mode before execution: ${msg}`,
+        };
+      }
+      // Failure occurred after Safe Mode take (or during verification or release):
+      // Attempt explicit unroll if we did not error during /safe-mode/release timeout.
+      if (msg.includes("safe-mode/release") || /while releasing/i.test(msg)) {
+        return {
+          router: profile.id,
+          protocol: "api",
+          ok: false,
+          commitStatus: "unknown",
+          safeModeEstimate,
+          error: msg,
+        };
+      }
+      try {
+        await manager.runCommand({
+          routerId: profile.id,
+          commandPath: "safe-mode/unroll",
+          protocol: "api",
+          timeoutMs: 15000,
+        });
+        return {
+          router: profile.id,
+          protocol: "api",
+          ok: false,
+          commitStatus: "rolled_back",
+          safeModeEstimate,
+          error: msg,
+        };
+      } catch (unrollErr) {
+        // Close socket so RouterOS auto-unrolls on TCP session loss
+        manager.invalidateRouter(profile.id);
+        const unrollMsg = unrollErr instanceof Error ? unrollErr.message : String(unrollErr);
+        return {
+          router: profile.id,
+          protocol: "api",
+          ok: false,
+          commitStatus: "unknown",
+          safeModeEstimate,
+          error: `${msg} (explicit /safe-mode/unroll failed: ${unrollMsg}; Binary API socket closed to trigger session unroll)`,
+        };
+      }
+    }
+  }
+
+  // Safe Mode over stateless REST API:
+  // Embed pre-release verification INSIDE `:onerror` BEFORE `/safe-mode/release`.
+  try {
+    const restScript = wrapScriptWithSafeMode(opts.script, {
+      verifyAfter: opts.verifyAfter,
+      verifyPing: opts.verifyPing,
+      deferRelease: false,
+    });
+    const params: Record<string, unknown> = { script: restScript };
+    if (asString) params["as-string"] = "";
+    if (opts.outputFile) params.file = opts.outputFile.trim();
+
+    const res = await manager.runCommand({
+      routerId: profile.id,
+      commandPath: "execute",
+      params,
+      protocol: "rest",
+      timeoutMs,
+    });
+
+    const retText =
+      res.data && typeof res.data === "object" && !Array.isArray(res.data)
+        ? String((res.data as Record<string, unknown>).ret ?? "").trim()
+        : "";
+
+    if (/Execution failed and safe-mode was unrolled/i.test(retText)) {
+      return {
+        router: profile.id,
+        protocol: "rest",
+        ok: false,
+        commitStatus: "rolled_back",
+        output: res.data,
+        safeModeEstimate,
+        error: retText,
+      };
+    }
+
+    if (asString && /^(?:syntax error \(|expected end of command|Script Error:)/i.test(retText)) {
+      return {
+        router: profile.id,
+        protocol: "rest",
+        ok: false,
+        commitStatus: "rolled_back",
+        output: res.data,
+        safeModeEstimate,
+        error: `RouterOS /execute failed before release: ${retText}`,
+      };
+    }
+
+    // External verification (after HTTP /execute already released Safe Mode if REST-only)
+    let verification: Record<string, unknown> | undefined;
+    try {
+      verification = await runDirectVerification();
+    } catch (verifyErr) {
+      const vMsg = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
+      return {
+        router: profile.id,
+        protocol: "rest",
+        ok: false,
+        commitStatus: "unknown",
+        output: res.data,
+        safeModeEstimate,
+        error: `Stateless REST /execute already reached /safe-mode/release before external post-flight verification failed: ${vMsg}. Enable Binary API (api/api-ssl) for true external pre-release verification.`,
+      };
+    }
+
+    return {
+      router: profile.id,
+      protocol: "rest",
+      ok: true,
+      commitStatus: "committed",
+      output: res.data,
+      ...(verification ? { verification } : {}),
+      safeModeEstimate,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const unrolled = /Execution failed and safe-mode was unrolled/i.test(msg);
+    const timedOut = TIMEOUT_OR_TRANSPORT_ERR_RE.test(msg);
+    return {
+      router: profile.id,
+      protocol: "rest",
+      ok: false,
+      commitStatus: unrolled ? "rolled_back" : timedOut ? "unknown" : "unknown",
+      safeModeEstimate,
+      error: msg,
+    };
+  }
 }
 
 export function registerGenericTools(
@@ -618,51 +1041,40 @@ Set safe_mode=true to wrap inline script execution in native RouterOS 7.18+ /saf
           );
         }
 
-        const finalScript = args.safe_mode
-          ? wrapScriptWithSafeMode(args.script)
-          : args.script;
-
-        const params: Record<string, unknown> = {
-          script: finalScript,
-        };
-        if (args.as_string) {
-          params["as-string"] = "";
-        }
-        if (args.file) {
-          const cleanFile = args.file.trim();
-          if (cleanFile.includes("..") || cleanFile.includes("\0")) {
-            throw new Error(`Invalid output filename '${args.file}'.`);
-          }
-          params.file = cleanFile;
-        }
-
-        const res = await manager.runCommand({
+        const execRes = await executeScriptWithManagedSafeMode(manager, {
           routerId: targetRouter,
-          commandPath: "execute",
-          params,
+          script: args.script,
+          safeMode: args.safe_mode,
+          asString: args.as_string,
+          outputFile: args.file,
           protocol: args.protocol,
           timeoutMs: 65000,
         });
 
-        const retText =
-          res.data && typeof res.data === "object" && !Array.isArray(res.data)
-            ? String((res.data as Record<string, unknown>).ret ?? "").trim()
-            : "";
-        if (
-          args.as_string &&
-          /^(?:syntax error \(|expected end of command)/i.test(retText)
-        ) {
+        if (!execRes.ok) {
           return toolErrorResult(
-            `Error [router=${res.routerId}] [${res.protocol.toUpperCase()}] RouterOS /execute failed: ${retText} | ` +
-              `Hint: Escape '$' inside double-quoted RouterOS strings as '\\$' and verify script syntax via mikrotik_validate_script.`
+            `Error [router=${execRes.router}] [${execRes.protocol.toUpperCase()}] commit_status=${execRes.commitStatus}: ${execRes.error ?? "RouterOS /execute failed"}` +
+              (execRes.safeModeEstimate.warning ? ` | ${execRes.safeModeEstimate.warning}` : "") +
+              ` | Hint: Escape '$' inside double-quoted RouterOS strings as '\\$' and verify script syntax via mikrotik_validate_script.`
           );
         }
 
+        const responseData =
+          args.safe_mode || execRes.safeModeEstimate.warning
+            ? {
+                ...(execRes.output && typeof execRes.output === "object" && !Array.isArray(execRes.output)
+                  ? (execRes.output as Record<string, unknown>)
+                  : { result: execRes.output }),
+                commit_status: execRes.commitStatus,
+                safe_mode_estimate: execRes.safeModeEstimate,
+              }
+            : execRes.output;
+
         return buildSingleResult({
           title: "Execute RouterOS Script",
-          router: res.routerId,
-          protocol: res.protocol,
-          data: res.data,
+          router: execRes.router,
+          protocol: execRes.protocol,
+          data: responseData,
           responseFormat: args.response_format,
         });
       })
@@ -710,6 +1122,7 @@ Note: Safe Mode mutations ('take', 'release', 'unroll') are session-bound in Rou
             routerId: profile.id,
             commandPath: "safe-mode/print",
             protocol: proto,
+            readOnly: true,
           });
           return buildSingleResult({
             title: `Safe Mode Status (${profile.id})`,
@@ -897,6 +1310,12 @@ For multi-page exports, pass keep_file='mcp-export.rsc' on page 1 and read subse
           }
         }
 
+        const menuErrors = extractExportMenuErrors(chunk.data);
+        const partialChunkWarning =
+          menuErrors.length > 0
+            ? `RouterOS reported partial /export error(s): ${menuErrors.join("; ")}`
+            : undefined;
+
         const payload = {
           router: chunk.routerId,
           protocol: chunk.protocol,
@@ -907,6 +1326,11 @@ For multi-page exports, pass keep_file='mcp-export.rsc' on page 1 and read subse
           bytes_read: chunk.bytesRead,
           has_more: chunk.hasMore,
           next_offset: chunk.nextOffset,
+          incomplete: menuErrors.length > 0 || chunk.hasMore,
+          ...(menuErrors.length > 0 ? { menu_errors: menuErrors } : {}),
+          ...(partialChunkWarning ? { warning: partialChunkWarning } : {}),
+          usage_guidance:
+            "Use .rsc exports for configuration comparison, audit, and cross-version migration; use an encrypted .backup (mikrotik_manage_files_and_backups action='save_backup') for full disaster recovery on the same device and RouterOS version.",
           rsc: chunk.data,
         };
 
@@ -929,6 +1353,7 @@ For multi-page exports, pass keep_file='mcp-export.rsc' on page 1 and read subse
           `# RouterOS Config Export (\`/${exportCmd}\`)`,
           `- **Router**: \`${chunk.routerId}\` | **Protocol**: \`${chunk.protocol}\``,
           `- **Bytes**: ${chunk.bytesRead} read at offset ${chunk.offset}${chunk.fileSize !== undefined ? ` / ${chunk.fileSize} total` : ""}`,
+          ...(partialChunkWarning ? [`- **WARNING (Partial Export)**: ${partialChunkWarning}`] : []),
           ...(chunk.hasMore
             ? [
                 `- **More data**: Pass \`keep_file="${tempName}"\` and \`offset_bytes=${chunk.nextOffset}\` (or read file \`${tempName}\`)`,

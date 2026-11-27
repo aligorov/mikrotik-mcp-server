@@ -36,9 +36,21 @@ export interface FleetWatcherConfig {
   cooldownMs?: number;
 }
 
+export type VrrpRole = "MASTER" | "BACKUP" | "FAILURE" | "INVALID" | "UNKNOWN";
+
+export function classifyVrrpRole(row: Record<string, unknown>): VrrpRole {
+  if (isTruthyRosBool(row.failure)) return "FAILURE";
+  if (isTruthyRosBool(row.invalid)) return "INVALID";
+  const isMaster = isTruthyRosBool(row.master);
+  const isBackup = isTruthyRosBool(row.backup);
+  if (isMaster && !isBackup) return "MASTER";
+  if (isBackup && !isMaster) return "BACKUP";
+  return "UNKNOWN";
+}
+
 interface RouterObservedState {
   reachable: boolean;
-  vrrpRunning: Map<string, boolean>;
+  vrrpRole: Map<string, VrrpRole>;
   bgpEstablished: Map<string, boolean>;
   wgRecent: Map<string, boolean>;
 }
@@ -440,7 +452,7 @@ export class FleetWatcher {
           if (isNew) newIncidents.push(card);
           this.prevStates.set(profile.id, {
             reachable: false,
-            vrrpRunning: prev?.vrrpRunning ?? new Map(),
+            vrrpRole: prev?.vrrpRole ?? new Map(),
             bgpEstablished: prev?.bgpEstablished ?? new Map(),
             wgRecent: prev?.wgRecent ?? new Map(),
           });
@@ -519,100 +531,143 @@ export class FleetWatcher {
         }
 
         const [vrrp, bgp, wgPeers, logs] = await Promise.all([
-          safeQuery(profile.id, "interface/vrrp", ["name", "running", "disabled", "vrid"], proto),
+          safeQuery(
+            profile.id,
+            "interface/vrrp",
+            ["name", "running", "master", "backup", "failure", "invalid", "disabled", "vrid"],
+            proto
+          ),
           safeQuery(profile.id, "routing/bgp/session", ["name", "remote.address", "established"], proto),
           safeQuery(profile.id, "interface/wireguard/peers", ["name", "interface", "endpoint-address", "last-handshake", "disabled"], proto),
           safeQuery(profile.id, "log", ["time", "topics", "message"], proto),
         ]);
 
-        const nextVrrp = new Map<string, boolean>();
-        for (const v of vrrp ?? []) {
-          if (isTruthyRosBool(v.disabled)) continue;
-          const name = String(v.name ?? v.vrid ?? "vrrp");
-          const isRunning = isTruthyRosBool(v.running);
-          nextVrrp.set(name, isRunning);
-          if (prev && prev.vrrpRunning.has(name) && prev.vrrpRunning.get(name) !== isRunning) {
-            const { card, isNew } = this.recordIncident({
-              dedupKey: `${profile.id}:vrrp:transition:${name}`,
-              router: profile.id,
-              severity: "warning",
-              category: "vrrp",
-              title: `VRRP '${name}' failover on '${profile.id}' -> ${isRunning ? "MASTER" : "BACKUP"}`,
-              details: `VRRP interface '${name}' (VRID ${v.vrid ?? "?"}) transitioned from ${prev.vrrpRunning.get(name) ? "MASTER" : "BACKUP"} to ${isRunning ? "MASTER" : "BACKUP"}.`,
-            });
-            if (isNew) newIncidents.push(card);
+        // Preserve previous confirmed observations whenever a submenu/log poll returns null (poll error)
+        const nextVrrp = new Map<string, VrrpRole>(vrrp === null ? prev?.vrrpRole : undefined);
+        if (vrrp !== null) {
+          for (const v of vrrp) {
+            if (isTruthyRosBool(v.disabled)) continue;
+            const name = String(v.name ?? v.vrid ?? "vrrp");
+            const role = classifyVrrpRole(v);
+            nextVrrp.set(name, role);
+
+            const faultKey = `${profile.id}:vrrp:fault:${name}`;
+            const unknownKey = `${profile.id}:vrrp:unknown:${name}`;
+            const prevRole = prev?.vrrpRole.get(name);
+
+            if (role === "FAILURE" || role === "INVALID") {
+              const { card, isNew } = this.recordIncident({
+                dedupKey: faultKey,
+                router: profile.id,
+                severity: role === "FAILURE" ? "critical" : "warning",
+                category: "vrrp",
+                title: `VRRP '${name}' in ${role} state on '${profile.id}'`,
+                details: `VRRP interface '${name}' (VRID ${v.vrid ?? "?"}) reports failure=${String(v.failure ?? false)}, invalid=${String(v.invalid ?? false)}, running=${String(v.running ?? false)}.`,
+              });
+              if (isNew) newIncidents.push(card);
+            } else if (role === "UNKNOWN") {
+              const { card, isNew } = this.recordIncident({
+                dedupKey: unknownKey,
+                router: profile.id,
+                severity: "warning",
+                category: "vrrp",
+                title: `VRRP '${name}' role UNKNOWN on '${profile.id}'`,
+                details: `VRRP interface '${name}' (VRID ${v.vrid ?? "?"}) reported neither master nor backup flag (master=${String(v.master ?? "?")}, backup=${String(v.backup ?? "?")}, running=${String(v.running ?? "?")}).`,
+              });
+              if (isNew) newIncidents.push(card);
+            } else {
+              if (this.autoResolve(faultKey)) resolvedKeys.push(faultKey);
+              if (this.autoResolve(unknownKey)) resolvedKeys.push(unknownKey);
+              if (prevRole && prevRole !== role && (prevRole === "MASTER" || prevRole === "BACKUP")) {
+                const { card, isNew } = this.recordIncident({
+                  dedupKey: `${profile.id}:vrrp:transition:${name}`,
+                  router: profile.id,
+                  severity: "warning",
+                  category: "vrrp",
+                  title: `VRRP '${name}' failover on '${profile.id}' -> ${role}`,
+                  details: `VRRP interface '${name}' (VRID ${v.vrid ?? "?"}) transitioned from ${prevRole} to ${role} (running=${String(v.running ?? "?")}).`,
+                });
+                if (isNew) newIncidents.push(card);
+              }
+            }
           }
         }
 
-        const nextBgp = new Map<string, boolean>();
-        for (const s of bgp ?? []) {
-          const name = String(s.name ?? s["remote.address"] ?? "bgp");
-          const established = isTruthyRosBool(s.established);
-          nextBgp.set(name, established);
-          const bgpKey = `${profile.id}:bgp:down:${name}`;
-          if (!established && (!prev || prev.bgpEstablished.get(name) !== false)) {
-            const { card, isNew } = this.recordIncident({
-              dedupKey: bgpKey,
-              router: profile.id,
-              severity: "critical",
-              category: "bgp",
-              title: `BGP session '${name}' down on '${profile.id}'`,
-              details: `Remote ${s["remote.address"] ?? "unknown"} is not established.`,
-            });
-            if (isNew) newIncidents.push(card);
-          } else if (established && this.autoResolve(bgpKey)) {
-            resolvedKeys.push(bgpKey);
+        const nextBgp = new Map<string, boolean>(bgp === null ? prev?.bgpEstablished : undefined);
+        if (bgp !== null) {
+          for (const s of bgp) {
+            const name = String(s.name ?? s["remote.address"] ?? "bgp");
+            const established = isTruthyRosBool(s.established);
+            nextBgp.set(name, established);
+            const bgpKey = `${profile.id}:bgp:down:${name}`;
+            if (!established && (!prev || prev.bgpEstablished.get(name) !== false)) {
+              const { card, isNew } = this.recordIncident({
+                dedupKey: bgpKey,
+                router: profile.id,
+                severity: "critical",
+                category: "bgp",
+                title: `BGP session '${name}' down on '${profile.id}'`,
+                details: `Remote ${s["remote.address"] ?? "unknown"} is not established.`,
+              });
+              if (isNew) newIncidents.push(card);
+            } else if (established && this.autoResolve(bgpKey)) {
+              resolvedKeys.push(bgpKey);
+            }
           }
         }
 
-        const nextWg = new Map<string, boolean>();
-        for (const peer of wgPeers ?? []) {
-          if (isTruthyRosBool(peer.disabled)) continue;
-          const peerName = String(
-            peer.name ?? peer["endpoint-address"] ?? peer.interface ?? "peer"
+        const nextWg = new Map<string, boolean>(wgPeers === null ? prev?.wgRecent : undefined);
+        if (wgPeers !== null) {
+          for (const peer of wgPeers) {
+            if (isTruthyRosBool(peer.disabled)) continue;
+            const peerName = String(
+              peer.name ?? peer["endpoint-address"] ?? peer.interface ?? "peer"
+            );
+            const ageSec = parseRouterOsDurationSec(peer["last-handshake"]);
+            const healthy = ageSec !== null && ageSec <= 600;
+            nextWg.set(peerName, healthy);
+            const wgKey = `${profile.id}:wireguard:stale:${peerName}`;
+            if (prev && prev.wgRecent.get(peerName) === true && !healthy) {
+              const { card, isNew } = this.recordIncident({
+                dedupKey: wgKey,
+                router: profile.id,
+                severity: "warning",
+                category: "wireguard",
+                title: `WireGuard peer '${peerName}' handshake stale on '${profile.id}'`,
+                details: `Interface ${peer.interface ?? "?"}: last-handshake='${peer["last-handshake"] ?? "never"}'.`,
+              });
+              if (isNew) newIncidents.push(card);
+            } else if (healthy && this.autoResolve(wgKey)) {
+              resolvedKeys.push(wgKey);
+            }
+          }
+        }
+
+        // Brute-force login failure spike in latest 150 log lines (never auto-resolve if log read failed!)
+        if (logs !== null) {
+          const recentLogs = logs.slice(-150);
+          const loginFailures = recentLogs.filter((l) =>
+            /login failure for user/i.test(String(l.message ?? ""))
           );
-          const ageSec = parseRouterOsDurationSec(peer["last-handshake"]);
-          const healthy = ageSec !== null && ageSec <= 600;
-          nextWg.set(peerName, healthy);
-          const wgKey = `${profile.id}:wireguard:stale:${peerName}`;
-          if (prev && prev.wgRecent.get(peerName) === true && !healthy) {
+          const bfKey = `${profile.id}:security:bruteforce`;
+          if (loginFailures.length >= 5) {
             const { card, isNew } = this.recordIncident({
-              dedupKey: wgKey,
+              dedupKey: bfKey,
               router: profile.id,
               severity: "warning",
-              category: "wireguard",
-              title: `WireGuard peer '${peerName}' handshake stale on '${profile.id}'`,
-              details: `Interface ${peer.interface ?? "?"}: last-handshake='${peer["last-handshake"] ?? "never"}'.`,
+              category: "security",
+              title: `Login failure spike on '${profile.id}' (${loginFailures.length} recent)`,
+              details: `Latest: ${String(loginFailures[loginFailures.length - 1]?.message ?? "")}`,
             });
             if (isNew) newIncidents.push(card);
-          } else if (healthy && this.autoResolve(wgKey)) {
-            resolvedKeys.push(wgKey);
+          } else if (this.autoResolve(bfKey)) {
+            resolvedKeys.push(bfKey);
           }
-        }
-
-        // Brute-force login failure spike in latest 150 log lines
-        const recentLogs = (logs ?? []).slice(-150);
-        const loginFailures = recentLogs.filter((l) =>
-          /login failure for user/i.test(String(l.message ?? ""))
-        );
-        const bfKey = `${profile.id}:security:bruteforce`;
-        if (loginFailures.length >= 5) {
-          const { card, isNew } = this.recordIncident({
-            dedupKey: bfKey,
-            router: profile.id,
-            severity: "warning",
-            category: "security",
-            title: `Login failure spike on '${profile.id}' (${loginFailures.length} recent)`,
-            details: `Latest: ${String(loginFailures[loginFailures.length - 1]?.message ?? "")}`,
-          });
-          if (isNew) newIncidents.push(card);
-        } else if (this.autoResolve(bfKey)) {
-          resolvedKeys.push(bfKey);
         }
 
         this.prevStates.set(profile.id, {
           reachable: true,
-          vrrpRunning: nextVrrp,
+          vrrpRole: nextVrrp,
           bgpEstablished: nextBgp,
           wgRecent: nextWg,
         });

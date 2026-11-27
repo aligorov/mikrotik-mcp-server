@@ -43,6 +43,15 @@ export const RouterProfileSchema = z
     transportPreference: TransportPreferenceSchema.default("auto"),
     username: z.string().min(1, "Router username is required"),
     password: z.string().default(""),
+    readUsername: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Optional separate read-only RouterOS username (group 'read,api,rest-api') used for read operations"),
+    readPassword: z
+      .string()
+      .optional()
+      .describe("Optional password for readUsername"),
     rest: RestConfigSchema.prefault({}),
     api: ApiConfigSchema.prefault({}),
   })
@@ -76,6 +85,7 @@ export interface GatewayRuntimeConfig {
   allowedOrigins: string[];
   configPath?: string;
   persistPath?: string;
+  dbPath?: string;
   defaultRouter?: string;
   auditLogPath?: string;
   routerAuditLog?: boolean;

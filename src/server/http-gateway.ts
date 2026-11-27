@@ -209,8 +209,11 @@ export async function startHttpGateway(
 ): Promise<HttpGatewayHandle> {
   const adminTokens = runtime.bearerTokens ?? [];
   const readOnlyTokens = runtime.readOnlyTokens ?? [];
+  const dbBootstrapped = Boolean(manager.db?.isBootstrapped());
+  const dbHasPolicies = Boolean(manager.db?.hasAnyAccessPolicy());
   if (
     !runtime.allowInsecureNoAuth &&
+    !dbHasPolicies &&
     adminTokens.length === 0 &&
     readOnlyTokens.length === 0
   ) {
@@ -254,13 +257,30 @@ export async function startHttpGateway(
   const authMiddlewares: RequestHandler[] = [];
   const adminDigests = adminTokens.map(sha256Digest);
   const readOnlyDigests = readOnlyTokens.map(sha256Digest);
-  const authRequired = adminDigests.length > 0 || readOnlyDigests.length > 0;
+  const authRequired =
+    dbBootstrapped ? dbHasPolicies : adminDigests.length > 0 || readOnlyDigests.length > 0;
 
   if (authRequired) {
     authMiddlewares.push(
       requireBearerAuth({
         verifier: {
           verifyAccessToken: async (token: string) => {
+            if (manager.db?.isBootstrapped()) {
+              const policy = manager.db.verifyBearerToken(token);
+              if (policy) {
+                return {
+                  token,
+                  clientId: `gateway-${policy.role}-${policy.id}`,
+                  scopes: [policy.role === "admin" ? "mikrotik:admin" : "mikrotik:read"],
+                  expiresAt: Math.floor(Date.now() / 1000) + 3600,
+                  extra: {
+                    policyId: policy.id,
+                    denyPowerActions: policy.denyPowerActions,
+                  },
+                };
+              }
+              throw new InvalidTokenError("Invalid bearer token");
+            }
             const adminIdx = constantTimeTokenMatch(token, adminDigests);
             if (adminIdx >= 0) {
               return {
@@ -287,11 +307,17 @@ export async function startHttpGateway(
   }
 
   const resolveAccessMode = (req: Request): "admin" | "readonly" => {
-    if (runtime.readOnlyMode) return "readonly";
+    const dbReadOnly = manager.db?.getPersistedSettings()?.readOnlyMode;
+    if (runtime.readOnlyMode || dbReadOnly) return "readonly";
     const scopes = req.auth?.scopes ?? [];
     if (scopes.includes("mikrotik:admin")) return "admin";
     if (scopes.includes("mikrotik:read")) return "readonly";
-    return runtime.readOnlyMode ? "readonly" : "admin";
+    return "admin";
+  };
+
+  const resolveDenyPowerForRequest = (req: Request): boolean => {
+    const tokenDenyPower = Boolean(req.auth?.extra?.denyPowerActions);
+    return manager.getEffectiveDenyPowerActions(Boolean(runtime.denyPowerActions || tokenDenyPower));
   };
 
   const statelessMode =
@@ -349,7 +375,7 @@ export async function startHttpGateway(
         const accessMode = resolveAccessMode(req);
         const mcpServer = createMikrotikMcpServer(manager, {
           accessMode,
-          denyPowerActions: runtime.denyPowerActions,
+          denyPowerActions: resolveDenyPowerForRequest(req),
           onToolStart: () => {
             // The SDK may finish validation after the HTTP client has gone away.
             if (responseClosed) throw new Error("Client disconnected before tool execution");
@@ -413,7 +439,7 @@ export async function startHttpGateway(
         const accessMode = resolveAccessMode(req);
         const mcpServer = createMikrotikMcpServer(manager, {
           accessMode,
-          denyPowerActions: runtime.denyPowerActions,
+          denyPowerActions: resolveDenyPowerForRequest(req),
         });
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => crypto.randomUUID(),

@@ -223,6 +223,8 @@ Actions:
               source: "live",
               protocol: exported.protocol,
               truncated_export: exported.truncated,
+              incomplete_export: exported.incomplete,
+              ...(exported.menuErrors.length > 0 ? { menu_errors: exported.menuErrors } : {}),
             };
           } else {
             const toSnap = manager.snapshotStore.readSnapshotFull(profile.id, toId);
@@ -341,14 +343,25 @@ Actions:
                 routerVersion: version,
                 boardName: board,
                 retention: args.retention,
+                truncated: exported.truncated,
+                incomplete: exported.incomplete,
+                menuErrors: exported.menuErrors,
               });
               done++;
               await progress.report(done, targetIds.length, `Captured ${id} (${done}/${targetIds.length})`);
               return {
                 router: id,
-                status: "ok",
+                status: exported.incomplete ? "warning" : "ok",
                 protocol: exported.protocol,
                 truncated_export: exported.truncated,
+                incomplete_export: exported.incomplete,
+                ...(exported.menuErrors.length > 0 ? { menu_errors: exported.menuErrors } : {}),
+                ...(exported.incomplete
+                  ? {
+                      warning:
+                        "Captured export was truncated or contained '#error exporting' menu failures; inspect menu_errors before relying on this snapshot.",
+                    }
+                  : {}),
                 snapshot: meta,
               };
             } catch (err) {
@@ -363,11 +376,12 @@ Actions:
           })
         );
 
-        const okCount = results.filter((r) => r.status === "ok").length;
+        const okCount = results.filter((r) => r.status === "ok" || r.status === "warning").length;
+        const incompleteCount = results.filter((r) => Boolean((r as { incomplete_export?: boolean }).incomplete_export)).length;
         const isFleet = targetIds.length > 1 || args.all_routers || Boolean(args.tag);
         return buildSingleResult({
           title: isFleet
-            ? `Fleet Config Snapshot Capture (${okCount}/${targetIds.length} succeeded)`
+            ? `Fleet Config Snapshot Capture (${okCount}/${targetIds.length} captured${incompleteCount > 0 ? `, ${incompleteCount} incomplete` : ""})`
             : `Captured Config Snapshot: ${targetIds[0]}`,
           router: isFleet ? "fleet" : targetIds[0],
           protocol: "gateway",
@@ -375,7 +389,10 @@ Actions:
             storage_dir: manager.snapshotStore.baseDir,
             total: targetIds.length,
             succeeded: okCount,
+            incomplete: incompleteCount,
             failed: targetIds.length - okCount,
+            usage_guidance:
+              "Use .rsc snapshots for diffing and cross-version audits; use encrypted .backup files (mikrotik_manage_files_and_backups action='save_backup') for full disaster recovery onto the same hardware and RouterOS version.",
             results: isFleet ? results : results[0],
           },
           responseFormat: args.response_format,

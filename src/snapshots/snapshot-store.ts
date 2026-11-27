@@ -20,6 +20,9 @@ export interface SnapshotMeta {
   lines: number;
   sha256: string;
   changedFromPrevious?: boolean;
+  truncated?: boolean;
+  incomplete?: boolean;
+  menuErrors?: string[];
 }
 
 export interface SaveSnapshotInput {
@@ -31,6 +34,9 @@ export interface SaveSnapshotInput {
   routerVersion?: string;
   boardName?: string;
   retention?: number;
+  truncated?: boolean;
+  incomplete?: boolean;
+  menuErrors?: string[];
 }
 
 export interface DiffResult {
@@ -401,6 +407,9 @@ export class ConfigSnapshotStore {
       lines: input.rsc.split(/\r?\n/).length,
       sha256,
       changedFromPrevious: previous ? previous.sha256 !== sha256 : true,
+      ...(input.truncated ? { truncated: true } : {}),
+      ...(input.incomplete ? { incomplete: true } : {}),
+      ...(input.menuErrors && input.menuErrors.length > 0 ? { menuErrors: input.menuErrors } : {}),
     };
 
     const { rscPath, metaPath } = this.snapshotPaths(safeRouter, id);

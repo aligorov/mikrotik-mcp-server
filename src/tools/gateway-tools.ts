@@ -33,6 +33,12 @@ function sanitizeProfileForOutput(
     transportPreference: profile.transportPreference,
     username: profile.username,
     password_configured: profile.password.length > 0,
+    ...(profile.readUsername
+      ? {
+          read_username: profile.readUsername,
+          read_password_configured: (profile.readPassword ?? "").length > 0,
+        }
+      : {}),
     rest: {
       enabled: profile.rest.enabled,
       protocol: profile.rest.protocol,
@@ -260,6 +266,36 @@ Args:
     const probes: Promise<void>[] = [];
     if (protocol === "both" || protocol === "rest") probes.push(probeRest());
     if (protocol === "both" || protocol === "api") probes.push(probeApi());
+    if (profile.readUsername) {
+      probes.push(
+        (async () => {
+          const started = Date.now();
+          try {
+            const readRes = await manager.queryMenu({
+              routerId: profile.id,
+              menuPath: "system/identity",
+              proplist: ["name"],
+              protocol: protocol === "both" ? "auto" : protocol,
+              readOnly: true,
+            });
+            results.read_account = {
+              username: profile.readUsername,
+              protocol: readRes.protocol,
+              ok: true,
+              latencyMs: Date.now() - started,
+              identity: readRes.items[0]?.name,
+            };
+          } catch (err) {
+            results.read_account = {
+              username: profile.readUsername,
+              ok: false,
+              latencyMs: Date.now() - started,
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
+        })()
+      );
+    }
     await Promise.all(probes);
 
     return results;
@@ -359,8 +395,17 @@ Args:
         .optional()
         .describe("Router profile ID (required for add/update/remove/set_default; omit for clear_default)"),
       host: z.string().min(1).optional().describe("Router IP or hostname"),
-      username: z.string().min(1).optional().describe("RouterOS API/REST username"),
-      password: z.string().optional().describe("RouterOS password"),
+      username: z.string().min(1).optional().describe("RouterOS API/REST write username"),
+      password: z.string().optional().describe("RouterOS write password"),
+      readUsername: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional separate read-only RouterOS username (e.g. group 'read,api,rest-api') used for read queries"),
+      readPassword: z
+        .string()
+        .optional()
+        .describe("Optional password for readUsername"),
       description: z.string().max(300).optional(),
       tags: z.array(z.string().min(1).max(40)).max(50).optional(),
       transportPreference: z.enum(["auto", "rest", "api"]).optional(),
@@ -504,6 +549,12 @@ Args:
             args.transportPreference ?? existing?.transportPreference ?? "auto",
           username: args.username ?? existing?.username,
           password: args.password ?? existing?.password ?? "",
+          ...(args.readUsername ?? existing?.readUsername
+            ? {
+                readUsername: args.readUsername ?? existing?.readUsername,
+                readPassword: args.readPassword ?? existing?.readPassword,
+              }
+            : {}),
           rest: {
             enabled: args.restEnabled ?? existing?.rest.enabled ?? true,
             protocol: args.restProtocol ?? existing?.rest.protocol ?? "https",
@@ -526,7 +577,11 @@ Args:
           },
         });
 
-        if (existing && existing.password.length > 0 && args.password === undefined) {
+        const hasStoredSecrets =
+          existing &&
+          ((existing.password.length > 0 && args.password === undefined) ||
+            ((existing.readPassword ?? "").length > 0 && args.readPassword === undefined));
+        if (existing && hasStoredSecrets) {
           const hostChanged = merged.host !== existing.host;
           const restPortChanged =
             resolveRestPort(merged.rest) !== resolveRestPort(existing.rest);
@@ -542,7 +597,7 @@ Args:
 
           if (hostChanged || restPortChanged || apiPortChanged || tlsWeakened) {
             throw new MikroTikError(
-              `Changing host, port, CA certificate, or disabling TLS on existing router '${args.id}' requires explicitly re-supplying 'password'.`,
+              `Changing host, port, CA certificate, or disabling TLS on existing router '${args.id}' requires explicitly re-supplying 'password'${existing.readPassword ? " and 'readPassword'" : ""}.`,
               {
                 routerId: args.id,
                 protocol: "gateway",
@@ -576,16 +631,193 @@ Args:
         });
       })
   );
+
+  const ManageGatewayPolicySchema = z
+    .object({
+      action: z
+        .enum([
+          "get",
+          "update_settings",
+          "upsert_token_policy",
+          "enable_token_policy",
+          "disable_token_policy",
+          "revoke_token_policy",
+        ])
+        .describe("Gateway DB policy operation"),
+      settings: z
+        .object({
+          readOnlyMode: z.boolean().optional(),
+          denyPowerActions: z.boolean().optional(),
+          allowInsecureNoAuth: z.boolean().optional(),
+          allowedHosts: z.array(z.string().min(1)).optional(),
+          allowedOrigins: z.array(z.string().min(1)).optional(),
+          allowedClientIps: z.array(z.string().min(1)).optional(),
+          dashboardAllowedIps: z.array(z.string().min(1)).optional(),
+          trustedProxies: z.array(z.string().min(1)).optional(),
+          watchEnabled: z.boolean().optional(),
+          watchIntervalSec: z.number().int().min(15).max(86400).optional(),
+          dashboardEnabled: z.boolean().optional(),
+          routerAuditLog: z.boolean().optional(),
+          routerLogMarkers: z.boolean().optional(),
+        })
+        .strict()
+        .optional()
+        .describe("Gateway settings patch for action='update_settings'"),
+      policy_id: z
+        .string()
+        .min(1)
+        .max(64)
+        .optional()
+        .describe("Access policy ID for token policy operations"),
+      label: z.string().min(1).max(120).optional().describe("Human label for token policy"),
+      role: z
+        .enum(["admin", "readonly"])
+        .default("readonly")
+        .describe("Bearer token policy role ('admin' or 'readonly')"),
+      token: z
+        .string()
+        .min(8)
+        .optional()
+        .describe("Optional explicit Bearer token string (auto-generated securely if omitted on creation)"),
+      deny_power_actions: z
+        .boolean()
+        .default(false)
+        .describe("Block reboot/shutdown/reset-configuration even for this token"),
+      enabled: z.boolean().default(true).describe("Whether token policy is active"),
+      response_format: ResponseFormatSchema,
+    })
+    .strict();
+
+  server.registerTool(
+    "mikrotik_manage_gateway_policy",
+    {
+      title: "Manage SQLite Gateway Settings & Access Policies",
+      description: `Inspect or update the SQLite gateway database (single source of truth for gateway settings, router profiles, and SHA-256 Bearer access policies).
+
+Actions:
+  - get: Return sanitized gateway settings, DB path, router count, and token policy summaries (secrets masked)
+  - update_settings: Persist gateway security/monitoring policy changes into SQLite
+  - upsert_token_policy / enable_token_policy / disable_token_policy / revoke_token_policy: Manage Bearer auth policies`,
+      inputSchema: ManageGatewayPolicySchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      runToolSafely(async () => {
+        const db = manager.db;
+        if (!db) {
+          throw new MikroTikError(
+            "SQLite gateway database is not attached in this process.",
+            {
+              protocol: "gateway",
+              hint: "Start gateway with MCP_DB_PATH or --db-path so settings, profiles, and policies persist in SQLite.",
+            }
+          );
+        }
+
+        if (args.action === "get") {
+          return buildSingleResult({
+            title: "Gateway Policy & SQLite State",
+            router: "gateway",
+            protocol: "gateway",
+            data: {
+              db_path: db.dbPath,
+              bootstrapped: db.isBootstrapped(),
+              bootstrap_source: db.getSchemaMeta("bootstrap_source") ?? null,
+              bootstrap_completed: db.getSchemaMeta("bootstrap_completed") ?? null,
+              default_router: db.getDefaultRouterId() ?? null,
+              routers_count: db.listRouterProfiles().length,
+              settings: db.getPersistedSettings() ?? null,
+              access_policies: db.listAccessPolicies(),
+            },
+            responseFormat: args.response_format,
+          });
+        }
+
+        if (args.action === "update_settings") {
+          if (!args.settings) {
+            throw new Error("'settings' object is required for action='update_settings'.");
+          }
+          const updated = db.updatePersistedSettings(args.settings);
+          return buildSingleResult({
+            title: "Updated SQLite Gateway Settings",
+            router: "gateway",
+            protocol: "gateway",
+            data: { db_path: db.dbPath, settings: updated },
+            responseFormat: args.response_format,
+          });
+        }
+
+        if (!args.policy_id) {
+          throw new Error(`'policy_id' is required for action='${args.action}'.`);
+        }
+
+        if (args.action === "upsert_token_policy") {
+          const result = db.upsertAccessPolicy({
+            id: args.policy_id,
+            label: args.label,
+            role: args.role,
+            token: args.token,
+            denyPowerActions: args.deny_power_actions,
+            enabled: args.enabled,
+          });
+          return buildSingleResult({
+            title: `Access Policy Saved (${args.policy_id})`,
+            router: "gateway",
+            protocol: "gateway",
+            data: {
+              db_path: db.dbPath,
+              policy: result.policy,
+              ...(result.generatedToken
+                ? {
+                    generated_token_once: result.generatedToken,
+                    note: "Store this generated Bearer token securely; only its SHA-256 hash is saved in SQLite.",
+                  }
+                : {}),
+            },
+            responseFormat: args.response_format,
+          });
+        }
+
+        if (args.action === "enable_token_policy" || args.action === "disable_token_policy") {
+          const ok = db.setAccessPolicyEnabled(args.policy_id, args.action === "enable_token_policy");
+          return buildSingleResult({
+            title: `Access Policy ${args.action === "enable_token_policy" ? "Enabled" : "Disabled"}`,
+            router: "gateway",
+            protocol: "gateway",
+            data: { db_path: db.dbPath, policy_id: args.policy_id, updated: ok },
+            responseFormat: args.response_format,
+          });
+        }
+
+        // revoke_token_policy
+        const removed = db.deleteAccessPolicy(args.policy_id);
+        return buildSingleResult({
+          title: `Access Policy Revoked (${args.policy_id})`,
+          router: "gateway",
+          protocol: "gateway",
+          data: { db_path: db.dbPath, policy_id: args.policy_id, removed },
+          responseFormat: args.response_format,
+        });
+      })
+  );
 }
 
 export function persistRegistry(manager: RouterManager): string {
   const cfgPath = manager.registry.persistPath ?? manager.registry.configPath;
+  if (!cfgPath && manager.db) {
+    return manager.db.dbPath;
+  }
   if (!cfgPath) {
     throw new MikroTikError(
-      "Cannot persist router profiles: neither MIKROTIK_CONFIG_PATH nor MIKROTIK_PERSIST_PATH is configured.",
+      "Cannot persist router profiles: neither SQLite DB nor MIKROTIK_CONFIG_PATH/MIKROTIK_PERSIST_PATH is configured.",
       {
         protocol: "gateway",
-        hint: "Set MIKROTIK_CONFIG_PATH or MIKROTIK_PERSIST_PATH (e.g. /app/config/routers.yaml), or retry with persist=false.",
+        hint: "Configure MCP_DB_PATH (SQLite single source of truth) or MIKROTIK_CONFIG_PATH/MIKROTIK_PERSIST_PATH.",
       }
     );
   }

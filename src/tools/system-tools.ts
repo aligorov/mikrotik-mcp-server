@@ -434,6 +434,14 @@ export function registerSystemTools(
         .string()
         .optional()
         .describe("File content for write_file or script source"),
+      password: z
+        .string()
+        .optional()
+        .describe("Encryption password for save_backup (required unless allow_unencrypted=true or params.dont-encrypt='yes')"),
+      allow_unencrypted: z
+        .boolean()
+        .default(false)
+        .describe("Explicit opt-in to allow an unencrypted .backup file via save_backup without password"),
       offset_bytes: z
         .number()
         .int()
@@ -611,6 +619,26 @@ export function registerSystemTools(
           case "save_backup": {
             const params: Record<string, unknown> = { ...(args.params ?? {}) };
             if (args.name) params.name = args.name;
+            if (args.password && !params.password) {
+              params.password = args.password;
+            }
+            const explicitNoEncrypt =
+              args.allow_unencrypted === true ||
+              params["dont-encrypt"] === true ||
+              String(params["dont-encrypt"] ?? "").toLowerCase() === "yes" ||
+              params["dont-encrypt"] === "";
+            const hasPassword =
+              typeof params.password === "string" && params.password.length > 0;
+
+            if (!hasPassword && !explicitNoEncrypt) {
+              throw new Error(
+                "Refusing to create an unencrypted .backup without a password. Provide 'password' (recommended: stores binary router state with encrypted secrets/certs for same-device & same-version restore) or explicitly set allow_unencrypted=true / params['dont-encrypt']='yes'."
+              );
+            }
+            if (!hasPassword && explicitNoEncrypt && params["dont-encrypt"] === undefined) {
+              params["dont-encrypt"] = "yes";
+            }
+
             const res = await manager.runCommand({
               routerId: profile.id,
               commandPath: "system/backup/save",
@@ -618,10 +646,16 @@ export function registerSystemTools(
               protocol: proto,
             });
             return buildSingleResult({
-              title: "Saved System Backup",
+              title: hasPassword ? "Saved Encrypted System Backup" : "Saved Unencrypted System Backup",
               router: res.routerId,
               protocol: res.protocol,
-              data: res.data,
+              data: {
+                encrypted: hasPassword,
+                ...(hasPassword ? {} : { warning: "Backup saved WITHOUT encryption (dont-encrypt=yes); contains plaintext secrets/certificates." }),
+                restore_note:
+                  "Binary .backup files are intended strictly for disaster recovery on the SAME RouterBOARD/CHR model and RouterOS version. For cross-version migration or configuration comparison, use .rsc exports (mikrotik_export_config / mikrotik_config_snapshots).",
+                response: res.data,
+              },
               responseFormat: args.response_format,
             });
           }

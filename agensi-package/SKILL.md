@@ -1,7 +1,7 @@
 ---
 name: MikroTik RouterOS 7 Network Engineer & Security Auditor
 description: Expert AI network engineer for MikroTik RouterOS 7.24+. Automates security audits, standard hardening, VRRP high-availability clustering, WireGuard VPNs, and safe config changes using the mikrotik-mcp-gateway.
-version: 2.0.4
+version: 2.0.5
 tags:
   - mikrotik
   - routeros
@@ -63,19 +63,20 @@ Before executing commands on a router, verify that the local MCP gateway is conn
    - **Multi-Router Fleet (`routers.yaml`)**: pass `["-y", "mikrotik-mcp-gateway", "--config", "/path/to/routers.yaml"]` (see `templates/routers.example.yaml`).
    - **CLI Agents**: `claude mcp add mikrotik ... -- npx -y mikrotik-mcp-gateway` (Claude Code) or `codex mcp add ...` (Codex CLI).
    - **Remote HTTP / Docker (`--http`)**: run with `MCP_BEARER_TOKEN` and connect via Streamable HTTP URL + `Authorization: Bearer <token>`.
-   - **RouterOS 7.24+ Prep**: Remind the operator to create an `mcp` user group (`policy=read,write,test,ftp,api,rest-api,!local,!telnet,!ssh,!winbox`) on the router.
+   - **RouterOS 7.24+ Prep**: Remind the operator to create an `mcp` user group (`policy=read,write,test,ftp,api,rest-api,!local,!telnet,!ssh,!winbox`) and optionally a separated read-only `mcp-read` user (`policy=read,api,rest-api,!write`) via `readUsername`/`readPassword` (with SQLite DB persistence at `MCP_DB_PATH`).
 
 ---
 
 ## Core Safety Rules (Non-Negotiable)
 
-1. **Snapshot Before Mutation**: Always invoke `mikrotik_router_snapshot` to capture interface states, IP routes, and firewall rules before modifying system state.
-2. **Syntax Inspection**: Before applying any custom `.rsc` script or batch configuration, validate it with `mikrotik_validate_script` (`/console/inspect request=error`). Never execute unvalidated scripts.
+1. **Snapshot Before Mutation**: Always invoke `mikrotik_router_snapshot` (or `mikrotik_fleet_execute` with `snapshot_before=true`) before modifying system state. Use `.rsc` for diff/migration and encrypted `.backup` (with `password`) for same-device recovery.
+2. **Syntax Inspection**: Before applying any custom `.rsc` script or batch configuration, validate it with `mikrotik_validate_script` (`/console/inspect request=highlight`, plus `/import verbose=yes dry-run` for `.rsc`). Never execute unvalidated scripts or proceed if status is `unknown`.
 3. **Never Lock Out the Management Session**:
+   - Keep Safe Mode batches below RouterOS's **100-change** history limit, and always verify reachability (`verify_after`, `verify_ping`) before `/safe-mode/release`.
    - Never disable `www-ssl` (HTTPS) or `api-ssl` (port 8729) while they carry active MCP management traffic.
    - Always verify that the active management IP is included in `BF_Allowlist` or `My_IP` address lists before applying strict input firewall drop rules.
 4. **Preserve RouterOS 7 Syntax**:
-   - Use RouterOS 7 syntax: `:onerror`, `:retry`, `in`/`has`, `/routing/table`, `/ip/firewall/connection/tracking`.
+   - Use RouterOS 7 syntax: `:onerror`, `:retry`, `in`/`has`, `/routing/table`, `/routing/route`, `/ip/firewall/connection/tracking`.
    - Never generate legacy RouterOS 6 syntax (`/ip route add gateway=... routing-mark=...` is deprecated; use `/routing table` in v7).
 
 ---

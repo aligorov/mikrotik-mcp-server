@@ -109,7 +109,9 @@ async function createMockMikroTikRouter(state: MockRouterState): Promise<{
         return;
       }
       if (menu === "console/inspect") {
-        res.end(JSON.stringify([]));
+        const inp = String(body?.input ?? "");
+        const hl = Array.from({ length: Math.max(1, inp.length) }, () => "dir").join(",");
+        res.end(JSON.stringify([{ type: "highlight", highlight: hl }]));
         return;
       }
       if (menu === "export" && req.method === "POST") {
@@ -477,7 +479,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
       });
       assert.equal(response.status, 404, method);
       assert.equal((await response.json() as { error: { message: string } }).error.message, "Session not found");
-      assert.equal((await client.listTools()).tools.length, 46);
+      assert.equal((await client.listTools()).tools.length, 49);
     }
     const deleted = await fetch(url, {
       method: "DELETE", headers: { Authorization: "Bearer owner-token", "Mcp-Session-Id": transport.sessionId! },
@@ -811,7 +813,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
 
     // 1. Discover tools, resources, prompts
     const toolsList = await client.listTools();
-    assert.equal(toolsList.tools.length, 46);
+    assert.equal(toolsList.tools.length, 49);
     const toolNames = new Set(toolsList.tools.map((t) => t.name));
     assert.ok(toolNames.has("mikrotik_router_snapshot"));
     assert.ok(toolNames.has("mikrotik_compare_routers"));
@@ -1129,7 +1131,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
     const distEntry = path.resolve(process.cwd(), "dist/index.js");
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [distEntry, "--stdio"],
+      args: [distEntry, "--stdio", "--db-path", ":memory:"],
       env: {
         PATH: process.env.PATH ?? "",
         MIKROTIK_ROUTERS_JSON: JSON.stringify({
@@ -1150,7 +1152,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
     cleanups.push(() => client.close());
 
     const tools = await client.listTools();
-    assert.equal(tools.tools.length, 46);
+    assert.equal(tools.tools.length, 49);
 
     const routersRes = await client.callTool({
       name: "mikrotik_list_routers",

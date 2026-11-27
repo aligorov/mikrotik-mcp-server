@@ -1023,6 +1023,9 @@ export function mountDashboardRoutes(
           showSensitive,
           routerVersion: version,
           boardName: board,
+          truncated: exported.truncated,
+          incomplete: exported.incomplete,
+          menuErrors: exported.menuErrors,
         });
       });
       const entry = manager.auditLogger.record({

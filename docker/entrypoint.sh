@@ -4,7 +4,10 @@ set -eu
 mkdir -p /app/config /app/data
 chmod 700 /app/data 2>/dev/null || true
 
-# 0. Container audit & snapshot storage defaults
+# 0. Container SQLite state DB, audit & snapshot storage defaults
+if [ -z "${MCP_DB_PATH:-}" ]; then
+    export MCP_DB_PATH=/app/data/gateway.db
+fi
 if [ -z "${MCP_AUDIT_LOG_PATH:-}" ]; then
     export MCP_AUDIT_LOG_PATH=/app/data/mcp-audit.jsonl
 fi
@@ -18,9 +21,9 @@ if [ -z "${MIKROTIK_ROUTER_LOG_MARKERS:-}" ]; then
     export MIKROTIK_ROUTER_LOG_MARKERS="${MIKROTIK_ROUTER_AUDIT_LOG}"
 fi
 
-# 1. Resolve or generate MCP Bearer token when MCP_BEARER_TOKEN=auto (or when no admin/read-only token is configured)
+# 1. Resolve or generate MCP Bearer token when initializing auth (or if gateway.db is not yet bootstrapped)
 if [ "${MCP_ALLOW_INSECURE_NO_AUTH:-false}" != "true" ] && [ -z "${MCP_BEARER_TOKENS:-}" ]; then
-    if [ "${MCP_BEARER_TOKEN:-}" = "auto" ] || { [ -z "${MCP_BEARER_TOKEN:-}" ] && [ -z "${MCP_READONLY_TOKENS:-}" ]; }; then
+    if [ "${MCP_BEARER_TOKEN:-}" = "auto" ] || { [ -z "${MCP_BEARER_TOKEN:-}" ] && [ -z "${MCP_READONLY_TOKENS:-}" ] && [ ! -s "${MCP_DB_PATH}" ]; }; then
         TOKEN_FILE="/app/data/.bearer_token"
         if [ ! -s "$TOKEN_FILE" ]; then
             umask 077

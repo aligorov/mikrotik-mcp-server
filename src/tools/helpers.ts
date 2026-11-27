@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { formatErrorForMcp } from "../clients/errors.js";
+import { MikroTikError, formatErrorForMcp } from "../clients/errors.js";
 
 export const MAX_RESPONSE_BYTES = 32768;
 
@@ -460,6 +460,177 @@ export interface CrudActionInput {
   responseFormat: ResponseFormat;
 }
 
+export interface WriteReconciliationResult {
+  outcome: "applied_despite_timeout" | "not_applied" | "reconcile_failed";
+  menuPath: string;
+  action: CrudActionInput["action"];
+  observedCount: number;
+  matchedItem?: Record<string, unknown>;
+  safeToRetry: boolean;
+  summary: string;
+}
+
+function rowMatchesParams(
+  row: Record<string, unknown>,
+  params: Record<string, unknown>
+): boolean {
+  let compared = 0;
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null || typeof v === "object") continue;
+    compared++;
+    if (String(row[k] ?? "") !== String(v)) {
+      return false;
+    }
+  }
+  return compared > 0;
+}
+
+/**
+ * Reconcile router state after an ambiguous write timeout or mid-flight reset before
+ * allowing any caller to retry a non-idempotent mutation.
+ */
+export async function reconcileWriteAfterTimeout(
+  manager: RouterManager,
+  input: {
+    routerId: string;
+    menuPath: string;
+    action: CrudActionInput["action"];
+    id?: string;
+    params?: Record<string, unknown>;
+    singleton?: boolean;
+    protocol: "rest" | "api";
+  }
+): Promise<WriteReconciliationResult> {
+  const cleanMenu = cleanMenuPath(input.menuPath);
+  try {
+    if (input.action === "add") {
+      const scalarFilters: Record<string, string | number | boolean> = {};
+      for (const [k, v] of Object.entries(input.params ?? {})) {
+        if (
+          v !== undefined &&
+          v !== null &&
+          (typeof v === "string" || typeof v === "number" || typeof v === "boolean")
+        ) {
+          scalarFilters[k] = v;
+        }
+      }
+      const res = await manager.queryMenu({
+        routerId: input.routerId,
+        menuPath: cleanMenu,
+        filterParams: Object.keys(scalarFilters).length > 0 ? scalarFilters : undefined,
+        protocol: input.protocol,
+        readOnly: true,
+      });
+      const matched =
+        input.params && res.items.length > 0
+          ? res.items.find((r) => rowMatchesParams(r, input.params!))
+          : undefined;
+      if (matched) {
+        return {
+          outcome: "applied_despite_timeout",
+          menuPath: cleanMenu,
+          action: input.action,
+          observedCount: res.items.length,
+          matchedItem: matched,
+          safeToRetry: false,
+          summary: `Reconciliation found matching item already exists in /${cleanMenu} (.id=${String(matched[".id"] ?? "?")}); do NOT blindly retry 'add' to avoid duplicate entries.`,
+        };
+      }
+      return {
+        outcome: "not_applied",
+        menuPath: cleanMenu,
+        action: input.action,
+        observedCount: res.items.length,
+        safeToRetry: true,
+        summary: `Reconciliation did NOT find matching item in /${cleanMenu}; write does not appear to have committed.`,
+      };
+    }
+
+    if (input.id) {
+      const filter = input.id.startsWith("*") ? { ".id": input.id } : { name: input.id };
+      const res = await manager.queryMenu({
+        routerId: input.routerId,
+        menuPath: cleanMenu,
+        filterParams: filter,
+        protocol: input.protocol,
+        readOnly: true,
+      });
+      const row = res.items[0];
+      if (input.action === "remove") {
+        const absent = res.items.length === 0;
+        return {
+          outcome: absent ? "applied_despite_timeout" : "not_applied",
+          menuPath: cleanMenu,
+          action: input.action,
+          observedCount: res.items.length,
+          ...(row ? { matchedItem: row } : {}),
+          safeToRetry: !absent,
+          summary: absent
+            ? `Reconciliation confirmed item '${input.id}' is absent from /${cleanMenu} (remove completed on router).`
+            : `Reconciliation found item '${input.id}' still exists in /${cleanMenu}.`,
+        };
+      }
+      if (!row) {
+        return {
+          outcome: "reconcile_failed",
+          menuPath: cleanMenu,
+          action: input.action,
+          observedCount: 0,
+          safeToRetry: false,
+          summary: `Reconciliation could not find item '${input.id}' in /${cleanMenu} after timeout.`,
+        };
+      }
+      const desiredParams =
+        input.action === "enable"
+          ? { disabled: "false" }
+          : input.action === "disable"
+            ? { disabled: "true" }
+            : input.params ?? {};
+      const matched = rowMatchesParams(row, desiredParams);
+      return {
+        outcome: matched ? "applied_despite_timeout" : "not_applied",
+        menuPath: cleanMenu,
+        action: input.action,
+        observedCount: res.items.length,
+        matchedItem: row,
+        safeToRetry: !matched,
+        summary: matched
+          ? `Reconciliation confirmed /${cleanMenu} item '${input.id}' already reflects requested state; do NOT retry blindly.`
+          : `Reconciliation read /${cleanMenu} item '${input.id}' and observed requested change was NOT applied yet.`,
+      };
+    }
+
+    const res = await manager.queryMenu({
+      routerId: input.routerId,
+      menuPath: cleanMenu,
+      protocol: input.protocol,
+      readOnly: true,
+    });
+    const row = res.items[0];
+    const matched = row && input.params ? rowMatchesParams(row, input.params) : false;
+    return {
+      outcome: matched ? "applied_despite_timeout" : "not_applied",
+      menuPath: cleanMenu,
+      action: input.action,
+      observedCount: res.items.length,
+      ...(row ? { matchedItem: row } : {}),
+      safeToRetry: !matched,
+      summary: matched
+        ? `Reconciliation confirmed singleton /${cleanMenu} reflects requested parameters.`
+        : `Reconciliation could not confirm requested change on /${cleanMenu}.`,
+    };
+  } catch (reconcileErr) {
+    return {
+      outcome: "reconcile_failed",
+      menuPath: cleanMenu,
+      action: input.action,
+      observedCount: 0,
+      safeToRetry: false,
+      summary: `Post-timeout state reconciliation on /${cleanMenu} failed (${reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr)}); inspect router state manually before retrying.`,
+    };
+  }
+}
+
 /**
  * Shared CRUD dispatcher supporting both REST API and Binary API across any RouterOS menu.
  */
@@ -495,108 +666,134 @@ export async function executeCrudAction(
     });
   }
 
-  if (input.action === "add") {
-    const data =
-      proto === "rest"
-        ? await manager
-            .getRestClient(profile.id)
-            .client.put(cleanMenu, input.params ?? {})
-        : (
-            await manager.runCommand({
-              routerId: profile.id,
-              commandPath: `${cleanMenu}/add`,
-              params: input.params ?? {},
-              protocol: "api",
-            })
-          ).data;
-    return buildSingleResult({
-      title: `${input.titlePrefix}: Added`,
-      router: profile.id,
-      protocol: proto,
-      data,
-      responseFormat: input.responseFormat,
-    });
-  }
-
-  if (input.action === "set") {
-    if (input.singleton) {
-      const res = await manager.runCommand({
-        routerId: profile.id,
-        commandPath: `${cleanMenu}/set`,
-        params: input.params ?? {},
-        protocol: proto,
-      });
+  try {
+    if (input.action === "add") {
+      const data =
+        proto === "rest"
+          ? await manager
+              .getRestClient(profile.id, { account: "write" })
+              .client.put(cleanMenu, input.params ?? {})
+          : (
+              await manager.runCommand({
+                routerId: profile.id,
+                commandPath: `${cleanMenu}/add`,
+                params: input.params ?? {},
+                protocol: "api",
+              })
+            ).data;
       return buildSingleResult({
-        title: `${input.titlePrefix}: Updated`,
-        router: res.routerId,
-        protocol: res.protocol,
-        data: res.data,
+        title: `${input.titlePrefix}: Added`,
+        router: profile.id,
+        protocol: proto,
+        data,
         responseFormat: input.responseFormat,
       });
     }
-    if (!input.id) {
-      throw new Error(`'id' is required for action='set' on /${cleanMenu}.`);
+
+    if (input.action === "set") {
+      if (input.singleton) {
+        const res = await manager.runCommand({
+          routerId: profile.id,
+          commandPath: `${cleanMenu}/set`,
+          params: input.params ?? {},
+          protocol: proto,
+        });
+        return buildSingleResult({
+          title: `${input.titlePrefix}: Updated`,
+          router: res.routerId,
+          protocol: res.protocol,
+          data: res.data,
+          responseFormat: input.responseFormat,
+        });
+      }
+      if (!input.id) {
+        throw new Error(`'id' is required for action='set' on /${cleanMenu}.`);
+      }
+      const data =
+        proto === "rest"
+          ? await manager
+              .getRestClient(profile.id, { account: "write" })
+              .client.patch(buildUrlPathWithId(cleanMenu, input.id), input.params ?? {})
+          : (
+              await manager.runCommand({
+                routerId: profile.id,
+                commandPath: `${cleanMenu}/set`,
+                params: { numbers: input.id, ...(input.params ?? {}) },
+                protocol: "api",
+              })
+            ).data;
+      return buildSingleResult({
+        title: `${input.titlePrefix}: Updated (${input.id})`,
+        router: profile.id,
+        protocol: proto,
+        data,
+        responseFormat: input.responseFormat,
+      });
     }
-    const data =
-      proto === "rest"
-        ? await manager
-            .getRestClient(profile.id)
-            .client.patch(buildUrlPathWithId(cleanMenu, input.id), input.params ?? {})
-        : (
-            await manager.runCommand({
-              routerId: profile.id,
-              commandPath: `${cleanMenu}/set`,
-              params: { numbers: input.id, ...(input.params ?? {}) },
-              protocol: "api",
-            })
-          ).data;
-    return buildSingleResult({
-      title: `${input.titlePrefix}: Updated (${input.id})`,
-      router: profile.id,
+
+    if (!input.id) {
+      throw new Error(`'id' is required for action='${input.action}' on /${cleanMenu}.`);
+    }
+
+    if (input.action === "remove") {
+      const data =
+        proto === "rest"
+          ? await manager
+              .getRestClient(profile.id, { account: "write" })
+              .client.delete(buildUrlPathWithId(cleanMenu, input.id))
+          : (
+              await manager.runCommand({
+                routerId: profile.id,
+                commandPath: `${cleanMenu}/remove`,
+                params: { numbers: input.id },
+                protocol: "api",
+              })
+            ).data;
+      return buildSingleResult({
+        title: `${input.titlePrefix}: Removed (${input.id})`,
+        router: profile.id,
+        protocol: proto,
+        data: data || { removed: true, id: input.id },
+        responseFormat: input.responseFormat,
+      });
+    }
+
+    const res = await manager.runCommand({
+      routerId: profile.id,
+      commandPath: `${cleanMenu}/${input.action}`,
+      params: { numbers: input.id },
       protocol: proto,
-      data,
+    });
+    return buildSingleResult({
+      title: `${input.titlePrefix}: ${input.action.toUpperCase()} (${input.id})`,
+      router: res.routerId,
+      protocol: res.protocol,
+      data: res.data || { ok: true, id: input.id, action: input.action },
       responseFormat: input.responseFormat,
     });
+  } catch (err) {
+    if (err instanceof MikroTikError && err.ambiguousWriteOutcome) {
+      const recon = await reconcileWriteAfterTimeout(manager, {
+        routerId: profile.id,
+        menuPath: cleanMenu,
+        action: input.action,
+        id: input.id,
+        params: input.params,
+        singleton: input.singleton,
+        protocol: proto,
+      });
+      throw new MikroTikError(`${err.message} | ${recon.summary}`, {
+        routerId: profile.id,
+        protocol: proto,
+        timedOut: err.timedOut,
+        ambiguousWriteOutcome: true,
+        detail: `reconciliation=${recon.outcome}; safeToRetry=${recon.safeToRetry}`,
+        hint: recon.safeToRetry
+          ? "State check did not find the change on the router; verify connectivity and retry carefully."
+          : "Do NOT automatically re-send this write without inspecting existing router state.",
+        cause: err,
+      });
+    }
+    throw err;
   }
-
-  if (!input.id) {
-    throw new Error(`'id' is required for action='${input.action}' on /${cleanMenu}.`);
-  }
-
-  if (input.action === "remove") {
-    const data =
-      proto === "rest"
-        ? await manager
-            .getRestClient(profile.id)
-            .client.delete(buildUrlPathWithId(cleanMenu, input.id))
-        : (
-            await manager.runCommand({
-              routerId: profile.id,
-              commandPath: `${cleanMenu}/remove`,
-              params: { numbers: input.id },
-              protocol: "api",
-            })
-          ).data;
-    return buildSingleResult({
-      title: `${input.titlePrefix}: Removed (${input.id})`,
-      router: profile.id,
-      protocol: proto,
-      data: data || { removed: true, id: input.id },
-      responseFormat: input.responseFormat,
-    });
-  }
-
-  const res = await manager.runCommand({
-    routerId: profile.id,
-    commandPath: `${cleanMenu}/${input.action}`,
-    params: { numbers: input.id },
-    protocol: proto,
-  });
-  return buildSingleResult({
-    title: `${input.titlePrefix}: ${input.action.toUpperCase()} (${input.id})`,
-    router: res.routerId,
-    protocol: res.protocol,
-    data: res.data || { ok: true, id: input.id, action: input.action },
-    responseFormat: input.responseFormat,
-  });
 }

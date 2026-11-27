@@ -593,10 +593,9 @@ describe("RouterOS Binary & REST clients, Config Registry, and Pagination helper
     assert.ok(Buffer.byteLength(text, "utf8") <= 1000);
   });
 
-  it("RouterOsRestClient reserves released slots for FIFO waiters rather than new arrivals", async () => {
+  it("RouterOsRestClient enforces maxConcurrent=1 per (device, account) and FIFO waiters", async () => {
     const client = new RouterOsRestClient(createTestProfile({ id: "rest-fifo", host: "127.0.0.1" }));
     closers.push(async () => client.close());
-    // Exercise the semaphore directly: the HTTP agent's own socket cap can mask barging.
     const slots = client as unknown as {
       withSlot: (fn: () => Promise<void>) => Promise<void>;
       activeRequests: number;
@@ -619,7 +618,7 @@ describe("RouterOS Binary & REST clients, Config Registry, and Pagination helper
       });
     }).catch((err: unknown) => err);
     const tasks = [0, 1, 2, 3, 4].map(start);
-    assert.deepEqual(started, [0, 1, 2]);
+    assert.deepEqual(started, [0]);
 
     releases.get(0)!();
     // This arrival runs after release, but before the awakened waiter's continuation.
@@ -634,9 +633,9 @@ describe("RouterOS Binary & REST clients, Config Registry, and Pagination helper
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
     const outcomes = await Promise.all(tasks);
-    assert.deepEqual(afterHandoff, [0, 1, 2, 3]);
-    assert.equal(reserved, 3);
-    assert.equal(peak, 3);
+    assert.deepEqual(afterHandoff, [0, 1]);
+    assert.equal(reserved, 1);
+    assert.equal(peak, 1);
     assert.deepEqual(started, [0, 1, 2, 3, 4, 5]);
     assert.equal(outcomes[3], failure);
     assert.equal(slots.activeRequests, 0);
@@ -764,10 +763,28 @@ describe("RouterOS Binary & REST clients, Config Registry, and Pagination helper
     );
 
     const slowResults = await Promise.all(
-      Array.from({ length: 8 }, (_, i) => client.get<{ ok: boolean }>("slow", { i }))
+      Array.from({ length: 6 }, (_, i) => client.get<{ ok: boolean }>("slow", { i }))
     );
-    assert.equal(slowResults.length, 8);
-    assert.ok(maxInFlight >= 2 && maxInFlight <= 3, `Expected maxInFlight in [2,3], got ${maxInFlight}`);
+    assert.equal(slowResults.length, 6);
+    assert.equal(maxInFlight, 1, `Expected maxInFlight=1 per (device, account), got ${maxInFlight}`);
+
+    // Separate user account on the same router gets its own independent serialized queue
+    const readClient = new RouterOsRestClient(
+      createTestProfile({
+        id: "rest-limit-read",
+        host: "127.0.0.1",
+        username: "mcp-reader",
+        password: "secret",
+        rest: { enabled: true, protocol: "http", port: addr.port, basePath: "/rest", tlsVerify: true, timeoutMs: 5000 },
+      })
+    );
+    closers.push(async () => readClient.close());
+    maxInFlight = 0;
+    await Promise.all([
+      client.get<{ ok: boolean }>("slow", { acct: "write" }),
+      readClient.get<{ ok: boolean }>("slow", { acct: "read" }),
+    ]);
+    assert.equal(maxInFlight, 2, `Separate accounts on the same router should run concurrently, got ${maxInFlight}`);
 
     const retried = await client.get<{ ok: boolean; attempt: number }>("retry-test");
     assert.equal(retried.ok, true);

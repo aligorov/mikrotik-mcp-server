@@ -317,6 +317,20 @@ export function classifyToolExecution(
     };
   }
 
+  if (toolName === "mikrotik_manage_gateway_policy") {
+    const action = String(args.action ?? "get");
+    const mutating = action !== "get";
+    return {
+      routerId: "gateway",
+      action: `gateway_policy:${action}`,
+      target: typeof args.policy_id === "string" ? args.policy_id : undefined,
+      mutating,
+      skipRouterProvisioning: true,
+      skipRouterMarker: true,
+      skipRouterLock: true,
+    };
+  }
+
   if (
     toolName === "mikrotik_list_routers" ||
     toolName === "mikrotik_test_connection" ||
@@ -330,19 +344,25 @@ export function classifyToolExecution(
     toolName === "mikrotik_system_info" ||
     toolName === "mikrotik_get_logs" ||
     toolName === "mikrotik_list_interfaces" ||
+    toolName === "mikrotik_diagnose_route" ||
     toolName === "mikrotik_ping" ||
     toolName === "mikrotik_traceroute" ||
     toolName === "mikrotik_monitor_traffic" ||
     toolName === "mikrotik_torch" ||
     toolName === "mikrotik_security_audit" ||
     toolName === "mikrotik_fleet_diff" ||
-    toolName === "mikrotik_topology_map"
+    toolName === "mikrotik_topology_map" ||
+    toolName === "mikrotik_analyze_firmware_changelog"
   ) {
     const isFleetCall =
       toolName === "mikrotik_fleet_overview" ||
       toolName === "mikrotik_compare_routers" ||
       toolName === "mikrotik_fleet_diff" ||
       toolName === "mikrotik_topology_map" ||
+      (toolName === "mikrotik_analyze_firmware_changelog" &&
+        (Boolean(args.all_routers) ||
+          (Array.isArray(args.routers) && args.routers.length > 0) ||
+          (typeof args.installed_version === "string" && !args.router && !args.router_id && !args.routerId))) ||
       (toolName === "mikrotik_analyze_logs" && Boolean(args.all_routers)) ||
       ((toolName === "mikrotik_test_connection" ||
         toolName === "mikrotik_security_audit") &&
@@ -366,7 +386,9 @@ export function classifyToolExecution(
           ? args.menu_path
           : typeof args.kind === "string"
             ? args.kind
-            : undefined,
+            : typeof args.prefix === "string"
+              ? args.prefix
+              : undefined,
       mutating: false,
       skipRouterProvisioning:
         toolName === "mikrotik_list_routers" || isFleetCall,
