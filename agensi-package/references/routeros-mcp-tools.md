@@ -1,9 +1,11 @@
 # MikroTik MCP Tools Reference
 
-The `mikrotik-mcp-gateway` (v2.0.5) exposes 49 tools across network management, security, fleet orchestration, changelog analysis, SQLite policy management, and diagnostics:
+The `mikrotik-mcp-gateway` (v2.1.0) exposes 55 tools across network management, security, PKI/ACME, AAA/RADIUS, L2 VLAN diagnostics, packet capture, telemetry export, Dual-Stack IPv6, fleet orchestration, changelog analysis, SQLite policy management, and diagnostics:
 
-## Security & Hardening
+## Security, PKI, AAA & Hardening
 - `mikrotik_security_audit`: Automated security audit scoring (0–100) across 10+ critical vectors with copy-paste remediation commands.
+- `mikrotik_manage_certificates`: TLS certificate expiry & service-binding audit (`audit_expiry`), local CA + SAN server cert creation (`create_ca_and_sign`), ACME / Let's Encrypt (`acme_letsencrypt`), CRL listing, and passphrase-enforced import/export.
+- `mikrotik_manage_aaa_radius`: RADIUS UDP/RadSec servers + live `/radius/monitor` counters, CoA incoming (`/radius/incoming`), `/user/aaa`, and IEEE 802.1X (`dot1x`).
 - `mikrotik_safe_mode`: RouterOS 7.18+ native Safe Mode controller (`status`, `take`, `release`, `unroll`).
 - `mikrotik_manage_services_and_users`: Enable/disable services, manage admin users and groups.
 - `mikrotik_manage_firewall`: Full CRUD on filter, NAT, mangle, raw, address-lists, connection tracking.
@@ -29,10 +31,13 @@ The `mikrotik-mcp-gateway` (v2.0.5) exposes 49 tools across network management, 
 
 ## Diagnostics & Telemetry
 - `mikrotik_diagnose_route`: Unified `/routing/route` diagnostic lookup by CIDR prefix and VRF/table (active, ECMP, `immediate-gw`, filtered, unreachable).
+- `mikrotik_diagnose_bridge_vlan`: Read-only Bridge VLAN filtering, SVI CPU-tag lockout detector, PVID consistency, L2HW offload status, and FDB MAC lookup (`/interface/bridge/host`).
 - `mikrotik_ping`: ICMP latency and loss testing.
 - `mikrotik_traceroute`: Hop-by-hop route path tracing.
 - `mikrotik_monitor_traffic`: Real-time interface bandwidth stats (Binary API streaming or REST `once`).
 - `mikrotik_torch`: Deep packet and port inspection per interface (temporarily disables IPv4 FastTrack while active).
+- `mikrotik_packet_capture`: Bounded in-memory packet header sniffer (`/tool/sniffer`, `only-headers=yes`, zero NAND flash writes, guaranteed stop & restore).
+- `mikrotik_manage_telemetry_export`: SNMPv2c/v3, NetFlow v5/v9 & IPFIX (`/ip/traffic-flow`), and RRD `/tool/graphing`.
 - `mikrotik_diagnostics`: SFP DDM optics, PoE status/control, CPU profiling, top connections, switch chip capabilities, bridge STP root & port roles (`stp_status`), LACP partner telemetry (`lacp_status`), Netwatch, cable-test, and IP scan.
 
 ## Network & Interfaces
@@ -41,7 +46,8 @@ The `mikrotik-mcp-gateway` (v2.0.5) exposes 49 tools across network management, 
 - `mikrotik_manage_ip`: IP address, pool, and ARP management with post-timeout write reconciliation.
 - `mikrotik_manage_routing`: Unified `/routing/route` (read-only), routing tables, static routes, OSPF, and BGP sessions.
 - `mikrotik_manage_queues`: QoS, CAKE, PCQ, and HTB queue trees.
-- `mikrotik_manage_dhcp_dns`: DHCP servers, clients, leases, options, and static DNS.
+- `mikrotik_manage_dhcp_dns`: DHCP servers, clients, leases, options, static DNS, and ROS 7 DNS adlists.
+- `mikrotik_manage_ipv6_nd_dhcp`: Dual-Stack IPv6 settings, SLAAC/RA Neighbor Discovery (`/ipv6/nd`), DHCPv6-PD client (`release_client`/`renew_client`), and DHCPv6 server/bindings/relay.
 
 ## VPN, Wireless, Cloud & Containers
 - `mikrotik_manage_wireguard`: WireGuard peers, keys, and listening ports.

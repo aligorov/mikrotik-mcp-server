@@ -24,6 +24,19 @@ export interface PersistedGatewaySettings {
   dashboardEnabled: boolean;
   routerAuditLog: boolean;
   routerLogMarkers: boolean;
+  transport?: "http" | "stdio";
+  httpHost?: string;
+  httpPort?: number;
+  httpPath?: string;
+  auditLogPath?: string;
+  snapshotDir?: string;
+  persistPath?: string;
+  sessionMode?: "stateful" | "stateless";
+  jsonResponse?: boolean;
+  allowPrivateWebhooks?: boolean;
+  upgradeFeedUrl?: string;
+  changelogCdnUrl?: string;
+  timezone?: string;
 }
 
 export interface AccessPolicySummary {
@@ -65,6 +78,21 @@ function runtimeToPersistedSettings(runtime: GatewayRuntimeConfig): PersistedGat
     dashboardEnabled: runtime.dashboardEnabled !== false,
     routerAuditLog: Boolean(runtime.routerAuditLog),
     routerLogMarkers: Boolean(runtime.routerLogMarkers),
+    transport: runtime.transport,
+    httpHost: runtime.httpHost,
+    httpPort: runtime.httpPort,
+    httpPath: runtime.httpPath,
+    ...(runtime.auditLogPath ? { auditLogPath: runtime.auditLogPath } : {}),
+    ...(runtime.snapshotDir ? { snapshotDir: runtime.snapshotDir } : {}),
+    ...(runtime.persistPath ? { persistPath: runtime.persistPath } : {}),
+    ...(runtime.sessionMode ? { sessionMode: runtime.sessionMode } : {}),
+    ...(runtime.jsonResponse !== undefined ? { jsonResponse: runtime.jsonResponse } : {}),
+    ...(runtime.allowPrivateWebhooks !== undefined
+      ? { allowPrivateWebhooks: runtime.allowPrivateWebhooks }
+      : {}),
+    ...(runtime.upgradeFeedUrl ? { upgradeFeedUrl: runtime.upgradeFeedUrl } : {}),
+    ...(runtime.changelogCdnUrl ? { changelogCdnUrl: runtime.changelogCdnUrl } : {}),
+    ...(runtime.timezone ? { timezone: runtime.timezone } : {}),
   };
 }
 
@@ -75,6 +103,7 @@ function runtimeToPersistedSettings(runtime: GatewayRuntimeConfig): PersistedGat
 export class GatewayDatabase {
   readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private closed = false;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
@@ -82,25 +111,35 @@ export class GatewayDatabase {
       const resolved = path.resolve(dbPath);
       fs.mkdirSync(path.dirname(resolved), { recursive: true, mode: 0o700 });
       this.db = new DatabaseSync(resolved);
-      try {
-        fs.chmodSync(resolved, 0o600);
-      } catch {
-        // Ignore chmod restrictions on platforms/filesystems that reject it
-      }
+      this.hardenDbFiles(resolved);
     } else {
       this.db = new DatabaseSync(":memory:");
     }
 
+    this.db.exec("PRAGMA busy_timeout = 15000;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
     if (dbPath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL;");
-      try {
-        fs.chmodSync(path.resolve(dbPath), 0o600);
-      } catch {
-        // Best-effort permission hardening
-      }
+      this.hardenDbFiles(path.resolve(dbPath));
     }
     this.db.exec("PRAGMA synchronous = NORMAL;");
     this.initSchema();
+  }
+
+  private hardenDbFiles(resolvedDbPath: string): void {
+    for (const candidate of [
+      resolvedDbPath,
+      `${resolvedDbPath}-wal`,
+      `${resolvedDbPath}-shm`,
+    ]) {
+      try {
+        if (fs.existsSync(candidate)) {
+          fs.chmodSync(candidate, 0o600);
+        }
+      } catch {
+        // Ignore chmod restrictions on filesystems that reject it
+      }
+    }
   }
 
   private initSchema(): void {
@@ -137,6 +176,15 @@ export class GatewayDatabase {
   }
 
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.dbPath !== ":memory:") {
+      try {
+        this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      } catch {
+        // Best-effort WAL checkpoint before closing handle
+      }
+    }
     this.db.close();
   }
 
@@ -410,6 +458,7 @@ export class GatewayDatabase {
    */
   bootstrapAndLoad(opts: {
     runtime: GatewayRuntimeConfig;
+    applyStoredTransportPaths?: boolean;
     loadEnvAndFileRegistry: () => {
       profiles: RouterProfile[];
       defaultRouter?: string;
@@ -481,6 +530,10 @@ export class GatewayDatabase {
         throw err;
       }
 
+      if (this.dbPath !== ":memory:") {
+        this.hardenDbFiles(path.resolve(this.dbPath));
+      }
+
       return {
         runtime: { ...opts.runtime, defaultRouter: effectiveDefault, dbPath: this.dbPath },
         profiles: this.listRouterProfiles(),
@@ -489,13 +542,28 @@ export class GatewayDatabase {
       };
     }
 
+    // Absorb legacy 2.0.5-db.1 container-runtime.db options if present alongside gateway.db
+    this.absorbLegacyContainerRuntimeIfPresent();
+
     // DB already bootstrapped -> SQLite is the single source of truth (ENV/YAML ignored)
     const dbSettings = this.getPersistedSettings() ?? runtimeToPersistedSettings(opts.runtime);
     const dbProfiles = this.listRouterProfiles();
     const dbDefault = this.getDefaultRouterId();
+    const useStoredTransport = Boolean(opts.applyStoredTransportPaths);
 
     const mergedRuntime: GatewayRuntimeConfig = {
       ...opts.runtime,
+      ...(useStoredTransport
+        ? {
+            transport: dbSettings.transport ?? opts.runtime.transport,
+            httpHost: dbSettings.httpHost ?? opts.runtime.httpHost,
+            httpPort: dbSettings.httpPort ?? opts.runtime.httpPort,
+            httpPath: dbSettings.httpPath ?? opts.runtime.httpPath,
+            auditLogPath: dbSettings.auditLogPath ?? opts.runtime.auditLogPath,
+            snapshotDir: dbSettings.snapshotDir ?? opts.runtime.snapshotDir,
+            persistPath: dbSettings.persistPath ?? opts.runtime.persistPath,
+          }
+        : {}),
       readOnlyMode: dbSettings.readOnlyMode,
       denyPowerActions: dbSettings.denyPowerActions,
       allowInsecureNoAuth: dbSettings.allowInsecureNoAuth,
@@ -511,6 +579,13 @@ export class GatewayDatabase {
       dashboardEnabled: dbSettings.dashboardEnabled,
       routerAuditLog: dbSettings.routerAuditLog,
       routerLogMarkers: dbSettings.routerLogMarkers,
+      sessionMode: dbSettings.sessionMode ?? opts.runtime.sessionMode,
+      jsonResponse: dbSettings.jsonResponse ?? opts.runtime.jsonResponse,
+      allowPrivateWebhooks:
+        dbSettings.allowPrivateWebhooks ?? opts.runtime.allowPrivateWebhooks,
+      upgradeFeedUrl: dbSettings.upgradeFeedUrl ?? opts.runtime.upgradeFeedUrl,
+      changelogCdnUrl: dbSettings.changelogCdnUrl ?? opts.runtime.changelogCdnUrl,
+      timezone: dbSettings.timezone ?? opts.runtime.timezone,
       defaultRouter: dbDefault,
       dbPath: this.dbPath,
     };
@@ -521,5 +596,64 @@ export class GatewayDatabase {
       defaultRouter: dbDefault,
       bootstrappedNow: false,
     };
+  }
+
+  private absorbLegacyContainerRuntimeIfPresent(): void {
+    if (this.dbPath === ":memory:") return;
+    if (this.getSchemaMeta("legacy_container_runtime_imported")) return;
+    const legacyPath = path.join(path.dirname(path.resolve(this.dbPath)), "container-runtime.db");
+    if (!fs.existsSync(legacyPath)) return;
+    try {
+      const legacy = new DatabaseSync(legacyPath, { readOnly: true });
+      try {
+        const row = legacy
+          .prepare("SELECT value FROM settings WHERE name='runtime'")
+          .get() as { value?: string } | undefined;
+        if (typeof row?.value === "string") {
+          const parsed = JSON.parse(row.value) as Record<string, unknown>;
+          const current = this.getPersistedSettings();
+          if (current) {
+            this.updatePersistedSettings({
+              ...(parsed.transport === "http" || parsed.transport === "stdio"
+                ? { transport: parsed.transport }
+                : {}),
+              ...(typeof parsed.httpHost === "string" ? { httpHost: parsed.httpHost } : {}),
+              ...(typeof parsed.httpPort === "number" ? { httpPort: parsed.httpPort } : {}),
+              ...(typeof parsed.httpPath === "string" ? { httpPath: parsed.httpPath } : {}),
+              ...(typeof parsed.auditLogPath === "string"
+                ? { auditLogPath: parsed.auditLogPath }
+                : {}),
+              ...(typeof parsed.snapshotDir === "string"
+                ? { snapshotDir: parsed.snapshotDir }
+                : {}),
+              ...(typeof parsed.persistPath === "string"
+                ? { persistPath: parsed.persistPath }
+                : {}),
+              ...(typeof parsed.timezone === "string" ? { timezone: parsed.timezone } : {}),
+              ...(parsed.sessionMode === "stateless" || parsed.sessionMode === "stateful"
+                ? { sessionMode: parsed.sessionMode }
+                : {}),
+              ...(typeof parsed.jsonResponse === "string"
+                ? { jsonResponse: parsed.jsonResponse.toLowerCase() === "true" }
+                : {}),
+              ...(typeof parsed.privateWebhooks === "string"
+                ? { allowPrivateWebhooks: parsed.privateWebhooks.toLowerCase() === "true" }
+                : {}),
+              ...(typeof parsed.upgradeFeed === "string"
+                ? { upgradeFeedUrl: parsed.upgradeFeed }
+                : {}),
+              ...(typeof parsed.changelogCdn === "string"
+                ? { changelogCdnUrl: parsed.changelogCdn }
+                : {}),
+            });
+          }
+        }
+      } finally {
+        legacy.close();
+      }
+      this.setSchemaMeta("legacy_container_runtime_imported", new Date().toISOString());
+    } catch {
+      // Ignore corrupt or inaccessible legacy sidecar DB
+    }
   }
 }

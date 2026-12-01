@@ -33,6 +33,7 @@ export interface FleetWatcherConfig {
   intervalSec: number;
   webhookUrl?: string;
   webhookSecret?: string;
+  allowPrivateWebhooks?: boolean;
   cooldownMs?: number;
 }
 
@@ -102,7 +103,10 @@ function isTruthyRosBool(val: unknown): boolean {
   return s === "true" || s === "yes" || s === "1";
 }
 
-function validateWebhookUrl(raw?: string): string | undefined {
+function validateWebhookUrl(
+  raw?: string,
+  allowPrivateOverride?: boolean
+): string | undefined {
   if (!raw || !raw.trim()) return undefined;
   let parsed: URL;
   try {
@@ -122,7 +126,8 @@ function validateWebhookUrl(raw?: string): string | undefined {
     throw new Error(`Alert webhook URL cannot target cloud metadata endpoint '${host}'.`);
   }
   const allowPrivate =
-    process.env.MCP_ALLOW_PRIVATE_WEBHOOKS?.trim().toLowerCase() === "true";
+    allowPrivateOverride ??
+    (process.env.MCP_ALLOW_PRIVATE_WEBHOOKS?.trim().toLowerCase() === "true");
   if (
     !allowPrivate &&
     (host === "localhost" ||
@@ -144,6 +149,7 @@ export class FleetWatcher {
   private intervalSec: number;
   private webhookUrl?: string;
   private webhookSecret?: string;
+  private readonly allowPrivateWebhooks?: boolean;
   private readonly cooldownMs: number;
   private timer: NodeJS.Timeout | null = null;
   private sweepInFlight: Promise<SweepSummary> | null = null;
@@ -159,8 +165,12 @@ export class FleetWatcher {
   constructor(manager: RouterManager, config?: Partial<FleetWatcherConfig>) {
     this.manager = manager;
     this.intervalSec = Math.max(15, config?.intervalSec ?? 60);
+    this.allowPrivateWebhooks = config?.allowPrivateWebhooks;
+    const allowPriv =
+      this.allowPrivateWebhooks ??
+      manager.db?.getPersistedSettings()?.allowPrivateWebhooks;
     this.webhookUrl = config?.webhookUrl
-      ? validateWebhookUrl(config.webhookUrl)
+      ? validateWebhookUrl(config.webhookUrl, allowPriv)
       : undefined;
     this.webhookSecret = config?.webhookSecret;
     this.cooldownMs = config?.cooldownMs ?? DEFAULT_COOLDOWN_MS;
@@ -196,10 +206,13 @@ export class FleetWatcher {
       this.intervalSec = Math.max(15, Math.min(3600, Math.floor(opts.intervalSec)));
     }
     if (opts.webhookUrl !== undefined) {
+      const allowPriv =
+        this.allowPrivateWebhooks ??
+        this.manager.db?.getPersistedSettings()?.allowPrivateWebhooks;
       this.webhookUrl =
         opts.webhookUrl === null || opts.webhookUrl === ""
           ? undefined
-          : validateWebhookUrl(opts.webhookUrl);
+          : validateWebhookUrl(opts.webhookUrl, allowPriv);
     }
     if (opts.webhookSecret !== undefined) {
       this.webhookSecret =

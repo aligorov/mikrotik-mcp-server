@@ -136,9 +136,18 @@ Alternatives:
 - `MIKROTIK_ROUTERS_JSON`: inline JSON array of router profiles or `{ defaultRouter, routers: { ... } }` map.
 - Single-router quick fallback: `MIKROTIK_HOST`, `MIKROTIK_USERNAME`, `MIKROTIK_PASSWORD`, `MIKROTIK_TLS_VERIFY`, `MIKROTIK_REST_PROTOCOL`, `MIKROTIK_API_TLS`, etc.
 
-### Container permissions
+### Container & Docker Compose Deployment
 
-The image runs as UID/GID `10001:10001`, not root. `/app/data` must be writable by this user (audit log and generated Bearer token); mounted CA/config files must be readable. Inventory persistence additionally requires write access to the chosen config file. Existing root-owned bind mounts need an operator-approved ownership/ACL migration before upgrading; the entrypoint does not recursively change ownership. Fresh image directories are prepared at build time.
+The multi-arch container image (`alpine:3.24`, Node 24 LTS, `/sbin/tini` PID 1, `tzdata`) runs as non-root UID/GID `10001:10001` with immutable root-owned application files (`0444`/`0555`) and supports `read_only: true` root filesystems (`TMPDIR=/tmp`, `SQLITE_TMPDIR=/tmp`):
+
+```bash
+docker compose up -d --build
+```
+
+- `/app/data` must be writable by UID `10001` (SQLite `gateway.db`, `.bearer_token`, snapshots, and JSONL audit log).
+- `/app/config` can be mounted read-only (`./config:/app/config:ro`) with `routers.yaml` and `ca.pem`; when `/app/config` is read-only, `MIKROTIK_PERSIST_PATH` automatically falls back to `/app/data/routers.yaml` while SQLite (`gateway.db`) remains the primary single source of truth.
+- All secret variables (`MCP_BEARER_TOKEN`, `MCP_READONLY_TOKENS`, `MIKROTIK_PASSWORD`, `MIKROTIK_READ_PASSWORD`, `MCP_ALERT_WEBHOOK_SECRET`) also support `<VAR>_FILE=/run/secrets/...` mounts.
+- Set `MCP_STRIP_ENV=true` (or launch with `--container-import` + `--container-run`) to wipe `/proc/1/environ` via `env -i` after seeding SQLite.
 
 ### Start Server
 
@@ -154,7 +163,7 @@ node dist/index.js --stdio --config ./routers.yaml
 
 ## Capabilities Overview
 
-### 49 MCP Tools
+### 55 MCP Tools
 
 - **Gateway, Profiles, Policy & Discovery**:
   - `mikrotik_list_routers` — list configured router profiles and health overview
@@ -162,8 +171,10 @@ node dist/index.js --stdio --config ./routers.yaml
   - `mikrotik_manage_router_profile` — add, update, remove, set/clear default router profiles with atomic SQLite/file persistence
   - `mikrotik_manage_gateway_policy` — inspect and update SQLite gateway settings and SHA-256 Bearer token policies (`get`, `update_settings`, `upsert_token_policy`, `enable_token_policy`, `disable_token_policy`, `revoke_token_policy`)
   - `mikrotik_discover_routers` — multi-vector auto-discovery (MNDP/LLDP, WireGuard peers, OSPF, BGP, DHCP leases) with safe probing and auto-registration
-- **Security & Hardening**:
+- **Security, PKI, AAA/RADIUS & Hardening**:
   - `mikrotik_security_audit` — comprehensive 10+ vector automated security audit (0–100 hardening score, actionable remediation commands)
+  - `mikrotik_manage_certificates` — TLS certificate expiry & service-binding audit (`audit_expiry`), local CA + SAN server cert provisioning (`create_ca_and_sign`), ACME / Let's Encrypt (`acme_letsencrypt`), CRL listing, and passphrase-enforced import/export
+  - `mikrotik_manage_aaa_radius` — AAA login policy (`/user/aaa`), RADIUS UDP/RadSec servers & live `/radius/monitor` counters, CoA/PoD incoming (`/radius/incoming`), and IEEE 802.1X (`dot1x`)
   - `mikrotik_safe_mode` — RouterOS 7.18+ native Safe Mode controller (`status`, `take on-error=unroll`, `release`, `unroll`)
 - **Fleet Orchestration, Changelog Analysis & Config Time-Machine**:
   - `mikrotik_config_snapshots` — capture, list, read, and diff local configuration `.rsc` snapshots with partial-export detection (`truncated`, `#error exporting`)
@@ -200,8 +211,10 @@ node dist/index.js --stdio --config ./routers.yaml
   - `mikrotik_manage_ip` — addresses, ARP, pools, routes, and services with post-timeout write state reconciliation
   - `mikrotik_manage_routing` — `/routing/route` (read-only), IPv4/IPv6 routes, BGP, OSPF, BFD, routing tables, and rules
   - `mikrotik_diagnose_route` — unified `/routing/route` diagnostic lookup by IP/CIDR prefix and VRF/routing-table (active, ECMP, `immediate-gw`, filtered, and unreachable routes)
+  - `mikrotik_diagnose_bridge_vlan` — read-only Bridge VLAN filtering, SVI CPU-tag lockout detector, PVID consistency, L2HW offload status, and FDB MAC lookup (`/interface/bridge/host`)
   - `mikrotik_manage_queues` — CAKE, PCQ, FQ-CoDel, HTB tree, simple queues, and interface queues
-  - `mikrotik_manage_dhcp_dns` — DHCP server/client, leases, options, and DNS static records
+  - `mikrotik_manage_dhcp_dns` — DHCP server/client, leases, options, DNS static records, and ROS 7 DNS adlists
+  - `mikrotik_manage_ipv6_nd_dhcp` — Dual-Stack IPv6 control plane: `/ipv6/settings`, SLAAC/RA Neighbor Discovery (`/ipv6/nd`), DHCPv6-PD client (`release_client`/`renew_client`), and DHCPv6 server/bindings/relay
 - **Firewall & Security Filtering**:
   - `mikrotik_manage_firewall` — filter rules, NAT, mangle, raw, address-lists, connections, and conntrack settings
 - **VPN, Wireless & Cloud**:
@@ -214,6 +227,8 @@ node dist/index.js --stdio --config ./routers.yaml
   - `mikrotik_traceroute` — hop-by-hop route tracing
   - `mikrotik_monitor_traffic` — live interface throughput monitor (Binary API streaming or REST `once`)
   - `mikrotik_torch` — real-time packet sniffer/torch tool (notes temporary IPv4 FastTrack deactivation while active)
+  - `mikrotik_packet_capture` — bounded in-memory packet header sniffer (`/tool/sniffer` with `only-headers=yes`, zero NAND flash writes, guaranteed `/tool/sniffer/stop`, and config restore)
+  - `mikrotik_manage_telemetry_export` — SNMPv2c/v3 (`/snmp`, `/snmp/community`), NetFlow v5/v9 & IPFIX exporters (`/ip/traffic-flow`), and RRD `/tool/graphing`
   - `mikrotik_diagnostics` — SFP DDM optics, PoE status/control, CPU profiling, top connections, switch/L3HW info, bridge STP root & port roles (`stp_status`), LACP partner telemetry (`lacp_status`), Netwatch, cable-test, and IP scan
 
 ### Web Dashboard (`/dashboard`)

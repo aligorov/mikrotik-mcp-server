@@ -1,10 +1,38 @@
 #!/bin/sh
 set -eu
 
-mkdir -p /app/config /app/data
+umask 077
+export TMPDIR="${TMPDIR:-/tmp}"
+export SQLITE_TMPDIR="${SQLITE_TMPDIR:-/tmp}"
+
+mkdir -p /app/config /app/data 2>/dev/null || true
 chmod 700 /app/data 2>/dev/null || true
 
-# 0. Container SQLite state DB, audit & snapshot storage defaults
+# 0a. Resolve Docker/Swarm/Compose *_FILE secret mounts before inspecting env vars
+load_secret_file() {
+    VAR_NAME="$1"
+    FILE_VAR="${VAR_NAME}_FILE"
+    eval "CURRENT_VAL=\${${VAR_NAME}:-}"
+    eval "SECRET_PATH=\${${FILE_VAR}:-}"
+    if [ -z "$CURRENT_VAL" ] && [ -n "$SECRET_PATH" ]; then
+        if [ ! -r "$SECRET_PATH" ]; then
+            printf '[entrypoint] ERROR: %s points to unreadable file: %s\n' "$FILE_VAR" "$SECRET_PATH" >&2
+            exit 1
+        fi
+        SECRET_CONTENT="$(tr -d '\r' < "$SECRET_PATH" | sed -e '$s/[[:space:]]*$//')"
+        export "${VAR_NAME}=${SECRET_CONTENT}"
+    fi
+    unset "$FILE_VAR" 2>/dev/null || true
+}
+
+load_secret_file MCP_BEARER_TOKEN
+load_secret_file MCP_BEARER_TOKENS
+load_secret_file MCP_READONLY_TOKENS
+load_secret_file MIKROTIK_PASSWORD
+load_secret_file MIKROTIK_READ_PASSWORD
+load_secret_file MCP_ALERT_WEBHOOK_SECRET
+
+# 0b. Container SQLite state DB, audit & snapshot storage defaults
 if [ -z "${MCP_DB_PATH:-}" ]; then
     export MCP_DB_PATH=/app/data/gateway.db
 fi
@@ -22,11 +50,13 @@ if [ -z "${MIKROTIK_ROUTER_LOG_MARKERS:-}" ]; then
 fi
 
 # 1. Resolve or generate MCP Bearer token when initializing auth (or if gateway.db is not yet bootstrapped)
+HAD_TOKEN_FILE=false
+[ ! -e /app/data/.bearer_token ] || HAD_TOKEN_FILE=true
+
 if [ "${MCP_ALLOW_INSECURE_NO_AUTH:-false}" != "true" ] && [ -z "${MCP_BEARER_TOKENS:-}" ]; then
     if [ "${MCP_BEARER_TOKEN:-}" = "auto" ] || { [ -z "${MCP_BEARER_TOKEN:-}" ] && [ -z "${MCP_READONLY_TOKENS:-}" ] && [ ! -s "${MCP_DB_PATH}" ]; }; then
         TOKEN_FILE="/app/data/.bearer_token"
         if [ ! -s "$TOKEN_FILE" ]; then
-            umask 077
             node -e "process.stdout.write(require('node:crypto').randomBytes(24).toString('hex'))" > "$TOKEN_FILE"
             chmod 600 "$TOKEN_FILE" 2>/dev/null || true
             printf '[entrypoint] Generated MCP Bearer token in %s\n' "$TOKEN_FILE" >&2
@@ -62,13 +92,18 @@ if [ -n "$CFG_FILE" ] && [ -f "$CFG_FILE" ]; then
     fi
 fi
 
-# Always provide a writable persistence target inside the /app/config volume
+# Provide a writable persistence target: fall back to /app/data/routers.yaml when /app/config is mounted read-only (:ro)
 if [ -z "${MIKROTIK_PERSIST_PATH:-}" ]; then
-    export MIKROTIK_PERSIST_PATH="${CFG_FILE:-/app/config/routers.yaml}"
+    if [ -n "$CFG_FILE" ] && [ -w "$CFG_FILE" ]; then
+        export MIKROTIK_PERSIST_PATH="$CFG_FILE"
+    elif [ -w /app/config ]; then
+        export MIKROTIK_PERSIST_PATH="${CFG_FILE:-/app/config/routers.yaml}"
+    else
+        export MIKROTIK_PERSIST_PATH="/app/data/routers.yaml"
+    fi
 fi
 
 # 4. Auto-detect host MikroTik gateway IP for any "auto" token in MIKROTIK_HOST / MIKROTIK_HOSTS
-# Supports: "auto", "auto,10.10.20.1", "core=auto,branch=10.10.20.1", "core=https://auto:443,..."
 detect_gateway_ip() {
     node -e '
       const fs = require("node:fs");
@@ -175,7 +210,29 @@ if [ -z "${MCP_ALLOWED_HOSTS:-}" ] && [ "${MCP_ALLOW_INSECURE_NO_AUTH:-false}" !
     fi
 fi
 
+APP_ENTRY="/app/dist/index.js"
 if [ -f /app/dist/index.cjs ]; then
-    exec node /app/dist/index.cjs "$@"
+    APP_ENTRY="/app/dist/index.cjs"
 fi
-exec node /app/dist/index.js "$@"
+
+# 6. Optional hardened Zero-ENV runtime mode: seed SQLite once, then exec with wiped environment
+if [ "${MCP_STRIP_ENV:-false}" = "true" ]; then
+    if ! node "$APP_ENTRY" --container-ready; then
+        node "$APP_ENTRY" --container-import "$@"
+        if [ "$HAD_TOKEN_FILE" = "false" ]; then
+            rm -f /app/data/.bearer_token 2>/dev/null || true
+        fi
+    fi
+    exec env -i \
+        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        NODE_ENV=production \
+        HOME=/tmp \
+        TMPDIR="${TMPDIR}" \
+        SQLITE_TMPDIR="${SQLITE_TMPDIR}" \
+        MCP_HEALTH_STATE_FILE="${MCP_HEALTH_STATE_FILE:-/tmp/mcp-gateway.health}" \
+        TZ="${TZ:-UTC}" \
+        MCP_DB_PATH="${MCP_DB_PATH}" \
+        node "$APP_ENTRY" --container-run "$@"
+fi
+
+exec node "$APP_ENTRY" "$@"

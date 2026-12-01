@@ -68,6 +68,30 @@ function parseOptionalIntEnv(val: string | undefined): number | undefined {
 }
 
 /**
+ * Read a secret string from `process.env[name]`, falling back to Docker/Compose
+ * `process.env[name + "_FILE"]` when the direct variable is unset or empty.
+ */
+export function readSecretEnvOrFile(name: string): string | undefined {
+  const direct = process.env[name];
+  if (direct !== undefined && direct !== "") {
+    return direct;
+  }
+  const filePath = process.env[`${name}_FILE`]?.trim();
+  if (!filePath) return direct;
+  const resolved = path.resolve(filePath);
+  if (!fs.existsSync(resolved)) {
+    throw new MikroTikError(
+      `Secret file declared in ${name}_FILE does not exist: ${resolved}`,
+      { protocol: "gateway" }
+    );
+  }
+  return fs
+    .readFileSync(resolved, "utf8")
+    .replace(/\r/g, "")
+    .replace(/\s+$/, "");
+}
+
+/**
  * Load runtime gateway configuration from CLI flags + environment variables.
  */
 export function loadGatewayRuntimeConfig(
@@ -109,13 +133,13 @@ export function loadGatewayRuntimeConfig(
     httpPath = `/${httpPath}`;
   }
 
-  const singleToken = process.env.MCP_BEARER_TOKEN?.trim();
-  const multiTokens = parseListEnv(process.env.MCP_BEARER_TOKENS);
+  const singleToken = readSecretEnvOrFile("MCP_BEARER_TOKEN")?.trim();
+  const multiTokens = parseListEnv(readSecretEnvOrFile("MCP_BEARER_TOKENS"));
   const bearerTokens = Array.from(
     new Set([...(singleToken ? [singleToken] : []), ...multiTokens])
   );
   const readOnlyTokens = Array.from(
-    new Set(parseListEnv(process.env.MCP_READONLY_TOKENS))
+    new Set(parseListEnv(readSecretEnvOrFile("MCP_READONLY_TOKENS")))
   );
   const readOnlyMode =
     argv.includes("--read-only") ||
@@ -168,7 +192,7 @@ export function loadGatewayRuntimeConfig(
   );
   const alertWebhookUrl = process.env.MCP_ALERT_WEBHOOK_URL?.trim() || undefined;
   const alertWebhookSecret =
-    process.env.MCP_ALERT_WEBHOOK_SECRET?.trim() || undefined;
+    readSecretEnvOrFile("MCP_ALERT_WEBHOOK_SECRET")?.trim() || undefined;
   const dashboardEnabled = argv.includes("--no-dashboard")
     ? false
     : parseBooleanEnv(process.env.MCP_DASHBOARD_ENABLED, true);
@@ -182,6 +206,23 @@ export function loadGatewayRuntimeConfig(
   const trustedProxies = parseListEnv(
     getFlagValue("--trusted-proxies") ?? process.env.MCP_TRUSTED_PROXIES
   );
+  const rawSessionMode = process.env.MCP_SESSION_MODE?.trim().toLowerCase();
+  const sessionMode =
+    rawSessionMode === "stateless" || rawSessionMode === "stateful"
+      ? rawSessionMode
+      : undefined;
+  const jsonResponse =
+    process.env.MCP_JSON_RESPONSE !== undefined && process.env.MCP_JSON_RESPONSE.trim() !== ""
+      ? parseBooleanEnv(process.env.MCP_JSON_RESPONSE, false)
+      : undefined;
+  const allowPrivateWebhooks =
+    process.env.MCP_ALLOW_PRIVATE_WEBHOOKS !== undefined &&
+    process.env.MCP_ALLOW_PRIVATE_WEBHOOKS.trim() !== ""
+      ? parseBooleanEnv(process.env.MCP_ALLOW_PRIVATE_WEBHOOKS, false)
+      : undefined;
+  const upgradeFeedUrl = process.env.MIKROTIK_UPGRADE_FEED_URL?.trim() || undefined;
+  const changelogCdnUrl = process.env.MIKROTIK_CHANGELOG_CDN_URL?.trim() || undefined;
+  const timezone = process.env.TZ?.trim() || undefined;
 
   return {
     transport,
@@ -211,6 +252,12 @@ export function loadGatewayRuntimeConfig(
     dashboardAllowedIps,
     allowedClientIps,
     trustedProxies,
+    sessionMode,
+    jsonResponse,
+    allowPrivateWebhooks,
+    upgradeFeedUrl,
+    changelogCdnUrl,
+    timezone,
   };
 }
 
@@ -407,9 +454,11 @@ function loadProfilesFromEnvHosts(): RouterProfile[] {
 
   const defaultSingleId = process.env.MIKROTIK_ROUTER_ID?.trim() || "default";
   const username = process.env.MIKROTIK_USERNAME?.trim() || "admin";
-  const password = process.env.MIKROTIK_PASSWORD ?? "";
+  const password = readSecretEnvOrFile("MIKROTIK_PASSWORD") ?? "";
   const readUsername = process.env.MIKROTIK_READ_USERNAME?.trim() || undefined;
-  const readPassword = readUsername ? process.env.MIKROTIK_READ_PASSWORD : undefined;
+  const readPassword = readUsername
+    ? readSecretEnvOrFile("MIKROTIK_READ_PASSWORD")
+    : undefined;
   const caCertPath = process.env.MIKROTIK_CA_CERT_PATH?.trim() || undefined;
   // Auto-enable TLS verification when a custom CA bundle is supplied unless explicitly overridden
   const tlsVerify = parseBooleanEnv(
@@ -696,7 +745,8 @@ export class RouterRegistry {
  */
 export function initializeGatewayFromDatabase(
   runtime: GatewayRuntimeConfig,
-  dbPath: string
+  dbPath: string,
+  opts?: { applyStoredTransportPaths?: boolean }
 ): {
   db: GatewayDatabase;
   runtime: GatewayRuntimeConfig;
@@ -706,6 +756,7 @@ export function initializeGatewayFromDatabase(
   const db = new GatewayDatabase(dbPath);
   const loaded = db.bootstrapAndLoad({
     runtime,
+    applyStoredTransportPaths: opts?.applyStoredTransportPaths,
     loadEnvAndFileRegistry: () => {
       const envReg = RouterRegistry.fromEnvironment(runtime);
       return {

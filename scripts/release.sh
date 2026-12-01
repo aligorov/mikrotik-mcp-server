@@ -15,26 +15,43 @@ if [[ ! "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
 fi
 MAJOR="${BASH_REMATCH[1]}"
 MINOR="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+VCS_REF="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+BUILD_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
-PUSH_FLAG="--push"
-if [[ "${1:-}" == "--dry-run" ]]; then
-  PUSH_FLAG=""
-fi
-
-echo "==> Version: $VERSION (tags: :$VERSION, :$MINOR, :$MAJOR)"
+echo "==> Version: $VERSION (tags: :$VERSION, :$MINOR, :$MAJOR, commit: $VCS_REF)"
 npm run build
 npm test
 
-echo "==> Building multiarch Docker image ($PLATFORMS)..."
+if [[ "${1:-}" == "--dry-run" ]]; then
+  echo "==> Dry-run: building local image ($IMAGE:$VERSION) for host architecture..."
+  docker build \
+    --build-arg "APP_VERSION=$VERSION" \
+    --build-arg "VCS_REF=$VCS_REF" \
+    --build-arg "BUILD_DATE=$BUILD_DATE" \
+    -t "$IMAGE:$VERSION" \
+    "$ROOT_DIR"
+  if command -v docker >/dev/null 2>&1 && docker scout version >/dev/null 2>&1; then
+    echo "==> Running Docker Scout quickview on $IMAGE:$VERSION..."
+    docker scout quickview "$IMAGE:$VERSION" || true
+  fi
+  echo "==> Dry-run complete: $IMAGE:$VERSION"
+  exit 0
+fi
+
+echo "==> Building & pushing multiarch Docker image ($PLATFORMS) with provenance & SBOM..."
 docker buildx build \
   --builder "$BUILDER" \
   --platform "$PLATFORMS" \
+  --provenance=mode=max \
+  --sbom=true \
   --build-arg "APP_VERSION=$VERSION" \
+  --build-arg "VCS_REF=$VCS_REF" \
+  --build-arg "BUILD_DATE=$BUILD_DATE" \
   -t "$IMAGE:$VERSION" \
   -t "$IMAGE:$MINOR" \
   -t "$IMAGE:$MAJOR" \
   -t "$IMAGE:latest" \
-  ${PUSH_FLAG:+$PUSH_FLAG} \
+  --push \
   "$ROOT_DIR"
 
 echo "==> Done: $IMAGE:$VERSION ($IMAGE:$MINOR, $IMAGE:$MAJOR)"

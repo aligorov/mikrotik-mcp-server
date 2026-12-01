@@ -15,7 +15,7 @@ const MAX_OBJECT_KEYS = 25;
 const MAX_DEPTH = 4;
 
 const SENSITIVE_KEY_RE =
-  /password|secret|private[-_]?key|pre[-_]?shared[-_]?key|passphrase|token|api[-_]?key|md5[-_]?key|psk|credential|auth|sensitive|community|webhook[-_]?url|(?:^|[-_])pin(?:$|[-_])/i;
+  /password|secret|private[-_]?key|pre[-_]?shared[-_]?key|passphrase|token|api[-_]?key|md5[-_]?key|eab[-_]?hmac[-_]?key|psk|credential|auth|sensitive|community|webhook[-_]?url|(?:^|[-_])pin(?:$|[-_])/i;
 const OPAQUE_KEY_RE =
   /^(?:script|per[-_]?router[-_]?scripts|per[-_]?router[-_]?vars|source|input|contents?|on[-_]?event|(?:up|down|test)[-_]script|file[-_]contents?|script[-_]source)$/i;
 
@@ -345,6 +345,7 @@ export function classifyToolExecution(
     toolName === "mikrotik_get_logs" ||
     toolName === "mikrotik_list_interfaces" ||
     toolName === "mikrotik_diagnose_route" ||
+    toolName === "mikrotik_diagnose_bridge_vlan" ||
     toolName === "mikrotik_ping" ||
     toolName === "mikrotik_traceroute" ||
     toolName === "mikrotik_monitor_traffic" ||
@@ -539,6 +540,63 @@ export function classifyToolExecution(
       mutating: true,
       skipRouterProvisioning: false,
       skipRouterMarker: false,
+    };
+  }
+
+  if (toolName === "mikrotik_manage_certificates") {
+    const action = String(args.action ?? "audit_expiry");
+    const mutating =
+      action !== "audit_expiry" && action !== "list" && action !== "list_crl";
+    return {
+      routerId,
+      action: `certificates:${action}`,
+      target:
+        typeof args.id === "string"
+          ? args.id
+          : typeof args.cert_name === "string"
+            ? args.cert_name
+            : typeof args.dns_name === "string"
+              ? args.dns_name
+              : undefined,
+      mutating,
+      skipRouterProvisioning: !mutating,
+      skipRouterMarker: !mutating,
+    };
+  }
+
+  if (toolName === "mikrotik_packet_capture") {
+    const action = String(args.action ?? "capture");
+    const mutating = action === "capture" || action === "read_packets";
+    return {
+      routerId,
+      action: `sniffer:${action}`,
+      target: typeof args.interface === "string" ? args.interface : undefined,
+      mutating,
+      skipRouterProvisioning: !mutating,
+      skipRouterMarker: !mutating,
+    };
+  }
+
+  if (
+    toolName === "mikrotik_manage_aaa_radius" ||
+    toolName === "mikrotik_manage_telemetry_export" ||
+    toolName === "mikrotik_manage_ipv6_nd_dhcp"
+  ) {
+    const action = String(args.action ?? "status");
+    const target = typeof args.target === "string" ? args.target : undefined;
+    const mutating = action !== "status" && action !== "list";
+    const isSnmpCommunity =
+      toolName === "mikrotik_manage_telemetry_export" && target === "snmp_community";
+    return {
+      routerId,
+      action,
+      target:
+        target && typeof args.id === "string" && !isSnmpCommunity
+          ? `${target}:${args.id}`
+          : target,
+      mutating,
+      skipRouterProvisioning: !mutating,
+      skipRouterMarker: !mutating,
     };
   }
 
@@ -788,10 +846,28 @@ export class McpAuditLogger {
   }
 
   record(entry: McpAuditEntry): McpAuditEntry {
+    // Redact SNMP community names carried in `id` or `params.name` on snmp_community calls
+    let preparedEntry = entry;
+    if (
+      entry.tool === "mikrotik_manage_telemetry_export" &&
+      String(entry.args?.target ?? "") === "snmp_community" &&
+      entry.args
+    ) {
+      const clonedArgs: Record<string, unknown> = { ...entry.args };
+      if (typeof clonedArgs.id === "string" && !clonedArgs.id.startsWith("*")) {
+        clonedArgs.id = "[REDACTED]";
+      }
+      if (clonedArgs.params && typeof clonedArgs.params === "object" && !Array.isArray(clonedArgs.params)) {
+        const p = { ...(clonedArgs.params as Record<string, unknown>) };
+        if (typeof p.name === "string") p.name = "[REDACTED]";
+        clonedArgs.params = p;
+      }
+      preparedEntry = { ...entry, args: clonedArgs };
+    }
     // Sanitize here, not just in the MCP wrapper: every caller and both stores
     // must see the same safe entry, including metadata and echoed errors.
     const safeEntry = {
-      ...(sanitizeAuditValue(entry) as McpAuditEntry),
+      ...(sanitizeAuditValue(preparedEntry) as McpAuditEntry),
       // This trusted enum must remain queryable even if a body equals "error".
       status: entry.status,
     };

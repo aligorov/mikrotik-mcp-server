@@ -2,6 +2,22 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [2.1.0] - 2026-12-01
+
+### Fixed & Hardened (Docker, SQLite SSOT & RBAC Audit — `AUDIT-2026-12-01.md`)
+- **Container Base & OS CVE Remediation (`CRITICAL`)**: Upgraded runtime base image from `alpine:3.21` (17 CVEs: 1 Critical `CVE-2026-4738` in `zlib 1.3.2-r1`, 6 High in `sqlite 3.48.0-r4`) to `alpine:3.24` with `apk upgrade --no-cache`, delivering `zlib 1.4-r0`, `sqlite-libs 3.53.4-r0`, and `nodejs 24.22.3-r0` LTS across `linux/arm64`, `linux/amd64`, `linux/arm/v7`, and `linux/386`.
+- **PID 1 Init, Timezones, Immutable Code & Read-Only Rootfs (`HIGH`/`MEDIUM`)**: Added `/sbin/tini` as PID 1, `tzdata` for accurate container `TZ`, root-owned immutable code/scripts (`0444`/`0555`), BuildKit npm cache mount + `--keep-names` bundle stack traces, `TMPDIR`/`SQLITE_TMPDIR=/tmp`, read-only `/app/config:ro` fallback for `MIKROTIK_PERSIST_PATH`, lightweight state-file healthcheck (`MCP_HEALTH_STATE_FILE`), and a hardened first-party `docker-compose.yml` (`read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tmpfs: /tmp`, `pids_limit: 128`, log rotation).
+- **Docker `*_FILE` Secrets & Native Zero-ENV SQLite Mode (`HIGH`/`MEDIUM`)**: Added `*_FILE` secret loading in both `docker/entrypoint.sh` and `src/config/loader.ts` (`readSecretEnvOrFile`), native `--container-ready` / `--container-import` / `--container-run` / `--container-port` + `MCP_STRIP_ENV=true` (`env -i` runtime secret wiping), seamless absorption of legacy `container-runtime.db`, `PRAGMA busy_timeout = 15000`, `PRAGMA foreign_keys = ON`, `-wal`/`-shm` `0600` hardening, and `PRAGMA wal_checkpoint(TRUNCATE)` on graceful shutdown.
+- **Dynamic Read-Only Secret Scrubbing & Build Context Hygiene (`MEDIUM`)**: Fixed `mcp-factory.ts` so dynamically enabling `readOnlyMode: true` in SQLite immediately scrubs secrets on already-initialized sessions, scrubbed SNMP community `name` in read-only outputs and `McpAuditLogger`, excluded `*.db*`, `.bearer_token`, `data/`, logos, and zip archives from `.dockerignore`/`.gitignore`, and enabled SLSA `--provenance=mode=max --sbom=true` in `scripts/release.sh`.
+
+### Added (6 New RouterOS 7.24+ MCP Tools — 55 Tools Total)
+- **`mikrotik_manage_certificates`**: TLS certificate expiration & service-binding audit (`audit_expiry` across `www-ssl`, `api-ssl`, DoH, SSTP, OVPN, IPsec), local Root CA + SAN server certificate provisioning (`create_ca_and_sign`), ACME / Let's Encrypt (`acme_letsencrypt`), CRL inspection, and passphrase-enforced private key export.
+- **`mikrotik_manage_aaa_radius`**: Unified AAA & RADIUS orchestrator (`/radius` UDP & RadSec, live `/radius/monitor` counters, `/radius/incoming` CoA/PoD, `/user/aaa`, and IEEE 802.1X `dot1x`).
+- **`mikrotik_diagnose_bridge_vlan`**: Read-only Bridge VLAN filtering & L2 switching analyzer detecting SVI CPU-port tag lockouts (`svi-missing-bridge-cpu-tagged`), inactive `vlan-filtering`, port PVID mismatches, inactive L2HW offloading, and FDB MAC lookups (`/interface/bridge/host`).
+- **`mikrotik_packet_capture`**: Safe, bounded in-memory packet header sniffer (`/tool/sniffer` with `only-headers=yes`, `64..1024 KiB` RAM cap, zero NAND flash writes, guaranteed `/tool/sniffer/stop`, and automatic filter restoration).
+- **`mikrotik_manage_telemetry_export`**: External telemetry exporter manager for SNMPv2c/v3 (`/snmp`, `/snmp/community`), NetFlow v5/v9 & IPFIX (`/ip/traffic-flow`, `/ip/traffic-flow/target`, `/ip/traffic-flow/ipfix`), and `/tool/graphing`.
+- **`mikrotik_manage_ipv6_nd_dhcp`**: Dual-Stack IPv6 control-plane manager covering `/ipv6/settings`, SLAAC Router Advertisements (`/ipv6/nd`, `/ipv6/nd/prefix`), ISP DHCPv6-PD client (`release_client`/`renew_client`), and DHCPv6 server/bindings/options/relay.
+
 ## [2.0.5] - 2026-11-27
 
 ### Fixed & Hardened

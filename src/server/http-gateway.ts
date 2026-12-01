@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import net from "node:net";
 import { Server as HttpServer } from "node:http";
 import express, { Express, NextFunction, Request, RequestHandler, Response } from "express";
@@ -321,8 +322,10 @@ export async function startHttpGateway(
   };
 
   const statelessMode =
+    runtime.sessionMode === "stateless" ||
     process.env.MCP_SESSION_MODE?.trim().toLowerCase() === "stateless";
   const enableJsonResponse =
+    runtime.jsonResponse === true ||
     process.env.MCP_JSON_RESPONSE?.trim().toLowerCase() === "true";
 
   const sessions = new Map<string, ActiveSession>();
@@ -605,7 +608,33 @@ export async function startHttpGateway(
     httpServer.once("error", reject);
   });
 
+  const healthStateFile = process.env.MCP_HEALTH_STATE_FILE?.trim();
+  if (healthStateFile) {
+    try {
+      const boundAddr = server.address();
+      const boundPort =
+        boundAddr && typeof boundAddr === "object" ? boundAddr.port : runtime.httpPort;
+      const healthHost =
+        runtime.httpHost === "::1" || runtime.httpHost === "[::1]"
+          ? "[::1]"
+          : "127.0.0.1";
+      fs.writeFileSync(healthStateFile, `http://${healthHost}:${boundPort}/healthz`, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+    } catch {
+      // Best-effort runtime health state marker
+    }
+  }
+
   const close = async () => {
+    if (healthStateFile) {
+      try {
+        fs.rmSync(healthStateFile, { force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
     clearInterval(cleanupInterval);
     for (const session of sessions.values()) {
       await session.transport.close().catch(() => {});

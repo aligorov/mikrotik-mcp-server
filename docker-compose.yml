@@ -1,0 +1,73 @@
+services:
+  mikrotik-mcp-gateway:
+    build:
+      context: .
+      args:
+        APP_VERSION: "2.1.0"
+    image: mikrotik-mcp-gateway:2.1.0
+    container_name: mikrotik-mcp-gateway
+    restart: unless-stopped
+    init: false # Dockerfile already uses /sbin/tini as PID 1
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    mem_reservation: 128m
+    cpus: 1.0
+    ports:
+      - "${MCP_BIND_IP:-127.0.0.1}:${MCP_HOST_PORT:-3000}:3000"
+    environment:
+      MCP_TRANSPORT: http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "3000"
+      MCP_PATH: ${MCP_PATH:-/mcp}
+      MCP_DB_PATH: /app/data/gateway.db
+      MCP_AUDIT_LOG_PATH: /app/data/mcp-audit.jsonl
+      MCP_SNAPSHOT_DIR: /app/data/snapshots
+      MCP_BEARER_TOKEN: ${MCP_BEARER_TOKEN:-auto}
+      MCP_READONLY_TOKENS: ${MCP_READONLY_TOKENS:-}
+      MCP_READONLY_MODE: ${MCP_READONLY_MODE:-false}
+      MCP_DENY_POWER_ACTIONS: ${MCP_DENY_POWER_ACTIONS:-false}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      MCP_DASHBOARD_ENABLED: ${MCP_DASHBOARD_ENABLED:-true}
+      MCP_DASHBOARD_ALLOWED_IPS: ${MCP_DASHBOARD_ALLOWED_IPS:-}
+      MCP_ALLOWED_CLIENT_IPS: ${MCP_ALLOWED_CLIENT_IPS:-}
+      MCP_TRUSTED_PROXIES: ${MCP_TRUSTED_PROXIES:-}
+      MCP_WATCH_ENABLED: ${MCP_WATCH_ENABLED:-false}
+      MCP_WATCH_INTERVAL_SEC: ${MCP_WATCH_INTERVAL_SEC:-60}
+      MCP_STRIP_ENV: ${MCP_STRIP_ENV:-false}
+      MIKROTIK_HOST: ${MIKROTIK_HOST:-}
+      MIKROTIK_USERNAME: ${MIKROTIK_USERNAME:-mcp}
+      MIKROTIK_PASSWORD: ${MIKROTIK_PASSWORD:-}
+      MIKROTIK_READ_USERNAME: ${MIKROTIK_READ_USERNAME:-}
+      MIKROTIK_READ_PASSWORD: ${MIKROTIK_READ_PASSWORD:-}
+      MIKROTIK_TLS_VERIFY: ${MIKROTIK_TLS_VERIFY:-true}
+      MIKROTIK_ROUTER_AUDIT_LOG: ${MIKROTIK_ROUTER_AUDIT_LOG:-true}
+      MIKROTIK_ROUTER_LOG_MARKERS: ${MIKROTIK_ROUTER_LOG_MARKERS:-true}
+      TZ: ${TZ:-UTC}
+      # Optional Docker Secrets alternative (avoids plaintext secrets in `docker inspect`):
+      # MCP_BEARER_TOKEN_FILE: /run/secrets/mcp_bearer_token
+      # MIKROTIK_PASSWORD_FILE: /run/secrets/mikrotik_password
+    volumes:
+      - ./config:/app/config:ro
+      - mcp-data:/app/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck.sh"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  mcp-data:

@@ -1,6 +1,6 @@
 {
   "name": "mikrotik-mcp-gateway",
-  "version": "2.0.5",
+  "version": "2.1.0",
   "description": "Full-featured Multi-Router MCP Gateway for MikroTik RouterOS 7.24+ (REST API & Binary API over Streamable HTTP and stdio)",
   "type": "module",
   "main": "dist/index.js",

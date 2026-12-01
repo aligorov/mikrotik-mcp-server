@@ -6,6 +6,7 @@ import {
   initializeGatewayFromDatabase,
   loadGatewayRuntimeConfig,
 } from "./config/loader.js";
+import { GatewayDatabase } from "./storage/gateway-db.js";
 import { RouterManager } from "./clients/router-manager.js";
 import { createMikrotikMcpServer, SERVER_VERSION } from "./server/mcp-factory.js";
 import { startHttpGateway } from "./server/http-gateway.js";
@@ -83,8 +84,52 @@ Info:
 
   const initialRuntime = loadGatewayRuntimeConfig(args);
   const dbPath = resolveGatewayDbPath(initialRuntime);
-  const initialized = initializeGatewayFromDatabase(initialRuntime, dbPath);
+
+  if (args.includes("--container-ready")) {
+    try {
+      const db = new GatewayDatabase(dbPath);
+      try {
+        if (!db.isBootstrapped()) {
+          process.exitCode = 1;
+        }
+      } finally {
+        db.close();
+      }
+    } catch {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (args.includes("--container-port")) {
+    try {
+      const db = new GatewayDatabase(dbPath);
+      try {
+        const port = db.getPersistedSettings()?.httpPort ?? initialRuntime.httpPort ?? 3000;
+        process.stdout.write(`${port}\n`);
+      } finally {
+        db.close();
+      }
+    } catch {
+      process.stdout.write(`${initialRuntime.httpPort ?? 3000}\n`);
+    }
+    return;
+  }
+
+  const isContainerRun = args.includes("--container-run");
+  const initialized = initializeGatewayFromDatabase(initialRuntime, dbPath, {
+    applyStoredTransportPaths: isContainerRun,
+  });
+
+  if (args.includes("--container-import")) {
+    initialized.db.close();
+    return;
+  }
+
   const runtime = initialized.runtime;
+  if (isContainerRun && runtime.timezone) {
+    process.env.TZ = runtime.timezone;
+  }
   const registry = initialized.registry;
   const manager = new RouterManager(registry, {
     db: initialized.db,
@@ -97,6 +142,7 @@ Info:
       intervalSec: runtime.watchIntervalSec,
       webhookUrl: runtime.alertWebhookUrl,
       webhookSecret: runtime.alertWebhookSecret,
+      allowPrivateWebhooks: runtime.allowPrivateWebhooks,
     },
   });
   console.error(

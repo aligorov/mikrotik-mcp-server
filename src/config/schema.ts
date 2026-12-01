@@ -99,6 +99,12 @@ export interface GatewayRuntimeConfig {
   dashboardAllowedIps?: string[];
   allowedClientIps?: string[];
   trustedProxies?: string[];
+  sessionMode?: "stateful" | "stateless";
+  jsonResponse?: boolean;
+  allowPrivateWebhooks?: boolean;
+  upgradeFeedUrl?: string;
+  changelogCdnUrl?: string;
+  timezone?: string;
 }
 
 export function resolveRestPort(rest: RestConfig): number {

@@ -14,6 +14,8 @@ import { registerFirewallTools } from "../tools/firewall-tools.js";
 import { registerVpnAndWifiTools } from "../tools/vpn-wifi-tools.js";
 import { registerContainerAndAppTools } from "../tools/container-app-tools.js";
 import { registerDiagnosticTools } from "../tools/diagnostic-tools.js";
+import { registerPkiAaaTelemetryTools } from "../tools/pki-aaa-telemetry-tools.js";
+import { registerL2Ipv6SnifferTools } from "../tools/l2-ipv6-sniffer-tools.js";
 import { registerArchitectTools } from "../tools/architect-tools.js";
 import { registerSecurityAuditTools } from "../tools/security-audit-tools.js";
 import { registerDiscoveryTools } from "../tools/discovery-tools.js";
@@ -41,7 +43,7 @@ function resolveServerVersion(): string {
   } catch {
     // Fallback when running as a standalone bundle without package.json nearby
   }
-  return "2.0.5";
+  return "2.1.0";
 }
 
 export const SERVER_VERSION = resolveServerVersion();
@@ -63,25 +65,38 @@ export interface ToolLifecycle {
 }
 
 const READONLY_SECRET_FIELD_RE =
-  /^(?:password|secret|private[-_]?key|pre[-_]?shared[-_]?key|wpa2?[-_]pre[-_]shared[-_]key|passphrase|auth[-_]?key|tcp[-_]md5[-_]key|authentication[-_]password|encryption[-_]password|key[-_]passphrase|(?:trap[-_])?community|ipsec[-_]secret|pin)$/i;
+  /^(?:password|secret|private[-_]?key|pre[-_]?shared[-_]?key|wpa2?[-_]pre[-_]shared[-_]key|passphrase|export[-_]passphrase|eab[-_]hmac[-_]key|auth[-_]?key|tcp[-_]md5[-_]key|authentication[-_]password|encryption[-_]password|key[-_]passphrase|(?:trap[-_])?community|ipsec[-_]secret|pin)$/i;
 
-function scrubReadOnlyObject(node: unknown, depth = 0): unknown {
+function scrubReadOnlyObject(
+  node: unknown,
+  depth = 0,
+  extraSecretFieldRe?: RegExp
+): unknown {
   if (!node || typeof node !== "object" || depth > 12) return node;
   if (Array.isArray(node)) {
-    return node.map((item) => scrubReadOnlyObject(item, depth + 1));
+    return node.map((item) => scrubReadOnlyObject(item, depth + 1, extraSecretFieldRe));
   }
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-    if (typeof v === "string" && v.length > 0 && READONLY_SECRET_FIELD_RE.test(k.trim())) {
+    const trimmedKey = k.trim();
+    if (
+      typeof v === "string" &&
+      v.length > 0 &&
+      (READONLY_SECRET_FIELD_RE.test(trimmedKey) ||
+        Boolean(extraSecretFieldRe?.test(trimmedKey)))
+    ) {
       out[k] = "[REDACTED]";
     } else {
-      out[k] = scrubReadOnlyObject(v, depth + 1);
+      out[k] = scrubReadOnlyObject(v, depth + 1, extraSecretFieldRe);
     }
   }
   return out;
 }
 
-function redactReadOnlyToolResult(result: CallToolResult): CallToolResult {
+function redactReadOnlyToolResult(
+  result: CallToolResult,
+  extraSecretFieldRe?: RegExp
+): CallToolResult {
   if (result.isError) return result;
   const content = result.content.map((block) => {
     if (block.type !== "text" || typeof block.text !== "string") return block;
@@ -89,7 +104,7 @@ function redactReadOnlyToolResult(result: CallToolResult): CallToolResult {
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
       try {
         const parsed = JSON.parse(block.text) as unknown;
-        const scrubbed = scrubReadOnlyObject(parsed);
+        const scrubbed = scrubReadOnlyObject(parsed, 0, extraSecretFieldRe);
         return { ...block, text: JSON.stringify(scrubbed, null, 2) };
       } catch {
         // Fall through to line-level Markdown redaction
@@ -97,15 +112,21 @@ function redactReadOnlyToolResult(result: CallToolResult): CallToolResult {
     }
     const scrubbedMd = block.text.replace(
       /^(\s*-\s+\*\*([^*]+)\*\*:\s*`)([^`]+)(`)/gm,
-      (full, prefix: string, key: string, _val: string, suffix: string) =>
-        READONLY_SECRET_FIELD_RE.test(key.trim())
+      (full, prefix: string, key: string, _val: string, suffix: string) => {
+        const trimmedKey = key.trim();
+        return READONLY_SECRET_FIELD_RE.test(trimmedKey) ||
+          Boolean(extraSecretFieldRe?.test(trimmedKey))
           ? `${prefix}[REDACTED]${suffix}`
-          : full
+          : full;
+      }
     );
     return { ...block, text: scrubbedMd };
   });
   const structuredContent = result.structuredContent
-    ? (scrubReadOnlyObject(result.structuredContent) as Record<string, unknown>)
+    ? (scrubReadOnlyObject(result.structuredContent, 0, extraSecretFieldRe) as Record<
+        string,
+        unknown
+      >)
     : undefined;
   return structuredContent
     ? { ...result, content, structuredContent }
@@ -245,10 +266,19 @@ function installAuditToolWrapper(server: McpServer, manager: RouterManager, life
 
         try {
           const rawResult = await cb(...cbArgs);
-          const result =
-            lifecycle.accessMode === "readonly"
-              ? redactReadOnlyToolResult(rawResult)
-              : rawResult;
+          const isReadOnlySession =
+            manager.getEffectiveAccessMode(lifecycle.accessMode ?? "admin") === "readonly";
+          const extraScrubRe =
+            (name === "mikrotik_manage_telemetry_export" &&
+              String(rawArgs?.target ?? "") === "snmp_community") ||
+            String(rawArgs?.path ?? "").includes("snmp/community") ||
+            String(rawArgs?.command ?? "").includes("snmp/community") ||
+            String(rawArgs?.menu_path ?? "").includes("snmp/community")
+              ? /^name$/i
+              : undefined;
+          const result = isReadOnlySession
+            ? redactReadOnlyToolResult(rawResult, extraScrubRe)
+            : rawResult;
           if (result?.isError) {
             status = "error";
             errorText = extractResultErrorText(result);
@@ -393,6 +423,8 @@ export function createMikrotikMcpServer(manager: RouterManager, lifecycle: ToolL
   registerVpnAndWifiTools(server, manager);
   registerContainerAndAppTools(server, manager);
   registerDiagnosticTools(server, manager);
+  registerPkiAaaTelemetryTools(server, manager);
+  registerL2Ipv6SnifferTools(server, manager);
 
   registerMikrotikResources(server, manager);
   registerMikrotikPrompts(server);
