@@ -25,7 +25,7 @@ RUN PKG_VERSION="$(node -p "require('./package.json').version")" && \
 
 FROM alpine:3.24
 
-ARG APP_VERSION=2.1.0
+ARG APP_VERSION=2.1.1
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 
@@ -54,7 +54,7 @@ ENV NODE_ENV=production \
     TZ=UTC
 
 RUN apk upgrade --no-cache && \
-    apk add --no-cache nodejs ca-certificates tini tzdata && \
+    apk add --no-cache nodejs ca-certificates tzdata && \
     addgroup -S -g 10001 mcp && \
     adduser -S -D -H -u 10001 -G mcp mcp && \
     mkdir -p /app/dist /app/config /app/data /app/data/snapshots && \
@@ -74,4 +74,4 @@ EXPOSE 3000/tcp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/healthcheck.sh"]
 
-ENTRYPOINT ["/sbin/tini", "--", "/entrypoint.sh"]
+ENTRYPOINT ["/entrypoint.sh"]

@@ -43,7 +43,7 @@ function resolveServerVersion(): string {
   } catch {
     // Fallback when running as a standalone bundle without package.json nearby
   }
-  return "2.1.0";
+  return "2.1.1";
 }
 
 export const SERVER_VERSION = resolveServerVersion();

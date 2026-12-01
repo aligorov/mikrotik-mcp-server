@@ -2,6 +2,14 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [2.1.1] - 2026-12-01
+
+### Fixed (Live RB5009 Container Runtime & Payload Bounding)
+- **Graceful `SIGTERM` & SQLite WAL Checkpoint on MikroTik `/container` (`Dockerfile`, `docker-compose.yml`)**: Removed `/sbin/tini` from the image `ENTRYPOINT` (keeping `init: true` in `docker-compose.yml`) because RouterOS `/container` checks PID 1's `SigCgt` bitmask before sending `SIGTERM` — `tini` leaves `SigCgt=0` and caused RouterOS to immediately `SIGKILL` the container, whereas `node` directly registers `SIGTERM`/`SIGINT` handlers (`SigCgt=0x4602`), allowing `gateway.close()` and `PRAGMA wal_checkpoint(TRUNCATE)` to execute cleanly on stop.
+- **32 KiB MCP Budget Enforcement in Certificate & Bridge VLAN Diagnostics**:
+  - `mikrotik_manage_certificates(action='audit_expiry')`: excludes healthy unmodified third-party `ca-store` root CAs from the `certificates` array by default (`ca_roots_healthy_omitted`, opt-in via `include_ca_store=true`) and adaptively caps serialized output below 24 KiB so routers with 150+ CA roots never truncate JSON.
+  - `mikrotik_diagnose_bridge_vlan`: queries compact `/interface/bridge/host` `proplist`, defaults `fdb_limit` to `30`, and adaptively bounds `fdb_summary.entries` below 24 KiB so large switch FDB tables always return valid JSON.
+
 ## [2.1.0] - 2026-12-01
 
 ### Fixed & Hardened (Docker, SQLite SSOT & RBAC Audit — `AUDIT-2026-12-01.md`)

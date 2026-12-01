@@ -1,6 +1,6 @@
 # MikroTik MCP Tools Reference
 
-The `mikrotik-mcp-gateway` (v2.1.0) exposes 55 tools across network management, security, PKI/ACME, AAA/RADIUS, L2 VLAN diagnostics, packet capture, telemetry export, Dual-Stack IPv6, fleet orchestration, changelog analysis, SQLite policy management, and diagnostics:
+The `mikrotik-mcp-gateway` (v2.1.1) exposes 55 tools across network management, security, PKI/ACME, AAA/RADIUS, L2 VLAN diagnostics, packet capture, telemetry export, Dual-Stack IPv6, fleet orchestration, changelog analysis, SQLite policy management, and diagnostics:
 
 ## Security, PKI, AAA & Hardening
 - `mikrotik_security_audit`: Automated security audit scoring (0–100) across 10+ critical vectors with copy-paste remediation commands.

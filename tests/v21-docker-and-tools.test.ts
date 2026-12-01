@@ -586,17 +586,43 @@ describe("MCP MikroTik v2.1: Docker/SQLite Hardening, *_FILE Secrets & 6 New Rou
       assert.equal(classifyToolExecution("mikrotik_packet_capture", { action: "status" }).mutating, false);
       assert.equal(classifyToolExecution("mikrotik_packet_capture", { action: "capture" }).mutating, true);
 
-      // Pure unit helper checks
+      // Pure unit helper checks (including 200+ CA roots & 200+ FDB entries payload bounding)
       assert.equal(analyzeRouterCertificates({ certificates: [] }).total_certificates, 0);
-      assert.equal(
-        analyzeBridgeVlanTopology({
-          bridges: [{ name: "br0", "vlan-filtering": false }],
-          ports: [{ bridge: "br0", interface: "ether1", pvid: 10 }],
-          bridgeVlans: [],
-          vlanInterfaces: [],
-        }).findings[0]?.code,
-        "bridge-vlan-filtering-disabled"
-      );
+      const manyCerts = [
+        { name: "bound-srv", ca: false, trusted: true, "private-key": true, "expires-after": "120d" },
+        ...Array.from({ length: 200 }, (_, i) => ({
+          name: `ca-root-${i}`,
+          ca: true,
+          trusted: true,
+          "private-key": false,
+          "expires-after": "3650d",
+        })),
+      ];
+      const certManyRes = analyzeRouterCertificates({ certificates: manyCerts });
+      assert.equal(certManyRes.total_certificates, 201);
+      assert.equal(certManyRes.ca_roots_healthy_omitted, 200);
+      assert.equal(certManyRes.certificates.length, 1);
+      assert.ok(Buffer.byteLength(JSON.stringify(certManyRes), "utf8") < 28000);
+
+      const manyFdb = Array.from({ length: 200 }, (_, i) => ({
+        "mac-address": `02:00:00:00:${String(i >> 8).padStart(2, "0")}:${String(i & 0xff).padStart(2, "0")}`,
+        vid: "1",
+        "on-interface": "ether2",
+        bridge: "br0",
+        dynamic: "true",
+      }));
+      const vlanManyRes = analyzeBridgeVlanTopology({
+        bridges: [{ name: "br0", "vlan-filtering": false }],
+        ports: [{ bridge: "br0", interface: "ether1", pvid: 10 }],
+        bridgeVlans: [],
+        vlanInterfaces: [],
+        fdbHosts: manyFdb,
+      });
+      assert.equal(vlanManyRes.findings[0]?.code, "bridge-vlan-filtering-disabled");
+      assert.equal(vlanManyRes.fdb_summary.total_entries, 200);
+      assert.equal(vlanManyRes.fdb_summary.returned_entries, 30);
+      assert.equal(vlanManyRes.fdb_summary.truncated, true);
+      assert.ok(Buffer.byteLength(JSON.stringify(vlanManyRes), "utf8") < 28000);
     } finally {
       await client.close().catch(() => {});
       await mcpServer.close().catch(() => {});

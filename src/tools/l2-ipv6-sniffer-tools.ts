@@ -70,6 +70,7 @@ export function analyzeBridgeVlanTopology(opts: {
   filterVlanId?: number;
   filterMac?: string;
   filterInterface?: string;
+  fdbLimit?: number;
 }): {
   bridges: Array<Record<string, unknown>>;
   vlan_matrix: Array<{
@@ -96,6 +97,8 @@ export function analyzeBridgeVlanTopology(opts: {
   fdb_summary: {
     total_entries: number;
     matched_entries: number;
+    returned_entries: number;
+    truncated: boolean;
     entries: Array<Record<string, unknown>>;
   };
   findings: BridgeVlanFinding[];
@@ -366,7 +369,21 @@ export function analyzeBridgeVlanTopology(opts: {
   };
   findings.sort((a, b) => sevOrder[a.severity] - sevOrder[b.severity]);
 
-  return {
+  const fdbCap = Math.max(1, Math.min(100, opts.fdbLimit ?? 30));
+  const compactHosts = filteredHosts.map((h) => ({
+    mac_address: h["mac-address"] ?? null,
+    vid: h.vid ?? null,
+    interface: h["on-interface"] ?? h.interface ?? null,
+    bridge: h.bridge ?? null,
+    dynamic: isTrue(h.dynamic),
+    local: isTrue(h.local),
+    ...(h.age !== undefined ? { age: h.age } : {}),
+  }));
+
+  let fdbSlice = compactHosts.slice(0, fdbCap);
+  let fdbTruncated = compactHosts.length > fdbSlice.length;
+
+  const buildOut = (entries: Array<Record<string, unknown>>, truncated: boolean) => ({
     bridges: bridgeSummaries,
     vlan_matrix: vlanMatrix,
     hw_offload_summary: {
@@ -377,10 +394,20 @@ export function analyzeBridgeVlanTopology(opts: {
     fdb_summary: {
       total_entries: allHosts.length,
       matched_entries: filteredHosts.length,
-      entries: filteredHosts.slice(0, 100),
+      returned_entries: entries.length,
+      truncated,
+      entries,
     },
     findings,
-  };
+  });
+
+  let out = buildOut(fdbSlice, fdbTruncated);
+  while (fdbSlice.length > 0 && Buffer.byteLength(JSON.stringify(out), "utf8") > 24000) {
+    fdbSlice = fdbSlice.slice(0, Math.max(0, Math.floor(fdbSlice.length / 2)));
+    fdbTruncated = true;
+    out = buildOut(fdbSlice, true);
+  }
+  return out;
 }
 
 export function registerL2Ipv6SnifferTools(
@@ -417,6 +444,13 @@ export function registerL2Ipv6SnifferTools(
         .boolean()
         .default(true)
         .describe("Fetch /interface/bridge/host MAC forwarding database entries (default: true)"),
+      fdb_limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(100)
+        .default(30)
+        .describe("Maximum FDB MAC entries to include in fdb_summary (1-100, default: 30; auto-bounded to fit 32KB budget)"),
       protocol: ProtocolSchema,
       response_format: ResponseFormatSchema,
     })
@@ -475,6 +509,16 @@ Detects RouterOS 7 CPU bridge-tag lockouts on L3 VLAN SVIs, disabled vlan-filter
                 .queryMenu({
                   routerId: profile.id,
                   menuPath: "interface/bridge/host",
+                  proplist: [
+                    ".id",
+                    "mac-address",
+                    "vid",
+                    "on-interface",
+                    "bridge",
+                    "dynamic",
+                    "local",
+                    "age",
+                  ],
                   filterParams: args.bridge ? { bridge: args.bridge } : undefined,
                   protocol: proto,
                   readOnly: true,
@@ -492,6 +536,7 @@ Detects RouterOS 7 CPU bridge-tag lockouts on L3 VLAN SVIs, disabled vlan-filter
           filterVlanId: args.vlan_id,
           filterMac: args.mac_address,
           filterInterface: args.interface_filter,
+          fdbLimit: args.fdb_limit,
         });
 
         return buildSingleResult({

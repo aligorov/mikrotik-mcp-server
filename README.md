@@ -138,7 +138,7 @@ Alternatives:
 
 ### Container & Docker Compose Deployment
 
-The multi-arch container image (`alpine:3.24`, Node 24 LTS, `/sbin/tini` PID 1, `tzdata`) runs as non-root UID/GID `10001:10001` with immutable root-owned application files (`0444`/`0555`) and supports `read_only: true` root filesystems (`TMPDIR=/tmp`, `SQLITE_TMPDIR=/tmp`):
+The multi-arch container image (`alpine:3.24`, Node 24 LTS, `tzdata`) runs as non-root UID/GID `10001:10001` with immutable root-owned application files (`0444`/`0555`), exposes PID 1 `SIGTERM` handling (`SigCgt`) for clean SQLite WAL checkpoints on MikroTik `/container` (`init: true` in `docker-compose.yml`), and supports `read_only: true` root filesystems (`TMPDIR=/tmp`, `SQLITE_TMPDIR=/tmp`):
 
 ```bash
 docker compose up -d --build

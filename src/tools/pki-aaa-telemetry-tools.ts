@@ -60,9 +60,13 @@ export function analyzeRouterCertificates(opts: {
   ovpn?: Record<string, unknown>;
   ipsecIdentities?: Record<string, unknown>[];
   daysThreshold?: number;
+  includeCaStore?: boolean;
+  maxCertificates?: number;
   nowMs?: number;
 }): {
   total_certificates: number;
+  ca_roots_healthy_omitted: number;
+  certificates_truncated: boolean;
   expired_count: number;
   expiring_soon_count: number;
   bound_certificates: Record<string, string[]>;
@@ -231,14 +235,58 @@ export function analyzeRouterCertificates(opts: {
   };
   findings.sort((a, b) => sevOrder[a.severity] - sevOrder[b.severity]);
 
-  return {
+  const includeCaStore = opts.includeCaStore === true;
+  const maxCerts = Math.max(1, Math.min(200, opts.maxCertificates ?? 50));
+
+  // Filter out default unmodified Mozilla/RouterOS CA store roots by default so 150+ root CAs do not overflow the 32KB MCP response budget.
+  const isHealthyDefaultCa = (c: (typeof enriched)[number]): boolean =>
+    Boolean(c.ca) &&
+    !c.has_private_key &&
+    c.used_by.length === 0 &&
+    !c.expired &&
+    !c.expiring_soon &&
+    Boolean(c.trusted);
+
+  let caRootsHealthyOmitted = 0;
+  const relevant = enriched.filter((c) => {
+    if (!includeCaStore && isHealthyDefaultCa(c)) {
+      caRootsHealthyOmitted++;
+      return false;
+    }
+    return true;
+  });
+
+  // Prioritize bound / private-key / expired / expiring certificates first
+  relevant.sort((a, b) => {
+    const rank = (x: (typeof enriched)[number]): number =>
+      (x.used_by.length > 0 ? 0 : 10) +
+      (x.expired ? 0 : x.expiring_soon ? 1 : 5) +
+      (x.has_private_key ? 0 : 2);
+    return rank(a) - rank(b);
+  });
+
+  let selectedCerts = relevant.slice(0, maxCerts);
+  let certificatesTruncated = relevant.length > selectedCerts.length;
+
+  const buildReport = (certsList: Array<Record<string, unknown>>, truncated: boolean) => ({
     total_certificates: opts.certificates.length,
+    ca_roots_healthy_omitted: caRootsHealthyOmitted,
+    certificates_truncated: truncated,
     expired_count: expiredCount,
     expiring_soon_count: expiringSoonCount,
     bound_certificates: boundCertificates,
-    certificates: enriched,
+    certificates: certsList,
     findings,
-  };
+  });
+
+  // Ensure JSON representation always fits cleanly inside the 32KB MCP response limit
+  let report = buildReport(selectedCerts, certificatesTruncated);
+  while (selectedCerts.length > 0 && Buffer.byteLength(JSON.stringify(report), "utf8") > 24000) {
+    selectedCerts = selectedCerts.slice(0, Math.max(0, Math.floor(selectedCerts.length / 2)));
+    certificatesTruncated = true;
+    report = buildReport(selectedCerts, true);
+  }
+  return report;
 }
 
 export function registerPkiAaaTelemetryTools(
@@ -275,6 +323,10 @@ export function registerPkiAaaTelemetryTools(
         .max(365)
         .default(30)
         .describe("Warning threshold in days for action='audit_expiry' (default: 30)"),
+      include_ca_store: z
+        .boolean()
+        .default(false)
+        .describe("Include healthy trusted third-party root CAs in 'audit_expiry' certificates list (default: false, summarized via ca_roots_healthy_omitted)"),
       ca_name: z
         .string()
         .optional()
@@ -388,6 +440,7 @@ export function registerPkiAaaTelemetryTools(
             ovpn: ovpnRows[0],
             ipsecIdentities: ipsecIds,
             daysThreshold: args.days_threshold,
+            includeCaStore: args.include_ca_store,
           });
 
           return buildSingleResult({
