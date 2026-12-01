@@ -15,6 +15,7 @@ export interface PersistedGatewaySettings {
   allowedHosts: string[];
   allowedOrigins: string[];
   allowedClientIps: string[];
+  ingestAllowedIps?: string[];
   dashboardAllowedIps: string[];
   trustedProxies: string[];
   watchEnabled: boolean;
@@ -39,10 +40,12 @@ export interface PersistedGatewaySettings {
   timezone?: string;
 }
 
+export type AccessPolicyRole = "admin" | "readonly" | "ingest";
+
 export interface AccessPolicySummary {
   id: string;
   label: string;
-  role: "admin" | "readonly";
+  role: AccessPolicyRole;
   denyPowerActions: boolean;
   enabled: boolean;
   tokenHashPrefix: string;
@@ -53,7 +56,7 @@ export interface AccessPolicySummary {
 export interface VerifiedAccessPolicy {
   id: string;
   label: string;
-  role: "admin" | "readonly";
+  role: AccessPolicyRole;
   denyPowerActions: boolean;
 }
 
@@ -69,6 +72,7 @@ function runtimeToPersistedSettings(runtime: GatewayRuntimeConfig): PersistedGat
     allowedHosts: [...(runtime.allowedHosts ?? [])],
     allowedOrigins: [...(runtime.allowedOrigins ?? [])],
     allowedClientIps: [...(runtime.allowedClientIps ?? [])],
+    ingestAllowedIps: [...(runtime.ingestAllowedIps ?? [])],
     dashboardAllowedIps: [...(runtime.dashboardAllowedIps ?? [])],
     trustedProxies: [...(runtime.trustedProxies ?? [])],
     watchEnabled: Boolean(runtime.watchEnabled),
@@ -165,14 +169,45 @@ export class GatewayDatabase {
         id TEXT PRIMARY KEY,
         label TEXT NOT NULL,
         token_hash TEXT UNIQUE NOT NULL,
-        role TEXT NOT NULL CHECK(role IN ('admin', 'readonly')),
+        role TEXT NOT NULL CHECK(role IN ('admin', 'readonly', 'ingest')),
         deny_power_actions INTEGER NOT NULL DEFAULT 0,
         enabled INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
     `);
-    this.setSchemaMetaIfMissing("schema_version", "1");
+
+    // Migrate legacy DBs whose access_policies CHECK constraint omitted 'ingest'
+    const schemaRow = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'access_policies'")
+      .get() as { sql?: string } | undefined;
+    if (schemaRow?.sql && !schemaRow.sql.includes("'ingest'")) {
+      this.db.exec("BEGIN IMMEDIATE;");
+      try {
+        this.db.exec(`
+          CREATE TABLE access_policies_new (
+            id TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            token_hash TEXT UNIQUE NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('admin', 'readonly', 'ingest')),
+            deny_power_actions INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+          INSERT INTO access_policies_new (id, label, token_hash, role, deny_power_actions, enabled, created_at, updated_at)
+            SELECT id, label, token_hash, role, deny_power_actions, enabled, created_at, updated_at FROM access_policies;
+          DROP TABLE access_policies;
+          ALTER TABLE access_policies_new RENAME TO access_policies;
+        `);
+        this.db.exec("COMMIT;");
+      } catch (err) {
+        this.db.exec("ROLLBACK;");
+        throw err;
+      }
+    }
+
+    this.setSchemaMetaIfMissing("schema_version", "2");
   }
 
   close(): void {
@@ -317,7 +352,7 @@ export class GatewayDatabase {
       id: string;
       label: string;
       token_hash: string;
-      role: "admin" | "readonly";
+      role: AccessPolicyRole;
       deny_power_actions: number;
       enabled: number;
       created_at: string;
@@ -339,7 +374,7 @@ export class GatewayDatabase {
   upsertAccessPolicy(opts: {
     id: string;
     label?: string;
-    role: "admin" | "readonly";
+    role: AccessPolicyRole;
     token?: string;
     denyPowerActions?: boolean;
     enabled?: boolean;
@@ -428,7 +463,7 @@ export class GatewayDatabase {
       id: string;
       label: string;
       token_hash: string;
-      role: "admin" | "readonly";
+      role: AccessPolicyRole;
       deny_power_actions: number;
     }>;
 
@@ -519,6 +554,22 @@ export class GatewayDatabase {
           });
         }
 
+        const ingestTokens = opts.runtime.ingestTokens ?? [];
+        for (let i = 0; i < ingestTokens.length; i++) {
+          const t = ingestTokens[i];
+          const h = sha256Hex(t);
+          if (seenHashes.has(h)) continue;
+          seenHashes.add(h);
+          this.upsertAccessPolicy({
+            id: `ingest-${i + 1}`,
+            label: `Seeded Ingest Token #${i + 1}`,
+            role: "ingest",
+            token: t,
+            denyPowerActions: true,
+            enabled: true,
+          });
+        }
+
         this.setSchemaMeta("bootstrap_completed", now);
         this.setSchemaMeta(
           "bootstrap_source",
@@ -570,6 +621,7 @@ export class GatewayDatabase {
       allowedHosts: dbSettings.allowedHosts,
       allowedOrigins: dbSettings.allowedOrigins,
       allowedClientIps: dbSettings.allowedClientIps,
+      ingestAllowedIps: dbSettings.ingestAllowedIps ?? opts.runtime.ingestAllowedIps,
       dashboardAllowedIps: dbSettings.dashboardAllowedIps,
       trustedProxies: dbSettings.trustedProxies,
       watchEnabled: dbSettings.watchEnabled,

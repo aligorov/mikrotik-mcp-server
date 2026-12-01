@@ -12,6 +12,7 @@ import { RouterManager } from "../clients/router-manager.js";
 import { SERVER_NAME, SERVER_VERSION, createMikrotikMcpServer } from "./mcp-factory.js";
 import { mountDashboardRoutes } from "./dashboard.js";
 import { createIpWhitelistMiddleware } from "./ip-filter.js";
+import { IngestValidationError } from "../monitoring/alert-ingest.js";
 
 interface ActiveSession {
   transport: StreamableHTTPServerTransport;
@@ -210,16 +211,18 @@ export async function startHttpGateway(
 ): Promise<HttpGatewayHandle> {
   const adminTokens = runtime.bearerTokens ?? [];
   const readOnlyTokens = runtime.readOnlyTokens ?? [];
+  const ingestTokens = runtime.ingestTokens ?? [];
   const dbBootstrapped = Boolean(manager.db?.isBootstrapped());
   const dbHasPolicies = Boolean(manager.db?.hasAnyAccessPolicy());
   if (
     !runtime.allowInsecureNoAuth &&
     !dbHasPolicies &&
     adminTokens.length === 0 &&
-    readOnlyTokens.length === 0
+    readOnlyTokens.length === 0 &&
+    ingestTokens.length === 0
   ) {
     throw new Error(
-      "Refusing to start HTTP gateway without Bearer auth: set MCP_BEARER_TOKEN (or MCP_BEARER_TOKENS / MCP_READONLY_TOKENS), " +
+      "Refusing to start HTTP gateway without Bearer auth: set MCP_BEARER_TOKEN (or MCP_BEARER_TOKENS / MCP_READONLY_TOKENS / MCP_INGEST_TOKENS), " +
         "or explicitly set MCP_ALLOW_INSECURE_NO_AUTH=true for isolated local testing."
     );
   }
@@ -229,7 +232,7 @@ export async function startHttpGateway(
   const app = express();
   // Validate Host before parsing JSON bodies, matching SDK DNS-rebinding behavior.
   app.use(createHostValidationMiddleware(hostPolicy));
-  app.use(express.json());
+  app.use(express.json({ limit: "256kb" }));
 
   if (runtime.allowedOrigins.length > 0) {
     app.use(createOriginValidationMiddleware(runtime.allowedOrigins));
@@ -258,8 +261,11 @@ export async function startHttpGateway(
   const authMiddlewares: RequestHandler[] = [];
   const adminDigests = adminTokens.map(sha256Digest);
   const readOnlyDigests = readOnlyTokens.map(sha256Digest);
+  const ingestDigests = ingestTokens.map(sha256Digest);
   const authRequired =
-    dbBootstrapped ? dbHasPolicies : adminDigests.length > 0 || readOnlyDigests.length > 0;
+    dbBootstrapped
+      ? dbHasPolicies
+      : adminDigests.length > 0 || readOnlyDigests.length > 0 || ingestDigests.length > 0;
 
   if (authRequired) {
     authMiddlewares.push(
@@ -269,10 +275,16 @@ export async function startHttpGateway(
             if (manager.db?.isBootstrapped()) {
               const policy = manager.db.verifyBearerToken(token);
               if (policy) {
+                const scope =
+                  policy.role === "admin"
+                    ? "mikrotik:admin"
+                    : policy.role === "ingest"
+                      ? "mikrotik:ingest"
+                      : "mikrotik:read";
                 return {
                   token,
                   clientId: `gateway-${policy.role}-${policy.id}`,
-                  scopes: [policy.role === "admin" ? "mikrotik:admin" : "mikrotik:read"],
+                  scopes: [scope],
                   expiresAt: Math.floor(Date.now() / 1000) + 3600,
                   extra: {
                     policyId: policy.id,
@@ -300,12 +312,44 @@ export async function startHttpGateway(
                 expiresAt: Math.floor(Date.now() / 1000) + 3600,
               };
             }
+            const ingestIdx = constantTimeTokenMatch(token, ingestDigests);
+            if (ingestIdx >= 0) {
+              return {
+                token,
+                clientId: `gateway-ingest-${ingestIdx + 1}`,
+                scopes: ["mikrotik:ingest"],
+                expiresAt: Math.floor(Date.now() / 1000) + 3600,
+              };
+            }
             throw new InvalidTokenError("Invalid bearer token");
           },
         },
       })
     );
   }
+
+  const requireScopes = (allowedScopes: string[], isJsonRpc = false): RequestHandler =>
+    (req, res, next) => {
+      if (!authRequired) {
+        next();
+        return;
+      }
+      const scopes = req.auth?.scopes ?? [];
+      if (scopes.some((s) => allowedScopes.includes(s))) {
+        next();
+        return;
+      }
+      const msg = `Access denied: Bearer token scope (${scopes.join(",") || "none"}) cannot access this endpoint (requires one of: ${allowedScopes.join(", ")}).`;
+      if (isJsonRpc) {
+        res.status(403).json({
+          jsonrpc: "2.0",
+          error: { code: -32003, message: msg },
+          id: null,
+        });
+      } else {
+        res.status(403).json({ error: msg });
+      }
+    };
 
   const resolveAccessMode = (req: Request): "admin" | "readonly" => {
     const dbReadOnly = manager.db?.getPersistedSettings()?.readOnlyMode;
@@ -586,15 +630,58 @@ export async function startHttpGateway(
     }
   };
 
-  app.post(runtime.httpPath, ...authMiddlewares, postHandler);
-  app.get(runtime.httpPath, ...authMiddlewares, getHandler);
-  app.delete(runtime.httpPath, ...authMiddlewares, deleteHandler);
+  const mcpScopeGuard = requireScopes(["mikrotik:admin", "mikrotik:read"], true);
+  const dashboardAuthMiddlewares = [
+    ...authMiddlewares,
+    requireScopes(["mikrotik:admin", "mikrotik:read"], false),
+  ];
+
+  app.post(runtime.httpPath, ...authMiddlewares, mcpScopeGuard, postHandler);
+  app.get(runtime.httpPath, ...authMiddlewares, mcpScopeGuard, getHandler);
+  app.delete(runtime.httpPath, ...authMiddlewares, mcpScopeGuard, deleteHandler);
+
+  const ingestMiddlewares: RequestHandler[] = [];
+  if ((runtime.ingestAllowedIps ?? []).length > 0) {
+    ingestMiddlewares.push(
+      createIpWhitelistMiddleware(runtime.ingestAllowedIps ?? [], {
+        contextName: "Alert Ingest API",
+        envVarName: "MCP_INGEST_ALLOWED_IPS",
+        trustedProxies: runtime.trustedProxies ?? [],
+      })
+    );
+  }
+  ingestMiddlewares.push(
+    ...authMiddlewares,
+    requireScopes(["mikrotik:ingest", "mikrotik:admin"], false)
+  );
+
+  app.post("/api/ingest/alerts", ...ingestMiddlewares, (req: Request, res: Response) => {
+    try {
+      const routerHeader = req.headers["x-mikrotik-router"];
+      const routerQuery = typeof req.query.router === "string" ? req.query.router : undefined;
+      const routerOverride =
+        routerQuery ?? (typeof routerHeader === "string" ? routerHeader : undefined);
+      const summary = manager.alertIngestor.ingestPayload(req.body, { routerOverride });
+      res.status(202).json({
+        ok: true,
+        ...summary,
+      });
+    } catch (err) {
+      if (err instanceof IngestValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(400).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
 
   if (runtime.dashboardEnabled !== false) {
     mountDashboardRoutes(
       app,
       manager,
-      authMiddlewares,
+      dashboardAuthMiddlewares,
       runtime.readOnlyMode ?? false,
       runtime.dashboardAllowedIps ?? [],
       runtime.trustedProxies ?? []

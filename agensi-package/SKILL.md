@@ -126,3 +126,9 @@ When comparing dual routers or verifying high availability:
    - Connection tracking synchronization (`sync-connection-tracking=yes` on lead node).
    - Parity across firewall filters, NAT rules, and DHCP options.
 3. Report any configuration drift or version divergence.
+
+### 5. Suricata 8 / CrowdSec IDS Triage & Guarded Remediation
+When triaging alerts ingested via `/api/ingest/alerts` or checking `mikrotik_fleet_incidents`:
+1. Correlate `flowId`, `srcIp`, `dstIp`, and `sid` from Suricata/CrowdSec/EveBox against live RouterOS conntrack (`mikrotik_manage_firewall(table='connection')`) and FDB (`mikrotik_diagnose_bridge_vlan`).
+2. Ensure static RAW/Forward guard rules exist once via `mikrotik_ids_remediate(action='provision_rules', dry_run=true)` and apply when ready.
+3. Run `mikrotik_ids_remediate(dry_run=true)` first to verify Topology Guardrails (`My_IP`, `BF_Allowlist`, router IPs, WireGuard/BGP/OSPF peers, DNS/DoH, stateless UDP anti-spoof, L3HW check), then enforce `ban_external`, `block_ioc`, or `quarantine_internal` with bounded RAM `timeout=` (auto-kills active FastTrack conntrack flows).

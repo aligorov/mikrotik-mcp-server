@@ -85,6 +85,8 @@ Copy `.env.example` to `.env` (or pass environment variables / CLI flags):
 - **HTTP Security & Role-Based Access Control**:
   - `MCP_BEARER_TOKEN` or comma-separated `MCP_BEARER_TOKENS` (`mikrotik:admin` scope; required in HTTP mode unless `MCP_READONLY_TOKENS` is set or `MCP_ALLOW_INSECURE_NO_AUTH=true`)
   - `MCP_READONLY_TOKENS` (comma-separated `mikrotik:read` tokens that block all mutating tools, active discovery probes, Dashboard mutations, and sensitive secret/file reads)
+  - `MCP_INGEST_TOKENS` / `MCP_INGEST_TOKEN` (comma-separated `mikrotik:ingest` tokens restricted strictly to `POST /api/ingest/alerts` for CrowdSec/EveBox NSM sensors; receives HTTP 403 on `/mcp` and `/api/dashboard/*`, stored in isolated `incidents.db` via `MCP_INCIDENTS_DB_PATH`)
+  - `MCP_INGEST_ALLOWED_IPS` (optional IP/CIDR allowlist specifically for `/api/ingest/alerts`)
   - `MCP_READONLY_MODE=true` / `--read-only` (global read-only lock across all HTTP and stdio sessions)
   - `MCP_DENY_POWER_ACTIONS=true` / `--deny-power` (blocks router `reboot`, `shutdown`, and `reset-configuration` across all tools, scripts, and schedulers)
   - `MCP_ALLOWED_HOSTS` (comma-separated, portless hostnames/IPs, subdomain wildcards like `*.routingthecloud.com`, or `*` when Bearer auth is enabled). Loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) are always permitted for healthchecks/local clients; binding `0.0.0.0`/`::` does **not** disable validation. In Docker with Bearer auth, unset `MCP_ALLOWED_HOSTS` defaults to loopback + container interface IPs + `*.routingthecloud.com`.
@@ -163,7 +165,7 @@ node dist/index.js --stdio --config ./routers.yaml
 
 ## Capabilities Overview
 
-### 55 MCP Tools
+### 56 MCP Tools
 
 - **Gateway, Profiles, Policy & Discovery**:
   - `mikrotik_list_routers` — list configured router profiles and health overview
@@ -217,6 +219,7 @@ node dist/index.js --stdio --config ./routers.yaml
   - `mikrotik_manage_ipv6_nd_dhcp` — Dual-Stack IPv6 control plane: `/ipv6/settings`, SLAAC/RA Neighbor Discovery (`/ipv6/nd`), DHCPv6-PD client (`release_client`/`renew_client`), and DHCPv6 server/bindings/relay
 - **Firewall & Security Filtering**:
   - `mikrotik_manage_firewall` — filter rules, NAT, mangle, raw, address-lists, connections, and conntrack settings
+  - `mikrotik_ids_remediate` — guarded Suricata/CrowdSec incident remediation (`provision_rules`, `ban_external`, `block_ioc`, `quarantine_internal`, `unban`/`release_quarantine`) with topology allowlist/routing/DNS guardrails, stateless UDP anti-spoofing, L3HW warnings, dynamic RAM address-lists, and active FastTrack conntrack teardown
 - **VPN, Wireless & Cloud**:
   - `mikrotik_manage_wireguard` — WireGuard interfaces, peers, and keys
   - `mikrotik_manage_wifi` — Wi-Fi 6 / 7 (wifi-qcom / wifiwave2) interfaces, security, and configuration profiles

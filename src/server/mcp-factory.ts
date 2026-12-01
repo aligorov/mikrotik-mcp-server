@@ -16,6 +16,7 @@ import { registerContainerAndAppTools } from "../tools/container-app-tools.js";
 import { registerDiagnosticTools } from "../tools/diagnostic-tools.js";
 import { registerPkiAaaTelemetryTools } from "../tools/pki-aaa-telemetry-tools.js";
 import { registerL2Ipv6SnifferTools } from "../tools/l2-ipv6-sniffer-tools.js";
+import { registerIdsRemediationTools } from "../tools/ids-remediation-tools.js";
 import { registerArchitectTools } from "../tools/architect-tools.js";
 import { registerSecurityAuditTools } from "../tools/security-audit-tools.js";
 import { registerDiscoveryTools } from "../tools/discovery-tools.js";
@@ -425,6 +426,7 @@ export function createMikrotikMcpServer(manager: RouterManager, lifecycle: ToolL
   registerDiagnosticTools(server, manager);
   registerPkiAaaTelemetryTools(server, manager);
   registerL2Ipv6SnifferTools(server, manager);
+  registerIdsRemediationTools(server, manager);
 
   registerMikrotikResources(server, manager);
   registerMikrotikPrompts(server);

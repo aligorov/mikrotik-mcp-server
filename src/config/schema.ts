@@ -78,6 +78,7 @@ export interface GatewayRuntimeConfig {
   httpPath: string;
   bearerTokens: string[];
   readOnlyTokens?: string[];
+  ingestTokens?: string[];
   readOnlyMode?: boolean;
   denyPowerActions?: boolean;
   allowInsecureNoAuth: boolean;
@@ -86,6 +87,7 @@ export interface GatewayRuntimeConfig {
   configPath?: string;
   persistPath?: string;
   dbPath?: string;
+  incidentsDbPath?: string;
   defaultRouter?: string;
   auditLogPath?: string;
   routerAuditLog?: boolean;
@@ -98,6 +100,7 @@ export interface GatewayRuntimeConfig {
   dashboardEnabled?: boolean;
   dashboardAllowedIps?: string[];
   allowedClientIps?: string[];
+  ingestAllowedIps?: string[];
   trustedProxies?: string[];
   sessionMode?: "stateful" | "stateless";
   jsonResponse?: boolean;

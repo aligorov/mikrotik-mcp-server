@@ -479,7 +479,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
       });
       assert.equal(response.status, 404, method);
       assert.equal((await response.json() as { error: { message: string } }).error.message, "Session not found");
-      assert.equal((await client.listTools()).tools.length, 55);
+      assert.equal((await client.listTools()).tools.length, 56);
     }
     const deleted = await fetch(url, {
       method: "DELETE", headers: { Authorization: "Bearer owner-token", "Mcp-Session-Id": transport.sessionId! },
@@ -813,7 +813,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
 
     // 1. Discover tools, resources, prompts
     const toolsList = await client.listTools();
-    assert.equal(toolsList.tools.length, 55);
+    assert.equal(toolsList.tools.length, 56);
     const toolNames = new Set(toolsList.tools.map((t) => t.name));
     assert.ok(toolNames.has("mikrotik_router_snapshot"));
     assert.ok(toolNames.has("mikrotik_compare_routers"));
@@ -828,6 +828,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
     assert.ok(toolNames.has("mikrotik_diagnose_bridge_vlan"));
     assert.ok(toolNames.has("mikrotik_packet_capture"));
     assert.ok(toolNames.has("mikrotik_manage_telemetry_export"));
+    assert.ok(toolNames.has("mikrotik_ids_remediate"));
     assert.ok(toolNames.has("mikrotik_manage_ipv6_nd_dhcp"));
     assert.ok(toolNames.has("mikrotik_discover_routers"));
     assert.ok(toolNames.has("mikrotik_config_snapshots"));
@@ -1158,7 +1159,7 @@ describe("MCP Gateway Streamable HTTP & stdio End-to-End Tests", () => {
     cleanups.push(() => client.close());
 
     const tools = await client.listTools();
-    assert.equal(tools.tools.length, 55);
+    assert.equal(tools.tools.length, 56);
 
     const routersRes = await client.callTool({
       name: "mikrotik_list_routers",

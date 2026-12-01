@@ -55,6 +55,10 @@ export function registerMonitoringTools(
         ])
         .optional()
         .describe("Filter incidents by category"),
+      source: z
+        .enum(["watcher", "suricata", "crowdsec"])
+        .optional()
+        .describe("Filter incidents by origin ('watcher', 'suricata', or 'crowdsec')"),
       incident_status: z
         .enum(["open", "acknowledged", "resolved", "all"])
         .default("open")
@@ -122,6 +126,7 @@ Supports immediate on-demand sweeps ('check_now'), incident lifecycle ('list', '
               router: routerFilter,
               severity: args.severity,
               category: args.category,
+              source: args.source,
               status: args.incident_status,
             });
             return buildPaginatedResult({

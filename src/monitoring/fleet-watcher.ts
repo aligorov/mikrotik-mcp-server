@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import axios from "axios";
 import type { RouterManager } from "../clients/router-manager.js";
+import type { IncidentsDatabase } from "../storage/incidents-db.js";
 
 export type IncidentSeverity = "critical" | "warning" | "info";
 export type IncidentCategory =
@@ -12,6 +13,15 @@ export type IncidentCategory =
   | "resources"
   | "security";
 export type IncidentStatus = "open" | "acknowledged" | "resolved";
+export type IncidentSource = "watcher" | "suricata" | "crowdsec";
+export type RemediationState =
+  | "none"
+  | "suggested"
+  | "quarantined"
+  | "expired"
+  | "resolved"
+  | "rejected";
+export type IncidentDirection = "inbound" | "outbound" | "lateral" | "unknown";
 
 export interface IncidentCard {
   id: string;
@@ -22,6 +32,19 @@ export interface IncidentCard {
   router: string;
   severity: IncidentSeverity;
   category: IncidentCategory;
+  source?: IncidentSource;
+  sensorId?: string;
+  sid?: number;
+  flowId?: string;
+  srcIp?: string;
+  dstIp?: string;
+  dstPort?: number;
+  proto?: string;
+  ja4?: string;
+  direction?: IncidentDirection;
+  remediationState?: RemediationState;
+  banList?: string;
+  banExpiresAt?: string;
   title: string;
   details: string;
   status: IncidentStatus;
@@ -35,6 +58,8 @@ export interface FleetWatcherConfig {
   webhookSecret?: string;
   allowPrivateWebhooks?: boolean;
   cooldownMs?: number;
+  incidentsDb?: IncidentsDatabase;
+  maxIncidents?: number;
 }
 
 export type VrrpRole = "MASTER" | "BACKUP" | "FAILURE" | "INVALID" | "UNKNOWN";
@@ -151,12 +176,15 @@ export class FleetWatcher {
   private webhookSecret?: string;
   private readonly allowPrivateWebhooks?: boolean;
   private readonly cooldownMs: number;
+  private readonly incidentsDb?: IncidentsDatabase;
+  private readonly maxIncidents: number;
   private timer: NodeJS.Timeout | null = null;
   private sweepInFlight: Promise<SweepSummary> | null = null;
 
   private readonly incidents: IncidentCard[] = [];
   private readonly prevStates = new Map<string, RouterObservedState>();
   private readonly webhookSentAt = new Map<string, number>();
+  private readonly dirtyIncidentIds = new Set<string>();
 
   private lastSweepAt?: string;
   private totalSweeps = 0;
@@ -166,6 +194,11 @@ export class FleetWatcher {
     this.manager = manager;
     this.intervalSec = Math.max(15, config?.intervalSec ?? 60);
     this.allowPrivateWebhooks = config?.allowPrivateWebhooks;
+    this.incidentsDb = config?.incidentsDb;
+    this.maxIncidents = Math.max(
+      50,
+      config?.maxIncidents ?? (this.incidentsDb ? 5000 : MAX_INCIDENTS)
+    );
     const allowPriv =
       this.allowPrivateWebhooks ??
       manager.db?.getPersistedSettings()?.allowPrivateWebhooks;
@@ -174,6 +207,10 @@ export class FleetWatcher {
       : undefined;
     this.webhookSecret = config?.webhookSecret;
     this.cooldownMs = config?.cooldownMs ?? DEFAULT_COOLDOWN_MS;
+    if (this.incidentsDb) {
+      const persisted = this.incidentsDb.loadAll();
+      this.incidents.push(...persisted.slice(0, this.maxIncidents));
+    }
     if (config?.enabled) {
       this.start();
     }
@@ -194,6 +231,28 @@ export class FleetWatcher {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this.flushPersistedIncidents();
+  }
+
+  flushPersistedIncidents(): void {
+    if (!this.incidentsDb || this.dirtyIncidentIds.size === 0) return;
+    for (const id of this.dirtyIncidentIds) {
+      const card = this.incidents.find((i) => i.id === id);
+      if (card) {
+        this.incidentsDb.upsert(card);
+      }
+    }
+    this.dirtyIncidentIds.clear();
+  }
+
+  private persistCard(card: IncidentCard, defer = false): void {
+    if (!this.incidentsDb) return;
+    if (defer) {
+      this.dirtyIncidentIds.add(card.id);
+      return;
+    }
+    this.dirtyIncidentIds.delete(card.id);
+    this.incidentsDb.upsert(card);
   }
 
   configure(opts: {
@@ -255,6 +314,7 @@ export class FleetWatcher {
     router?: string;
     severity?: IncidentSeverity;
     category?: IncidentCategory;
+    source?: IncidentSource;
     status?: IncidentStatus | "all";
   }): IncidentCard[] {
     let list = [...this.incidents];
@@ -267,10 +327,17 @@ export class FleetWatcher {
     if (filter?.category) {
       list = list.filter((i) => i.category === filter.category);
     }
+    if (filter?.source) {
+      list = list.filter((i) => (i.source ?? "watcher") === filter.source);
+    }
     if (filter?.status && filter.status !== "all") {
       list = list.filter((i) => i.status === filter.status);
     }
     return list.sort((a, b) => b.lastSeen.localeCompare(a.lastSeen));
+  }
+
+  getIncident(id: string): IncidentCard | undefined {
+    return this.incidents.find((i) => i.id === id);
   }
 
   updateIncidentStatus(id: string, status: "acknowledged" | "resolved"): IncidentCard {
@@ -281,7 +348,37 @@ export class FleetWatcher {
     found.status = status;
     if (status === "resolved") {
       found.resolvedAt = new Date().toISOString();
+      if (found.remediationState === "none" || found.remediationState === "suggested") {
+        found.remediationState = "resolved";
+      }
     }
+    this.persistCard(found);
+    return found;
+  }
+
+  updateIncidentRemediation(
+    id: string,
+    patch: {
+      remediationState: RemediationState;
+      banList?: string;
+      banExpiresAt?: string;
+      status?: IncidentStatus;
+    }
+  ): IncidentCard {
+    const found = this.incidents.find((i) => i.id === id);
+    if (!found) {
+      throw new Error(`Incident '${id}' not found.`);
+    }
+    found.remediationState = patch.remediationState;
+    if (patch.banList !== undefined) found.banList = patch.banList;
+    if (patch.banExpiresAt !== undefined) found.banExpiresAt = patch.banExpiresAt;
+    if (patch.status) {
+      found.status = patch.status;
+      if (patch.status === "resolved") {
+        found.resolvedAt = new Date().toISOString();
+      }
+    }
+    this.persistCard(found);
     return found;
   }
 
@@ -290,12 +387,15 @@ export class FleetWatcher {
     if (onlyResolved) {
       for (let i = this.incidents.length - 1; i >= 0; i--) {
         if (this.incidents[i].status === "resolved") {
+          this.dirtyIncidentIds.delete(this.incidents[i].id);
           this.incidents.splice(i, 1);
         }
       }
     } else {
       this.incidents.length = 0;
+      this.dirtyIncidentIds.clear();
     }
+    this.incidentsDb?.deleteCleared(onlyResolved);
     return before - this.incidents.length;
   }
 
@@ -306,6 +406,20 @@ export class FleetWatcher {
     category: IncidentCategory;
     title: string;
     details: string;
+    source?: IncidentSource;
+    sensorId?: string;
+    sid?: number;
+    flowId?: string;
+    srcIp?: string;
+    dstIp?: string;
+    dstPort?: number;
+    proto?: string;
+    ja4?: string;
+    direction?: IncidentDirection;
+    remediationState?: RemediationState;
+    banList?: string;
+    banExpiresAt?: string;
+    deferPersist?: boolean;
   }): { card: IncidentCard; isNew: boolean } {
     const now = new Date().toISOString();
     const existing = this.incidents.find(
@@ -316,6 +430,12 @@ export class FleetWatcher {
       existing.occurrences++;
       existing.details = input.details;
       existing.severity = input.severity;
+      if (input.flowId) existing.flowId = input.flowId;
+      if (input.ja4) existing.ja4 = input.ja4;
+      if (input.banList) existing.banList = input.banList;
+      if (input.banExpiresAt) existing.banExpiresAt = input.banExpiresAt;
+      if (input.remediationState) existing.remediationState = input.remediationState;
+      this.persistCard(existing, input.deferPersist);
       return { card: existing, isNew: false };
     }
 
@@ -327,15 +447,29 @@ export class FleetWatcher {
       router: input.router,
       severity: input.severity,
       category: input.category,
+      source: input.source ?? "watcher",
+      remediationState: input.remediationState ?? "none",
+      ...(input.sensorId ? { sensorId: input.sensorId } : {}),
+      ...(input.sid !== undefined ? { sid: input.sid } : {}),
+      ...(input.flowId ? { flowId: input.flowId } : {}),
+      ...(input.srcIp ? { srcIp: input.srcIp } : {}),
+      ...(input.dstIp ? { dstIp: input.dstIp } : {}),
+      ...(input.dstPort !== undefined ? { dstPort: input.dstPort } : {}),
+      ...(input.proto ? { proto: input.proto } : {}),
+      ...(input.ja4 ? { ja4: input.ja4 } : {}),
+      ...(input.direction ? { direction: input.direction } : {}),
+      ...(input.banList ? { banList: input.banList } : {}),
+      ...(input.banExpiresAt ? { banExpiresAt: input.banExpiresAt } : {}),
       title: input.title,
       details: input.details,
       status: "open",
       occurrences: 1,
     };
     this.incidents.unshift(card);
-    if (this.incidents.length > MAX_INCIDENTS) {
-      this.incidents.length = MAX_INCIDENTS;
+    if (this.incidents.length > this.maxIncidents) {
+      this.incidents.length = this.maxIncidents;
     }
+    this.persistCard(card, input.deferPersist);
     void this.dispatchWebhook(card);
     return { card, isNew: true };
   }
@@ -347,6 +481,7 @@ export class FleetWatcher {
     if (!existing) return false;
     existing.status = "resolved";
     existing.resolvedAt = new Date().toISOString();
+    this.persistCard(existing);
     return true;
   }
 

@@ -28,6 +28,8 @@ load_secret_file() {
 load_secret_file MCP_BEARER_TOKEN
 load_secret_file MCP_BEARER_TOKENS
 load_secret_file MCP_READONLY_TOKENS
+load_secret_file MCP_INGEST_TOKEN
+load_secret_file MCP_INGEST_TOKENS
 load_secret_file MIKROTIK_PASSWORD
 load_secret_file MIKROTIK_READ_PASSWORD
 load_secret_file MCP_ALERT_WEBHOOK_SECRET

@@ -141,6 +141,11 @@ export function loadGatewayRuntimeConfig(
   const readOnlyTokens = Array.from(
     new Set(parseListEnv(readSecretEnvOrFile("MCP_READONLY_TOKENS")))
   );
+  const singleIngestToken = readSecretEnvOrFile("MCP_INGEST_TOKEN")?.trim();
+  const multiIngestTokens = parseListEnv(readSecretEnvOrFile("MCP_INGEST_TOKENS"));
+  const ingestTokens = Array.from(
+    new Set([...(singleIngestToken ? [singleIngestToken] : []), ...multiIngestTokens])
+  );
   const readOnlyMode =
     argv.includes("--read-only") ||
     parseBooleanEnv(process.env.MCP_READONLY_MODE, false);
@@ -165,6 +170,9 @@ export function loadGatewayRuntimeConfig(
   const dbPath =
     getFlagValue("--db-path") ??
     (process.env.MCP_DB_PATH?.trim() || undefined);
+  const incidentsDbPath =
+    getFlagValue("--incidents-db") ??
+    (process.env.MCP_INCIDENTS_DB_PATH?.trim() || undefined);
 
   const defaultRouter = process.env.MIKROTIK_DEFAULT_ROUTER?.trim() || undefined;
   const auditLogPath =
@@ -203,6 +211,9 @@ export function loadGatewayRuntimeConfig(
   const allowedClientIps = parseListEnv(
     getFlagValue("--allowed-client-ips") ?? process.env.MCP_ALLOWED_CLIENT_IPS
   );
+  const ingestAllowedIps = parseListEnv(
+    getFlagValue("--ingest-allowed-ips") ?? process.env.MCP_INGEST_ALLOWED_IPS
+  );
   const trustedProxies = parseListEnv(
     getFlagValue("--trusted-proxies") ?? process.env.MCP_TRUSTED_PROXIES
   );
@@ -231,6 +242,7 @@ export function loadGatewayRuntimeConfig(
     httpPath,
     bearerTokens,
     readOnlyTokens,
+    ingestTokens,
     readOnlyMode,
     denyPowerActions,
     allowInsecureNoAuth,
@@ -239,6 +251,7 @@ export function loadGatewayRuntimeConfig(
     configPath,
     persistPath,
     dbPath,
+    incidentsDbPath,
     defaultRouter,
     auditLogPath,
     routerAuditLog,
@@ -251,6 +264,7 @@ export function loadGatewayRuntimeConfig(
     dashboardEnabled,
     dashboardAllowedIps,
     allowedClientIps,
+    ingestAllowedIps,
     trustedProxies,
     sessionMode,
     jsonResponse,

@@ -786,10 +786,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
   async function loadIncidents() {
     const data = await api("/api/dashboard/incidents");
-    $("incMeta").textContent = "Watcher: " + (data.status.running ? "running (" + data.status.interval_sec + "s)" : "idle (on-demand)") + " | Open: " + data.status.incidents.open;
+    $("incMeta").textContent = "Watcher: " + (data.status.running ? "running (" + data.status.interval_sec + "s)" : "idle (on-demand)") + " | Total: " + data.status.incidents.total + " | Open: " + data.status.incidents.open;
     $("incTable").querySelector("tbody").innerHTML = data.incidents.map((i) => {
       const sc = i.severity === "critical" ? "crit" : i.severity === "warning" ? "warn" : "ok";
-      return '<tr><td><span class="pill ' + sc + '">' + esc(i.severity) + '</span></td><td><span class="pill">' + esc(i.status) + '</span></td><td>' + esc(i.router) + '</td><td>' + esc(i.category) + '</td><td><strong>' + esc(i.title) + '</strong><br/><span class="meta">' + esc(i.details) + '</span></td><td class="meta">' + esc(i.lastSeen) + '</td></tr>';
+      const srcPill = i.source && i.source !== "watcher" ? ' <span class="pill warn">' + esc(i.source) + '</span>' : "";
+      const remPill = i.remediationState && i.remediationState !== "none" ? ' <span class="pill ok">' + esc(i.remediationState) + '</span>' : "";
+      return '<tr><td><span class="pill ' + sc + '">' + esc(i.severity) + '</span>' + srcPill + '</td><td><span class="pill">' + esc(i.status) + '</span>' + remPill + '</td><td>' + esc(i.router) + '</td><td>' + esc(i.category) + '</td><td><strong>' + esc(i.title) + '</strong><br/><span class="meta">' + esc(i.details) + '</span></td><td class="meta">' + esc(i.lastSeen) + '</td></tr>';
     }).join("") || '<tr><td colspan="6" class="meta">No incidents recorded.</td></tr>';
   }
 

@@ -133,6 +133,7 @@ Info:
   const registry = initialized.registry;
   const manager = new RouterManager(registry, {
     db: initialized.db,
+    incidentsDbPath: runtime.incidentsDbPath,
     auditLogPath: runtime.auditLogPath,
     routerAuditLog: Boolean(runtime.routerAuditLog),
     routerLogMarkers: Boolean(runtime.routerLogMarkers),
@@ -188,7 +189,8 @@ Info:
   const authActive =
     Boolean(manager.db?.hasAnyAccessPolicy()) ||
     runtime.bearerTokens.length > 0 ||
-    (runtime.readOnlyTokens ?? []).length > 0;
+    (runtime.readOnlyTokens ?? []).length > 0 ||
+    (runtime.ingestTokens ?? []).length > 0;
   console.error(
     `[mikrotik-mcp-gateway] Streamable HTTP gateway listening on http://${runtime.httpHost}:${actualPort}${runtime.httpPath} ` +
       `(auth=${authActive ? "bearer" : "DISABLED"}, routers=${registry.list().length})`

@@ -652,6 +652,7 @@ Args:
           allowedHosts: z.array(z.string().min(1)).optional(),
           allowedOrigins: z.array(z.string().min(1)).optional(),
           allowedClientIps: z.array(z.string().min(1)).optional(),
+          ingestAllowedIps: z.array(z.string().min(1)).optional(),
           dashboardAllowedIps: z.array(z.string().min(1)).optional(),
           trustedProxies: z.array(z.string().min(1)).optional(),
           watchEnabled: z.boolean().optional(),
@@ -671,9 +672,9 @@ Args:
         .describe("Access policy ID for token policy operations"),
       label: z.string().min(1).max(120).optional().describe("Human label for token policy"),
       role: z
-        .enum(["admin", "readonly"])
+        .enum(["admin", "readonly", "ingest"])
         .default("readonly")
-        .describe("Bearer token policy role ('admin' or 'readonly')"),
+        .describe("Bearer token policy role ('admin', 'readonly', or 'ingest' for /api/ingest/* only)"),
       token: z
         .string()
         .min(8)

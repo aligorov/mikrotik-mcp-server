@@ -531,6 +531,25 @@ export function classifyToolExecution(
     };
   }
 
+  if (toolName === "mikrotik_ids_remediate") {
+    const dryRun = Boolean(args.dry_run);
+    const action = String(args.action ?? "ban_external");
+    const target =
+      typeof args.target_ip === "string" && args.target_ip.trim()
+        ? args.target_ip.trim()
+        : action === "provision_rules"
+          ? String(args.family ?? "ip")
+          : undefined;
+    return {
+      routerId,
+      action: dryRun ? `ids:${action}:dry_run` : `ids:${action}`,
+      target,
+      mutating: !dryRun,
+      skipRouterProvisioning: dryRun,
+      skipRouterMarker: dryRun,
+    };
+  }
+
   if (toolName === "mikrotik_execute_script") {
     const mode = String(args.mode ?? "inline");
     return {

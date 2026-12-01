@@ -7,7 +7,9 @@ import { MikroTikError } from "./errors.js";
 import { McpAuditLogger, McpAuditLoggerConfig } from "../logging/mcp-audit.js";
 import { ConfigSnapshotStore } from "../snapshots/snapshot-store.js";
 import { FleetWatcher, FleetWatcherConfig } from "../monitoring/fleet-watcher.js";
+import { AlertIngestor, AlertIngestorOptions } from "../monitoring/alert-ingest.js";
 import type { GatewayDatabase } from "../storage/gateway-db.js";
+import { IncidentsDatabase, resolveIncidentsDbPath } from "../storage/incidents-db.js";
 
 /**
  * Fallback client-side sorter matching RouterOS 7.24+ `order-by` syntax
@@ -73,6 +75,9 @@ export interface RouterManagerOptions extends Partial<McpAuditLoggerConfig> {
   snapshotDir?: string;
   watcher?: Partial<FleetWatcherConfig>;
   db?: GatewayDatabase;
+  incidentsDbPath?: string;
+  incidentsDb?: IncidentsDatabase;
+  ingest?: AlertIngestorOptions;
 }
 
 export type RouterAccountRole = "read" | "write";
@@ -102,7 +107,9 @@ export class RouterManager {
   readonly auditLogger: McpAuditLogger;
   readonly snapshotStore: ConfigSnapshotStore;
   readonly fleetWatcher: FleetWatcher;
+  readonly alertIngestor: AlertIngestor;
   readonly db?: GatewayDatabase;
+  readonly incidentsDb?: IncidentsDatabase;
   private readonly restClients = new Map<string, RouterOsRestClient>();
   private readonly binaryClients = new Map<string, RouterOsBinaryClient>();
   private readonly mutationLocks = new Map<string, Promise<void>>();
@@ -116,6 +123,14 @@ export class RouterManager {
     if (this.db) {
       this.registry.attachDatabase(this.db);
     }
+    this.incidentsDb =
+      options?.incidentsDb ??
+      options?.watcher?.incidentsDb ??
+      (this.db
+        ? new IncidentsDatabase(
+            resolveIncidentsDbPath(this.db.dbPath, options?.incidentsDbPath)
+          )
+        : undefined);
     this.auditLogger = new McpAuditLogger({
       auditLogPath: options?.auditLogPath,
       routerAuditLog: options?.routerAuditLog ?? false,
@@ -127,7 +142,11 @@ export class RouterManager {
         ? path.join(path.dirname(options.auditLogPath), "snapshots")
         : undefined);
     this.snapshotStore = new ConfigSnapshotStore(defaultSnapshotDir);
-    this.fleetWatcher = new FleetWatcher(this, options?.watcher);
+    this.fleetWatcher = new FleetWatcher(this, {
+      ...options?.watcher,
+      ...(this.incidentsDb ? { incidentsDb: this.incidentsDb } : {}),
+    });
+    this.alertIngestor = new AlertIngestor(this.fleetWatcher, this.registry, options?.ingest);
   }
 
   /**
@@ -497,6 +516,7 @@ export class RouterManager {
   }
 
   async closeAll(): Promise<void> {
+    this.alertIngestor.close();
     this.fleetWatcher.stop();
     const closings = Array.from(this.binaryClients.values()).map((c) =>
       c.close()
@@ -507,6 +527,7 @@ export class RouterManager {
       rest.close();
     }
     this.restClients.clear();
+    this.incidentsDb?.close();
     this.db?.close();
   }
 }
