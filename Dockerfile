@@ -25,7 +25,7 @@ RUN PKG_VERSION="$(node -p "require('./package.json').version")" && \
 
 FROM alpine:3.24
 
-ARG APP_VERSION=2.3.0
+ARG APP_VERSION=2.3.1
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 

@@ -23,6 +23,7 @@ interface IdsMockRouterState {
   rawRules: Array<Record<string, unknown>>;
   filterRules: Array<Record<string, unknown>>;
   l3hw?: boolean;
+  failAddressList?: boolean;
   nextId: number;
 }
 
@@ -55,7 +56,29 @@ async function createIdsMockRouter(state: IdsMockRouterState): Promise<{
       }
 
       if (menu === "ip/firewall/address-list" && req.method === "GET") {
+        if (state.failAddressList) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ message: "Simulated address-list timeout/error" }));
+          return;
+        }
         res.end(JSON.stringify(state.addressLists));
+        return;
+      }
+      if (menu === "ip/firewall/address-list/print" && req.method === "POST") {
+        if (state.failAddressList) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ message: "Simulated address-list print error" }));
+          return;
+        }
+        const q = Array.isArray(body?.[".query"]) ? (body[".query"] as string[]) : [];
+        const wantedLists = new Set(
+          q.filter((t) => t.startsWith("list=")).map((t) => t.slice("list=".length))
+        );
+        const filtered =
+          wantedLists.size > 0
+            ? state.addressLists.filter((e) => wantedLists.has(String(e.list ?? "")))
+            : state.addressLists;
+        res.end(JSON.stringify(filtered));
         return;
       }
       if (menu === "ip/firewall/address-list" && req.method === "PUT") {
@@ -85,6 +108,20 @@ async function createIdsMockRouter(state: IdsMockRouterState): Promise<{
       }
 
       if (menu === "ipv6/firewall/address-list" && req.method === "GET") {
+        if (state.failAddressList) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ message: "Simulated IPv6 address-list error" }));
+          return;
+        }
+        res.end(JSON.stringify([]));
+        return;
+      }
+      if (menu === "ipv6/firewall/address-list/print" && req.method === "POST") {
+        if (state.failAddressList) {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ message: "Simulated IPv6 address-list print error" }));
+          return;
+        }
         res.end(JSON.stringify([]));
         return;
       }
@@ -875,10 +912,36 @@ describe("Suricata/CrowdSec Integration, Isolated Incidents DB, Alert Ingest & G
     assert.equal(rejectedAttempts.length, 2);
     assert.ok(rejectedAttempts.every((a) => a.action === "rejected"));
     assert.equal(
-      state.ops.some((o) => o.method === "PUT" || o.method === "POST" || o.method === "PATCH"),
+      state.ops.some(
+        (o) =>
+          o.method === "PUT" ||
+          o.method === "PATCH" ||
+          (o.method === "POST" && !o.path.endsWith("/print"))
+      ),
       false
     );
     assert.equal(manager.fleetWatcher.getIncident(myIpId)?.remediationState, "rejected");
     assert.equal(manager.fleetWatcher.getIncident(lanId)?.remediationState, "rejected");
+
+    // 7. Fail-closed verification: when address-list query errors/times out, BOTH auto-ban and manual ban refuse to bypass guardrails
+    state.failAddressList = true;
+    state.ops.length = 0;
+    const failClosedRes = await postCrowdSec("198.51.100.78");
+    assert.equal(failClosedRes.status, 202);
+    const failClosedId = ((await failClosedRes.json()) as { incidentIds: string[] }).incidentIds[0];
+    const failClosedAttempts = await manager.idsAutoRemediator.flushPending();
+    assert.equal(failClosedAttempts.length, 1);
+    assert.equal(failClosedAttempts[0].action, "rejected");
+    assert.ok(failClosedAttempts[0].reason?.includes("fail-closed"));
+    assert.equal(manager.fleetWatcher.getIncident(failClosedId)?.remediationState, "rejected");
+    assert.equal(
+      state.ops.some(
+        (o) =>
+          o.method === "PUT" ||
+          o.method === "PATCH" ||
+          (o.method === "POST" && !o.path.endsWith("/print"))
+      ),
+      false
+    );
   });
 });

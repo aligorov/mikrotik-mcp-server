@@ -20,6 +20,7 @@ export interface RestPrintOptions {
   query?: string[];
   orderBy?: string;
   extraParams?: Record<string, unknown>;
+  timeoutMs?: number;
 }
 
 /**
@@ -301,9 +302,10 @@ export class RouterOsRestClient {
 
   async get<T = unknown>(
     path: string,
-    queryParams?: Record<string, string | number | boolean | undefined>
+    queryParams?: Record<string, string | number | boolean | undefined>,
+    timeoutMs?: number
   ): Promise<T> {
-    return this.request<T>({ method: "GET", path, queryParams });
+    return this.request<T>({ method: "GET", path, queryParams, timeoutMs });
   }
 
   async put<T = unknown>(path: string, body: Record<string, unknown>): Promise<T> {
@@ -357,7 +359,7 @@ export class RouterOsRestClient {
       body["order-by"] = opts.orderBy.trim();
     }
 
-    const result = await this.post<unknown>(`${cleanMenu}/print`, body);
+    const result = await this.post<unknown>(`${cleanMenu}/print`, body, opts.timeoutMs);
     if (Array.isArray(result)) {
       return result as Record<string, unknown>[];
     }

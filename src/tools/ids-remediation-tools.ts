@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RequestedProtocol, RouterManager } from "../clients/router-manager.js";
+import { MikroTikError } from "../clients/errors.js";
 import { parseRouterOsDurationSec } from "../monitoring/fleet-watcher.js";
 import { matchCidr, parseIp } from "../server/ip-filter.js";
 import {
@@ -130,6 +131,81 @@ function isHostOnlyCidrRule(rule: string): boolean {
   return parsed.version === 4 ? bits === 32 : bits === 128;
 }
 
+function isMenuUnsupportedError(err: unknown): boolean {
+  if (err instanceof MikroTikError) {
+    if (err.statusCode === 404) return true;
+    const msg = err.message.toLowerCase();
+    return (
+      msg.includes("no such command") ||
+      msg.includes("unknown command") ||
+      msg.includes("menu path or item .id does not exist")
+    );
+  }
+  return false;
+}
+
+async function queryStrict(
+  manager: RouterManager,
+  routerId: string,
+  menuPath: string,
+  proplist: string[] | undefined,
+  protocol: "rest" | "api",
+  opts?: { restQuery?: string[]; apiQueries?: string[]; timeoutMs?: number }
+): Promise<Record<string, unknown>[]> {
+  const res = await manager.queryMenu({
+    routerId,
+    menuPath,
+    proplist,
+    restQuery: opts?.restQuery,
+    apiQueries: opts?.apiQueries,
+    timeoutMs: opts?.timeoutMs,
+    protocol,
+    readOnly: true,
+  });
+  return res.items;
+}
+
+async function queryOptionalMenu(
+  manager: RouterManager,
+  routerId: string,
+  menuPath: string,
+  proplist: string[] | undefined,
+  protocol: "rest" | "api",
+  timeoutMs?: number
+): Promise<Record<string, unknown>[]> {
+  try {
+    return await queryStrict(manager, routerId, menuPath, proplist, protocol, { timeoutMs });
+  } catch (err) {
+    if (isMenuUnsupportedError(err)) {
+      return [];
+    }
+    throw err;
+  }
+}
+
+async function queryAddressListTargeted(
+  manager: RouterManager,
+  routerId: string,
+  family: "ip" | "ipv6",
+  listNames: string[],
+  proplist: string[],
+  protocol: "rest" | "api"
+): Promise<Record<string, unknown>[]> {
+  const restQuery = [
+    ...listNames.map((n) => `list=${n}`),
+    ...Array(Math.max(0, listNames.length - 1)).fill("#|"),
+  ];
+  const apiQueries = [
+    ...listNames.map((n) => `?list=${n}`),
+    ...Array(Math.max(0, listNames.length - 1)).fill("?#|"),
+  ];
+  return queryStrict(manager, routerId, `${family}/firewall/address-list`, proplist, protocol, {
+    restQuery,
+    apiQueries,
+    timeoutMs: 60_000,
+  });
+}
+
 async function querySafe(
   manager: RouterManager,
   routerId: string,
@@ -253,74 +329,77 @@ export async function evaluateIdsGuardrails(
   const family: "ip" | "ipv6" = parsed.version === 4 ? "ip" : "ipv6";
   const targetIp = normalized.ip;
 
-  const [
-    addrLists,
-    routerAddrs,
-    ifListMembers,
-    wgPeers,
-    bgpSessions,
-    ospfNeighbors,
-    dnsSingleton,
-    dnsForwarders,
-    switches,
-  ] = await Promise.all([
-    querySafe(
+  const checkLabels = [
+    `${family}/firewall/address-list (My_IP, BF_Allowlist)`,
+    `${family}/address`,
+    "interface/list/member",
+    "interface/wireguard/peers",
+    "routing/bgp/session",
+    "routing/ospf/neighbor",
+    "ip/dns",
+    "ip/dns/forwarders",
+    "interface/ethernet/switch",
+  ] as const;
+
+  const settled = await Promise.allSettled([
+    queryAddressListTargeted(
       manager,
       opts.routerId,
-      `${family}/firewall/address-list`,
+      family,
+      ["My_IP", "BF_Allowlist"],
       [".id", "list", "address", "disabled", "dynamic"],
       opts.protocol
     ),
-    querySafe(
+    queryStrict(
       manager,
       opts.routerId,
       `${family}/address`,
       ["address", "network", "interface", "disabled"],
       opts.protocol
     ),
-    querySafe(
+    queryStrict(
       manager,
       opts.routerId,
       "interface/list/member",
       ["list", "interface", "disabled"],
       opts.protocol
     ),
-    querySafe(
+    queryOptionalMenu(
       manager,
       opts.routerId,
       "interface/wireguard/peers",
       ["name", "endpoint-address", "disabled"],
       opts.protocol
     ),
-    querySafe(
+    queryOptionalMenu(
       manager,
       opts.routerId,
       "routing/bgp/session",
       ["name", "remote.address", "established"],
       opts.protocol
     ),
-    querySafe(
+    queryOptionalMenu(
       manager,
       opts.routerId,
       "routing/ospf/neighbor",
       ["address", "state"],
       opts.protocol
     ),
-    querySafe(
+    queryOptionalMenu(
       manager,
       opts.routerId,
       "ip/dns",
       ["servers", "dynamic-servers", "use-doh-server"],
       opts.protocol
     ),
-    querySafe(
+    queryOptionalMenu(
       manager,
       opts.routerId,
       "ip/dns/forwarders",
       ["name", "dns-servers", "doh-servers", "disabled"],
       opts.protocol
     ),
-    querySafe(
+    queryOptionalMenu(
       manager,
       opts.routerId,
       "interface/ethernet/switch",
@@ -331,6 +410,26 @@ export async function evaluateIdsGuardrails(
 
   const reasons: string[] = [];
   const warnings: string[] = [];
+
+  const unwrapRows = (idx: number): Record<string, unknown>[] => {
+    const r = settled[idx];
+    if (r.status === "fulfilled") return r.value;
+    const msg = r.reason instanceof Error ? r.reason.message : String(r.reason);
+    reasons.push(
+      `Topology guardrail fail-closed: failed to verify ${checkLabels[idx]} (${msg}); refusing automated remediation.`
+    );
+    return [];
+  };
+
+  const addrLists = unwrapRows(0);
+  const routerAddrs = unwrapRows(1);
+  const ifListMembers = unwrapRows(2);
+  const wgPeers = unwrapRows(3);
+  const bgpSessions = unwrapRows(4);
+  const ospfNeighbors = unwrapRows(5);
+  const dnsSingleton = unwrapRows(6);
+  const dnsForwarders = unwrapRows(7);
+  const switches = unwrapRows(8);
 
   if (isSpecialReservedIp(targetIp, parsed.version)) {
     reasons.push(`Target IP '${targetIp}' is a loopback, link-local, unspecified, or multicast address.`);
@@ -780,17 +879,18 @@ Actions:
           }
           const parsed = parseIp(normalized.ip)!;
           const family: "ip" | "ipv6" = parsed.version === 4 ? "ip" : "ipv6";
-          const addrLists = await querySafe(
-            manager,
-            profile.id,
-            `${family}/firewall/address-list`,
-            [".id", "list", "address"],
-            proto
-          );
           const targetLists =
             args.action === "release_quarantine"
               ? new Set<string>([SURICATA_QUARANTINE_LIST])
               : new Set<string>(MANAGED_LISTS);
+          const addrLists = await queryAddressListTargeted(
+            manager,
+            profile.id,
+            family,
+            Array.from(targetLists),
+            [".id", "list", "address"],
+            proto
+          );
           const matched = addrLists.filter(
             (e) =>
               targetLists.has(String(e.list ?? "")) &&
@@ -947,10 +1047,11 @@ Actions:
 
         // Strict execution order:
         // 1) Upsert RAM dynamic address-list entry with timeout
-        const existingLists = await querySafe(
+        const existingLists = await queryAddressListTargeted(
           manager,
           profile.id,
-          `${evalResult.family}/firewall/address-list`,
+          evalResult.family,
+          [targetList],
           [".id", "list", "address"],
           proto
         );

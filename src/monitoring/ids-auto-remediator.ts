@@ -239,7 +239,7 @@ export class IdsAutoRemediator {
             durationMs: Date.now() - startedAt,
             args: {
               incidentId,
-              source: alert.source,
+              alertSource: alert.source,
               sid: alert.sid,
               scenario: alert.scenario,
               reasons: evalRes.reasons,
@@ -267,8 +267,10 @@ export class IdsAutoRemediator {
           routerId,
           menuPath: addrMenu,
           proplist: [".id", "list", "address"],
-          filterParams: { list: listName },
+          restQuery: [`list=${listName}`],
+          apiQueries: [`?list=${listName}`],
           protocol: proto,
+          timeoutMs: 60_000,
         });
         const existing = existingList.items.find(
           (row) => normalizeListAddressHost(row.address) === evalRes.targetIp
@@ -383,7 +385,7 @@ export class IdsAutoRemediator {
           durationMs: Date.now() - startedAt,
           args: {
             incidentId,
-            source: alert.source,
+            alertSource: alert.source,
             sid: alert.sid,
             scenario: alert.scenario,
             family,
@@ -413,7 +415,7 @@ export class IdsAutoRemediator {
         mutating: true,
         status: "error",
         durationMs: Date.now() - startedAt,
-        args: { incidentId, source: alert.source },
+        args: { incidentId, alertSource: alert.source },
         error: errorText,
       });
       return {

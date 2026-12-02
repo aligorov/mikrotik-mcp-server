@@ -68,6 +68,8 @@ export interface QueryMenuOptions {
   /** Extra print args like { stats: "" } or { detail: "" } */
   extraPrintArgs?: Record<string, unknown>;
   protocol?: RequestedProtocol;
+  /** Optional per-query timeout override in milliseconds */
+  timeoutMs?: number;
   /** Route query via profile.readUsername when configured (default: true). */
   readOnly?: boolean;
 }
@@ -358,6 +360,7 @@ export class RouterManager {
           query: mergedQuery.length > 0 ? mergedQuery : undefined,
           orderBy: opts.orderBy,
           extraParams: opts.extraPrintArgs,
+          timeoutMs: opts.timeoutMs,
         });
         return { routerId: profile.id, protocol: "rest", items };
       }
@@ -371,7 +374,7 @@ export class RouterManager {
           : opts.proplist;
       }
 
-      const raw = await client.get<unknown>(cleanMenu, queryParams);
+      const raw = await client.get<unknown>(cleanMenu, queryParams, opts.timeoutMs);
       const items = Array.isArray(raw)
         ? (raw as Record<string, unknown>[])
         : raw && typeof raw === "object"
@@ -411,6 +414,7 @@ export class RouterManager {
         queries: queries.length > 0 ? queries : undefined,
         proplist: opts.proplist,
         orderBy: opts.orderBy,
+        timeoutMs: opts.timeoutMs,
       });
       items = result.items;
     } catch (err) {
@@ -426,6 +430,7 @@ export class RouterManager {
           params: Object.keys(extraParams).length > 0 ? extraParams : undefined,
           queries: queries.length > 0 ? queries : undefined,
           proplist: opts.proplist,
+          timeoutMs: opts.timeoutMs,
         });
         items = sortItemsByOrderBy(result.items, opts.orderBy);
       } else {

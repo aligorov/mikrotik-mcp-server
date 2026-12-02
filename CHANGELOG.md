@@ -2,6 +2,12 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [2.3.1] - 2026-12-02
+
+### Fixed (Security & Large Address-List Resilience)
+- **Strict Fail-Closed `evaluateIdsGuardrails` (`src/tools/ids-remediation-tools.ts`)**: Replaced silent `catch -> []` error swallowing on security-critical topology/allowlist lookups (`My_IP`, `BF_Allowlist`, `/ip/address`, `/interface/list/member`) and network/timeout errors on optional topology menus with explicit fail-closed rejections so large router timeouts can never bypass `My_IP` / `BF_Allowlist` protection.
+- **Targeted `.query` Address-List Lookups + 60s Query Timeout (`ids-remediation-tools.ts`, `ids-auto-remediator.ts`, `router-manager.ts`, `rest-client.ts`)**: Switched all IDS `address-list` queries (`My_IP`/`BF_Allowlist`, `unban`, upsert) to server-side `.query` filtering with `timeoutMs: 60000`, avoiding 29k+ entry full-table scans on large CAPI/blocklist routers.
+
 ## [2.3.0] - 2026-12-02
 
 ### Added (Guarded Autonomous IDS Auto-Ban & TLS/IPv6 Hardening Support)
