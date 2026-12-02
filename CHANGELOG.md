@@ -2,6 +2,12 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [2.3.0] - 2026-12-02
+
+### Added (Guarded Autonomous IDS Auto-Ban & TLS/IPv6 Hardening Support)
+- **Guarded Autonomous IDS Auto-Remediator (`src/monitoring/ids-auto-remediator.ts`)**: Added non-blocking asynchronous auto-remediation for confirmed NSM/CrowdSec alerts (`idsAutoBanEnabled`, `idsAutoBanRouter`, `idsAutoBanTimeout`, `idsAutoBanCrowdSecOnly`, `idsAutoBanMinSeverity`), backed by both `MCP_IDS_AUTO_BAN_*` env vars and live SQLite `gateway.db` `update_settings` toggles.
+- **Fail-Closed Safety Guarantees**: Every auto-ban runs `evaluateIdsGuardrails` (protecting `My_IP`, `BF_Allowlist`, internal/LAN subnets, WireGuard/BGP/OSPF peers, DNS resolvers, and blocking unverified stateless UDP), installs RAM-only TTL'd `Suricata_Drop` rules (`ip`/`ipv6`) **before** terminating matching active/FastTrack conntrack flows, deduplicates per-target bursts with cooldown tracking, and logs outcomes into `McpAuditLogger` and `incidents.db`.
+
 ## [2.2.0] - 2026-12-02
 
 ### Added (Suricata / CrowdSec / EveBox IDS Integration — 56 Tools Total)

@@ -145,6 +145,13 @@ Info:
       webhookSecret: runtime.alertWebhookSecret,
       allowPrivateWebhooks: runtime.allowPrivateWebhooks,
     },
+    autoBan: {
+      enabled: runtime.idsAutoBanEnabled,
+      routerId: runtime.idsAutoBanRouter,
+      timeout: runtime.idsAutoBanTimeout,
+      crowdSecOnly: runtime.idsAutoBanCrowdSecOnly,
+      minSeverity: runtime.idsAutoBanMinSeverity,
+    },
   });
   console.error(
     `[mikrotik-mcp-gateway] SQLite single source of truth: ${initialized.db.dbPath} (${initialized.bootstrappedNow ? "migrated initial config" : "restored state from DB"})`

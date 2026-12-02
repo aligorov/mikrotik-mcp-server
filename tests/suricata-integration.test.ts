@@ -679,4 +679,206 @@ describe("Suricata/CrowdSec Integration, Isolated Incidents DB, Alert Ingest & G
     assert.notEqual(unbanRes.isError, true);
     assert.equal(manager.fleetWatcher.getIncident(card.id)?.status, "resolved");
   });
+
+  it("enforces guardrails, RAM TTL upsert, FastTrack kill ordering, and cooldown dedup in live guarded auto-ban", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-autoban-"));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const state: IdsMockRouterState = {
+      ops: [],
+      addressLists: [
+        { ".id": "*1", list: "My_IP", address: "198.51.100.88", disabled: "false", dynamic: "false" },
+        { ".id": "*2", list: "BF_Allowlist", address: "192.168.1.0/24", disabled: "false", dynamic: "false" },
+      ],
+      connections: [
+        {
+          ".id": "*C9",
+          "src-address": "198.51.100.77:51234",
+          "dst-address": "192.168.1.50:443",
+          fasttrack: "true",
+          "tcp-state": "established",
+        },
+      ],
+      rawRules: [],
+      filterRules: [],
+      nextId: 20,
+    };
+
+    const mock = await createIdsMockRouter(state);
+    cleanups.push(() => mock.close());
+
+    const profile = RouterProfileSchema.parse({
+      id: "core-mock",
+      host: "127.0.0.1",
+      username: "mcp",
+      password: "pw",
+      transportPreference: "rest",
+      rest: { protocol: "http", port: mock.port, tlsVerify: false },
+      api: { enabled: false },
+    });
+
+    const db = new GatewayDatabase(path.join(tmpDir, "gateway.db"));
+    const runtime: GatewayRuntimeConfig = {
+      transport: "http",
+      httpHost: "127.0.0.1",
+      httpPort: 0,
+      httpPath: "/mcp",
+      bearerTokens: ["admin-tok-01"],
+      ingestTokens: ["ingest-tok-01"],
+      allowInsecureNoAuth: false,
+      allowedHosts: [],
+      allowedOrigins: [],
+      dbPath: path.join(tmpDir, "gateway.db"),
+      dashboardEnabled: false,
+    };
+    db.bootstrapAndLoad({
+      runtime,
+      loadEnvAndFileRegistry: () => ({ profiles: [profile], defaultRouter: "core-mock" }),
+    });
+    const manager = new RouterManager(
+      new RouterRegistry([profile], "core-mock", undefined, {}, undefined, db),
+      { db, auditLogPath: path.join(tmpDir, "audit.jsonl") }
+    );
+    const gw = await startHttpGateway(runtime, manager);
+    cleanups.push(async () => {
+      await gw.close();
+      await manager.closeAll();
+    });
+
+    const addr = gw.server.address();
+    assert(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const postCrowdSec = (ip: string, flowId = "777888999") =>
+      fetch(`${baseUrl}/api/ingest/alerts`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer ingest-tok-01",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify([
+          {
+            scenario: "crowdsecurity/suricata-high-medium-severity",
+            message: `${ip} triggered confirmed alert`,
+            source: { ip },
+            decisions: [{ type: "ban", value: ip, duration: "4h" }],
+            events: [
+              {
+                meta: [
+                  { key: "suricata_alert_signature_id", value: "2049999" },
+                  { key: "suricata_rule_severity", value: "1" },
+                  { key: "flow_id", value: flowId },
+                  { key: "proto", value: "TCP" },
+                ],
+              },
+            ],
+          },
+        ]),
+      });
+
+    // 1. Disabled by default: zero auto-bans queued
+    const offRes = await postCrowdSec("198.51.100.77");
+    assert.equal(offRes.status, 202);
+    const offJson = (await offRes.json()) as { autoBanQueued: number };
+    assert.equal(offJson.autoBanQueued, 0);
+    assert.equal(state.addressLists.some((a) => a.list === "Suricata_Drop"), false);
+
+    // 2. Enable live via mikrotik_manage_gateway_policy update_settings
+    const client = new Client({ name: "test-autoban-admin", version: "1.0.0" });
+    const transport = new StreamableHTTPClientTransport(
+      new URL(`${baseUrl}/mcp`),
+      { requestInit: { headers: { Authorization: "Bearer admin-tok-01" } } }
+    );
+    await client.connect(transport);
+    cleanups.push(() => client.close());
+
+    const cfgRes = await client.callTool({
+      name: "mikrotik_manage_gateway_policy",
+      arguments: {
+        action: "update_settings",
+        settings: {
+          idsAutoBanEnabled: true,
+          idsAutoBanRouter: "core-mock",
+          idsAutoBanTimeout: "2h",
+          idsAutoBanCrowdSecOnly: true,
+          idsAutoBanMinSeverity: "critical",
+        },
+        response_format: "json",
+      },
+    });
+    assert.notEqual(cfgRes.isError, true);
+
+    // 3. Raw Suricata alert skipped when idsAutoBanCrowdSecOnly=true
+    const rawSuriRes = await fetch(`${baseUrl}/api/ingest/alerts`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer ingest-tok-01",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        event_type: "alert",
+        src_ip: "203.0.113.222",
+        dest_ip: "192.168.1.50",
+        dest_port: 443,
+        proto: "TCP",
+        alert: { signature_id: 2100499, signature: "Direct Suri Sev1", severity: 1 },
+      }),
+    });
+    assert.equal(rawSuriRes.status, 202);
+    assert.equal(((await rawSuriRes.json()) as { autoBanQueued: number }).autoBanQueued, 0);
+
+    // 4. CrowdSec confirmed external attacker triggers guardrail -> PUT Suricata_Drop -> kill *C9 -> incident quarantined
+    state.ops.length = 0;
+    const banRes = await postCrowdSec("198.51.100.77");
+    assert.equal(banRes.status, 202);
+    const banJson = (await banRes.json()) as { autoBanQueued: number; incidentIds: string[] };
+    assert.equal(banJson.autoBanQueued, 1);
+
+    const attempts = await manager.idsAutoRemediator.flushPending();
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].action, "banned");
+    assert.equal(attempts[0].connectionsKilled, 1);
+
+    const putIdx = state.ops.findIndex(
+      (o) => o.method === "PUT" && o.path === "ip/firewall/address-list"
+    );
+    const killIdx = state.ops.findIndex(
+      (o) => o.method === "POST" && o.path === "ip/firewall/connection/remove"
+    );
+    assert.ok(putIdx >= 0 && killIdx > putIdx);
+    const added = state.addressLists.find(
+      (a) => a.list === "Suricata_Drop" && a.address === "198.51.100.77"
+    );
+    assert.equal(added?.timeout, "2h");
+    assert.equal(state.connections.some((c) => c[".id"] === "*C9"), false);
+    const banCard = manager.fleetWatcher.getIncident(banJson.incidentIds[0]);
+    assert.equal(banCard?.remediationState, "quarantined");
+    assert.equal(banCard?.banList, "Suricata_Drop");
+
+    // 5. Repeat alert burst for same external attacker hits per-target cooldown without duplicate router writes
+    state.ops.length = 0;
+    const burstRes = await postCrowdSec("198.51.100.77");
+    assert.equal(burstRes.status, 202);
+    assert.equal(((await burstRes.json()) as { autoBanQueued: number }).autoBanQueued, 0);
+    assert.equal(state.ops.length, 0);
+
+    // 6. Spoofed CrowdSec alert targeting protected My_IP or internal LAN is REJECTED by guardrails with zero mutations
+    state.ops.length = 0;
+    const myIpRes = await postCrowdSec("198.51.100.88");
+    const lanRes = await postCrowdSec("192.168.1.50");
+    assert.equal(myIpRes.status, 202);
+    assert.equal(lanRes.status, 202);
+    const myIpId = ((await myIpRes.json()) as { incidentIds: string[] }).incidentIds[0];
+    const lanId = ((await lanRes.json()) as { incidentIds: string[] }).incidentIds[0];
+
+    const rejectedAttempts = await manager.idsAutoRemediator.flushPending();
+    assert.equal(rejectedAttempts.length, 2);
+    assert.ok(rejectedAttempts.every((a) => a.action === "rejected"));
+    assert.equal(
+      state.ops.some((o) => o.method === "PUT" || o.method === "POST" || o.method === "PATCH"),
+      false
+    );
+    assert.equal(manager.fleetWatcher.getIncident(myIpId)?.remediationState, "rejected");
+    assert.equal(manager.fleetWatcher.getIncident(lanId)?.remediationState, "rejected");
+  });
 });

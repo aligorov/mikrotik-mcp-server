@@ -38,6 +38,11 @@ export interface PersistedGatewaySettings {
   upgradeFeedUrl?: string;
   changelogCdnUrl?: string;
   timezone?: string;
+  idsAutoBanEnabled?: boolean;
+  idsAutoBanRouter?: string;
+  idsAutoBanTimeout?: string;
+  idsAutoBanCrowdSecOnly?: boolean;
+  idsAutoBanMinSeverity?: "critical" | "warning";
 }
 
 export type AccessPolicyRole = "admin" | "readonly" | "ingest";
@@ -97,6 +102,17 @@ function runtimeToPersistedSettings(runtime: GatewayRuntimeConfig): PersistedGat
     ...(runtime.upgradeFeedUrl ? { upgradeFeedUrl: runtime.upgradeFeedUrl } : {}),
     ...(runtime.changelogCdnUrl ? { changelogCdnUrl: runtime.changelogCdnUrl } : {}),
     ...(runtime.timezone ? { timezone: runtime.timezone } : {}),
+    ...(runtime.idsAutoBanEnabled !== undefined
+      ? { idsAutoBanEnabled: runtime.idsAutoBanEnabled }
+      : {}),
+    ...(runtime.idsAutoBanRouter ? { idsAutoBanRouter: runtime.idsAutoBanRouter } : {}),
+    ...(runtime.idsAutoBanTimeout ? { idsAutoBanTimeout: runtime.idsAutoBanTimeout } : {}),
+    ...(runtime.idsAutoBanCrowdSecOnly !== undefined
+      ? { idsAutoBanCrowdSecOnly: runtime.idsAutoBanCrowdSecOnly }
+      : {}),
+    ...(runtime.idsAutoBanMinSeverity
+      ? { idsAutoBanMinSeverity: runtime.idsAutoBanMinSeverity }
+      : {}),
   };
 }
 
@@ -638,6 +654,13 @@ export class GatewayDatabase {
       upgradeFeedUrl: dbSettings.upgradeFeedUrl ?? opts.runtime.upgradeFeedUrl,
       changelogCdnUrl: dbSettings.changelogCdnUrl ?? opts.runtime.changelogCdnUrl,
       timezone: dbSettings.timezone ?? opts.runtime.timezone,
+      idsAutoBanEnabled: dbSettings.idsAutoBanEnabled ?? opts.runtime.idsAutoBanEnabled,
+      idsAutoBanRouter: dbSettings.idsAutoBanRouter ?? opts.runtime.idsAutoBanRouter,
+      idsAutoBanTimeout: dbSettings.idsAutoBanTimeout ?? opts.runtime.idsAutoBanTimeout,
+      idsAutoBanCrowdSecOnly:
+        dbSettings.idsAutoBanCrowdSecOnly ?? opts.runtime.idsAutoBanCrowdSecOnly,
+      idsAutoBanMinSeverity:
+        dbSettings.idsAutoBanMinSeverity ?? opts.runtime.idsAutoBanMinSeverity,
       defaultRouter: dbDefault,
       dbPath: this.dbPath,
     };

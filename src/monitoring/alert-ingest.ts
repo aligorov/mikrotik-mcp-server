@@ -6,6 +6,7 @@ import type {
   IncidentSource,
 } from "./fleet-watcher.js";
 import type { RouterRegistry } from "../config/loader.js";
+import type { IdsAutoRemediator } from "./ids-auto-remediator.js";
 
 export interface NormalizedNsmAlert {
   source: Exclude<IncidentSource, "watcher">;
@@ -31,6 +32,7 @@ export interface IngestResultSummary {
   created: number;
   deduplicated: number;
   coalesced: number;
+  autoBanQueued: number;
   incidentIds: string[];
 }
 
@@ -48,6 +50,7 @@ export interface AlertIngestorOptions {
   dbFlushIntervalMs?: number;
   maxEventsPerRequest?: number;
   maxRequestsPerMinute?: number;
+  autoRemediator?: IdsAutoRemediator;
 }
 
 function asRecord(val: unknown): Record<string, unknown> | undefined {
@@ -359,6 +362,7 @@ export class AlertIngestor {
   private readonly dedupWindowMs: number;
   private readonly maxEventsPerRequest: number;
   private readonly maxRequestsPerMinute: number;
+  private readonly autoRemediator?: IdsAutoRemediator;
   private readonly requestTimestamps: number[] = [];
   private readonly burstSeenAt = new Map<string, number>();
   private readonly flushTimer: NodeJS.Timeout | null;
@@ -373,6 +377,7 @@ export class AlertIngestor {
     this.dedupWindowMs = Math.max(1000, opts?.dedupWindowMs ?? 60_000);
     this.maxEventsPerRequest = Math.max(1, opts?.maxEventsPerRequest ?? 200);
     this.maxRequestsPerMinute = Math.max(10, opts?.maxRequestsPerMinute ?? 3000);
+    this.autoRemediator = opts?.autoRemediator;
 
     const flushMs = Math.max(250, opts?.dbFlushIntervalMs ?? 1500);
     this.flushTimer = setInterval(() => {
@@ -426,6 +431,7 @@ export class AlertIngestor {
     let created = 0;
     let deduplicated = 0;
     let coalesced = 0;
+    let autoBanQueued = 0;
     const incidentIds = new Set<string>();
 
     for (const a of alerts) {
@@ -458,6 +464,9 @@ export class AlertIngestor {
         });
 
       incidentIds.add(card.id);
+      if (this.autoRemediator?.enqueue(a, card.id)) {
+        autoBanQueued++;
+      }
       if (isNew) {
         created++;
       } else {
@@ -475,6 +484,7 @@ export class AlertIngestor {
       created,
       deduplicated,
       coalesced,
+      autoBanQueued,
       incidentIds: Array.from(incidentIds),
     };
   }

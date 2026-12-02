@@ -108,6 +108,11 @@ export interface GatewayRuntimeConfig {
   upgradeFeedUrl?: string;
   changelogCdnUrl?: string;
   timezone?: string;
+  idsAutoBanEnabled?: boolean;
+  idsAutoBanRouter?: string;
+  idsAutoBanTimeout?: string;
+  idsAutoBanCrowdSecOnly?: boolean;
+  idsAutoBanMinSeverity?: "critical" | "warning";
 }
 
 export function resolveRestPort(rest: RestConfig): number {

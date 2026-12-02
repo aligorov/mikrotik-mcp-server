@@ -25,7 +25,7 @@ RUN PKG_VERSION="$(node -p "require('./package.json').version")" && \
 
 FROM alpine:3.24
 
-ARG APP_VERSION=2.2.0
+ARG APP_VERSION=2.3.0
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 
@@ -35,7 +35,7 @@ LABEL org.opencontainers.image.title="mikrotik-mcp-gateway" \
       org.opencontainers.image.revision="${VCS_REF}" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.description="Multi-Router MCP Gateway for MikroTik RouterOS 7.24+ (v2.2 Fleet, Security & IDS Edition)"
+      org.opencontainers.image.description="Multi-Router MCP Gateway for MikroTik RouterOS 7.24+ (v2.3 Fleet, Security & Auto-Ban IDS Edition)"
 
 WORKDIR /app
 ENV NODE_ENV=production \

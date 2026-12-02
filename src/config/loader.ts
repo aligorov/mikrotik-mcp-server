@@ -234,6 +234,21 @@ export function loadGatewayRuntimeConfig(
   const upgradeFeedUrl = process.env.MIKROTIK_UPGRADE_FEED_URL?.trim() || undefined;
   const changelogCdnUrl = process.env.MIKROTIK_CHANGELOG_CDN_URL?.trim() || undefined;
   const timezone = process.env.TZ?.trim() || undefined;
+  const idsAutoBanEnabled =
+    process.env.MCP_IDS_AUTO_BAN_ENABLED !== undefined &&
+    process.env.MCP_IDS_AUTO_BAN_ENABLED.trim() !== ""
+      ? parseBooleanEnv(process.env.MCP_IDS_AUTO_BAN_ENABLED, false)
+      : undefined;
+  const idsAutoBanRouter = process.env.MCP_IDS_AUTO_BAN_ROUTER?.trim() || undefined;
+  const idsAutoBanTimeout = process.env.MCP_IDS_AUTO_BAN_TIMEOUT?.trim() || undefined;
+  const idsAutoBanCrowdSecOnly =
+    process.env.MCP_IDS_AUTO_BAN_CROWDSEC_ONLY !== undefined &&
+    process.env.MCP_IDS_AUTO_BAN_CROWDSEC_ONLY.trim() !== ""
+      ? parseBooleanEnv(process.env.MCP_IDS_AUTO_BAN_CROWDSEC_ONLY, true)
+      : undefined;
+  const rawMinSev = process.env.MCP_IDS_AUTO_BAN_MIN_SEVERITY?.trim().toLowerCase();
+  const idsAutoBanMinSeverity =
+    rawMinSev === "critical" || rawMinSev === "warning" ? rawMinSev : undefined;
 
   return {
     transport,
@@ -272,6 +287,11 @@ export function loadGatewayRuntimeConfig(
     upgradeFeedUrl,
     changelogCdnUrl,
     timezone,
+    idsAutoBanEnabled,
+    idsAutoBanRouter,
+    idsAutoBanTimeout,
+    idsAutoBanCrowdSecOnly,
+    idsAutoBanMinSeverity,
   };
 }
 

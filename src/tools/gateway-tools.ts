@@ -660,6 +660,14 @@ Args:
           dashboardEnabled: z.boolean().optional(),
           routerAuditLog: z.boolean().optional(),
           routerLogMarkers: z.boolean().optional(),
+          idsAutoBanEnabled: z.boolean().optional(),
+          idsAutoBanRouter: z.string().min(1).max(64).optional(),
+          idsAutoBanTimeout: z
+            .string()
+            .regex(/^\d+[smhdw]$/i, "Timeout must be a RouterOS duration like '1h', '4h', '30m'")
+            .optional(),
+          idsAutoBanCrowdSecOnly: z.boolean().optional(),
+          idsAutoBanMinSeverity: z.enum(["critical", "warning"]).optional(),
         })
         .strict()
         .optional()

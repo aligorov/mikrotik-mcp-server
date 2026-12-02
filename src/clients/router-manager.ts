@@ -8,6 +8,7 @@ import { McpAuditLogger, McpAuditLoggerConfig } from "../logging/mcp-audit.js";
 import { ConfigSnapshotStore } from "../snapshots/snapshot-store.js";
 import { FleetWatcher, FleetWatcherConfig } from "../monitoring/fleet-watcher.js";
 import { AlertIngestor, AlertIngestorOptions } from "../monitoring/alert-ingest.js";
+import { IdsAutoBanDefaults, IdsAutoRemediator } from "../monitoring/ids-auto-remediator.js";
 import type { GatewayDatabase } from "../storage/gateway-db.js";
 import { IncidentsDatabase, resolveIncidentsDbPath } from "../storage/incidents-db.js";
 
@@ -78,6 +79,7 @@ export interface RouterManagerOptions extends Partial<McpAuditLoggerConfig> {
   incidentsDbPath?: string;
   incidentsDb?: IncidentsDatabase;
   ingest?: AlertIngestorOptions;
+  autoBan?: IdsAutoBanDefaults;
 }
 
 export type RouterAccountRole = "read" | "write";
@@ -107,6 +109,7 @@ export class RouterManager {
   readonly auditLogger: McpAuditLogger;
   readonly snapshotStore: ConfigSnapshotStore;
   readonly fleetWatcher: FleetWatcher;
+  readonly idsAutoRemediator: IdsAutoRemediator;
   readonly alertIngestor: AlertIngestor;
   readonly db?: GatewayDatabase;
   readonly incidentsDb?: IncidentsDatabase;
@@ -146,7 +149,11 @@ export class RouterManager {
       ...options?.watcher,
       ...(this.incidentsDb ? { incidentsDb: this.incidentsDb } : {}),
     });
-    this.alertIngestor = new AlertIngestor(this.fleetWatcher, this.registry, options?.ingest);
+    this.idsAutoRemediator = new IdsAutoRemediator(this, options?.autoBan);
+    this.alertIngestor = new AlertIngestor(this.fleetWatcher, this.registry, {
+      ...options?.ingest,
+      autoRemediator: this.idsAutoRemediator,
+    });
   }
 
   /**
@@ -517,6 +524,7 @@ export class RouterManager {
 
   async closeAll(): Promise<void> {
     this.alertIngestor.close();
+    await this.idsAutoRemediator.flushPending().catch(() => {});
     this.fleetWatcher.stop();
     const closings = Array.from(this.binaryClients.values()).map((c) =>
       c.close()
