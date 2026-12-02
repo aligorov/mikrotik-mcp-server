@@ -2,6 +2,14 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [2.2.0] - 2026-12-02
+
+### Added (Suricata / CrowdSec / EveBox IDS Integration — 56 Tools Total)
+- **Dedicated SQLite Incident Store (`src/storage/incidents-db.ts`)**: Added `IncidentsDatabase` and `resolveIncidentsDbPath` (`/app/data/incidents.db` by default) to store normalized external IDS alerts and remediation audit state independently from `gateway.db`.
+- **Authenticated Alert Ingest Endpoint (`POST /api/ingest/alerts`, `src/monitoring/alert-ingest.ts`)**: Added `AlertIngestor` and `normalizeAlertPayload` supporting Suricata EVE JSON, CrowdSec HTTP notifications, and generic alerts, protected by dedicated `'ingest'`-role Bearer tokens (blocked with HTTP `403` on `/mcp` and `/api/dashboard/*`) and `ingestAllowedIps` CIDR filtering (`MCP_INGEST_TOKENS` / `MCP_INGEST_ALLOWED_IPS`).
+- **Automated Safe-Mode RouterOS IDS Remediation (`mikrotik_ids_remediate`, `src/tools/ids-remediation-tools.ts`)**: Added the 56th MCP tool (`evaluateIdsGuardrails`, Safe Mode provisioning for `mcp-ids-raw` subchain and `Suricata_Quarantine` forward/raw blocklists with `My_IP` and `BF_Allowlist` protection).
+- **Dashboard & Fleet Watcher Integration**: Surfaced IDS incidents and ingest visibility in `/dashboard`, `/api/dashboard/incidents`, and `mikrotik_fleet_incidents`.
+
 ## [2.1.1] - 2026-12-01
 
 ### Fixed (Live RB5009 Container Runtime & Payload Bounding)
