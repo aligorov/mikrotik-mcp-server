@@ -111,6 +111,10 @@ pub struct RouterOsRestClient {
 
 impl RouterOsRestClient {
     pub fn new(profile: RouterProfile) -> AppResult<Self> {
+        Self::with_root_ca(profile, None)
+    }
+
+    pub(crate) fn with_root_ca(profile: RouterProfile, root_ca_pem: Option<&str>) -> AppResult<Self> {
         crate::ensure_rustls_crypto_provider();
         let rest = &profile.rest;
         let port = rest.resolved_port();
@@ -137,15 +141,19 @@ impl RouterOsRestClient {
         if rest.protocol == "https" {
             if !rest.tls_verify {
                 builder = builder.danger_accept_invalid_certs(true);
-            } else if let Some(ca_path) = &rest.ca_cert_path {
-                let pem = fs::read(ca_path).map_err(|_| {
+            } else if root_ca_pem.is_some() || rest.ca_cert_path.is_some() {
+                let pem = if let Some(ca_path) = &rest.ca_cert_path {
+                    fs::read(ca_path).map_err(|_| {
                     MikroTikError::new(
                         "Unable to read configured REST CA certificate.",
                         MikroTikProtocol::Rest,
                     )
                     .with_router(&profile.id)
                     .with_hint("Check rest.caCertPath points to a readable CA certificate file.")
-                })?;
+                    })?
+                } else {
+                    root_ca_pem.unwrap_or_default().as_bytes().to_vec()
+                };
                 let certs = Certificate::from_pem_bundle(&pem).map_err(|e| {
                     MikroTikError::new(
                         format!("Invalid REST CA certificate bundle: {e}"),

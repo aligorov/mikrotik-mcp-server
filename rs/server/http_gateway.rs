@@ -27,7 +27,7 @@ use std::convert::Infallible;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -179,8 +179,8 @@ struct ActiveSession {
     sse_senders: Vec<mpsc::UnboundedSender<Value>>,
 }
 
-pub struct GatewayHttpState {
-    pub manager: Arc<RouterManager>,
+#[derive(Debug, Clone)]
+pub struct RuntimeHttpSecurity {
     pub host_policy: HostValidationPolicy,
     pub allowed_origins: HashSet<String>,
     pub allowed_client_ips: Vec<String>,
@@ -188,15 +188,64 @@ pub struct GatewayHttpState {
     pub dashboard_allowed_ips: Vec<String>,
     pub trusted_proxies: Vec<String>,
     pub auth_required: bool,
+    pub global_read_only: bool,
+    pub global_deny_power: bool,
+}
+
+pub struct GatewayHttpState {
+    pub manager: Arc<RouterManager>,
+    pub base_http_host: String,
+    pub allow_insecure_no_auth: bool,
+    pub security: RwLock<RuntimeHttpSecurity>,
+    pub setup_lock: tokio::sync::Mutex<()>,
     pub admin_digests: Vec<[u8; 32]>,
     pub readonly_digests: Vec<[u8; 32]>,
     pub ingest_digests: Vec<[u8; 32]>,
-    pub global_read_only: bool,
-    pub global_deny_power: bool,
     pub stateless_mode: bool,
     pub enable_json_response: bool,
     sessions: Mutex<HashMap<String, ActiveSession>>,
     active_stateless: AtomicUsize,
+}
+
+impl GatewayHttpState {
+    pub fn reload_security_from_db(&self) -> AppResult<()> {
+        let Some(db) = &self.manager.db else {
+            return Ok(());
+        };
+        let Some(s) = db.get_persisted_settings() else {
+            return Ok(());
+        };
+        let mut rt = GatewayRuntimeConfig {
+            http_host: self.base_http_host.clone(),
+            allow_insecure_no_auth: s.allow_insecure_no_auth || self.allow_insecure_no_auth,
+            allowed_hosts: s.allowed_hosts,
+            ..Default::default()
+        };
+        if !self.admin_digests.is_empty() {
+            rt.bearer_tokens.push("__configured__".to_string());
+        }
+        let host_policy = build_host_validation_policy(&rt)?;
+        let allowed_origins: HashSet<String> = s
+            .allowed_origins
+            .iter()
+            .map(|o| o.trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty())
+            .collect();
+        let auth_required = !rt.allow_insecure_no_auth;
+        let mut guard = self.security.write().unwrap();
+        *guard = RuntimeHttpSecurity {
+            host_policy,
+            allowed_origins,
+            allowed_client_ips: s.allowed_client_ips,
+            ingest_allowed_ips: s.ingest_allowed_ips.unwrap_or_default(),
+            dashboard_allowed_ips: s.dashboard_allowed_ips,
+            trusted_proxies: s.trusted_proxies,
+            auth_required,
+            global_read_only: s.read_only_mode,
+            global_deny_power: s.deny_power_actions,
+        };
+        Ok(())
+    }
 }
 
 pub struct HttpGatewayHandle {
@@ -308,7 +357,8 @@ pub fn check_bearer_auth(
     allowed_scopes: &[&str],
     is_jsonrpc: bool,
 ) -> Result<AuthContext, Response> {
-    if !state.auth_required {
+    let auth_required = state.security.read().unwrap().auth_required;
+    if !auth_required {
         return Ok(AuthContext {
             client_id: "insecure-no-auth".to_string(),
             scopes: vec!["mikrotik:admin".to_string()],
@@ -461,9 +511,10 @@ async fn global_security_middleware(
         }
     };
 
-    let host_ok = state.host_policy.allow_any
-        || state.host_policy.exact_hosts.contains(&parsed_host)
-        || state
+    let sec = state.security.read().unwrap().clone();
+    let host_ok = sec.host_policy.allow_any
+        || sec.host_policy.exact_hosts.contains(&parsed_host)
+        || sec
             .host_policy
             .wildcard_suffixes
             .iter()
@@ -481,10 +532,10 @@ async fn global_security_middleware(
     }
 
     // 2. Origin header validation
-    if !state.allowed_origins.is_empty() {
+    if !sec.allowed_origins.is_empty() {
         if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
             let norm = origin.trim_end_matches('/');
-            if !state.allowed_origins.contains(norm) {
+            if !sec.allowed_origins.contains(norm) {
                 return (
                     StatusCode::FORBIDDEN,
                     Json(serde_json::json!({
@@ -500,14 +551,14 @@ async fn global_security_middleware(
 
     // 3. /healthz bypasses client IP allowlist (matching v2.3.1 route order)
     let path = req.uri().path().to_string();
-    if path != "/healthz" && !state.allowed_client_ips.is_empty() {
+    if path != "/healthz" && !sec.allowed_client_ips.is_empty() {
         let sock_ip = req
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ci| ci.0.ip());
         if let Some(resp) = check_ip_whitelist(
-            &state.allowed_client_ips,
-            &state.trusted_proxies,
+            &sec.allowed_client_ips,
+            &sec.trusted_proxies,
             sock_ip,
             req.method(),
             &path,
@@ -541,9 +592,13 @@ async fn post_ingest_alerts(
     Query(query): Query<HashMap<String, String>>,
     body_bytes: Bytes,
 ) -> Response {
+    let (ingest_ips, trusted_proxies) = {
+        let sec = state.security.read().unwrap();
+        (sec.ingest_allowed_ips.clone(), sec.trusted_proxies.clone())
+    };
     if let Some(resp) = check_ip_whitelist(
-        &state.ingest_allowed_ips,
-        &state.trusted_proxies,
+        &ingest_ips,
+        &trusted_proxies,
         Some(addr.ip()),
         &Method::POST,
         "/api/ingest/alerts",
@@ -617,7 +672,8 @@ fn generate_uuid_v4() -> String {
 }
 
 fn resolve_access_mode(state: &GatewayHttpState, auth: &AuthContext) -> String {
-    if state.global_read_only || state.manager.get_effective_access_mode("admin") == "readonly" {
+    let global_ro = state.security.read().unwrap().global_read_only;
+    if global_ro || state.manager.get_effective_access_mode("admin") == "readonly" {
         return "readonly".to_string();
     }
     if auth.scopes.iter().any(|s| s == "mikrotik:admin") {
@@ -685,9 +741,13 @@ async fn post_mcp(
     };
 
     let access_mode = resolve_access_mode(&state, &auth);
+    let (global_ro, global_dp) = {
+        let sec = state.security.read().unwrap();
+        (sec.global_read_only, sec.global_deny_power)
+    };
     let deny_power = state
         .manager
-        .get_effective_deny_power_actions(state.global_deny_power || auth.deny_power_actions);
+        .get_effective_deny_power_actions(global_dp || auth.deny_power_actions);
     let use_sse_reply = !state.enable_json_response && accepts_sse;
 
     if state.stateless_mode {
@@ -745,14 +805,14 @@ async fn post_mcp(
             )
                 .into_response();
         };
-        let eff_mode = if state.global_read_only {
+        let eff_mode = if global_ro {
             "readonly".to_string()
         } else {
             sess_mode
         };
         let eff_deny = state
             .manager
-            .get_effective_deny_power_actions(state.global_deny_power || sess_deny_power);
+            .get_effective_deny_power_actions(global_dp || sess_deny_power);
 
         return dispatch_mcp_response(
             Arc::clone(&state.manager),
@@ -1058,8 +1118,13 @@ pub async fn start_http_gateway(
         .db
         .as_ref()
         .is_some_and(|d| d.has_any_access_policy());
+    let db_setup_required = manager
+        .db
+        .as_ref()
+        .is_some_and(|d| d.is_setup_required(runtime.allow_insecure_no_auth));
 
     if !runtime.allow_insecure_no_auth
+        && !db_setup_required
         && !db_has_policies
         && runtime.bearer_tokens.is_empty()
         && runtime.read_only_tokens.is_empty()
@@ -1094,11 +1159,12 @@ pub async fn start_http_gateway(
         .map(|t| sha256_digest(t))
         .collect();
 
-    let auth_required = if db_bootstrapped {
-        db_has_policies
-    } else {
-        !admin_digests.is_empty() || !readonly_digests.is_empty() || !ingest_digests.is_empty()
-    };
+    let auth_required = !runtime.allow_insecure_no_auth
+        && (db_bootstrapped
+            || db_setup_required
+            || !admin_digests.is_empty()
+            || !readonly_digests.is_empty()
+            || !ingest_digests.is_empty());
 
     let stateless_mode = runtime.session_mode.as_deref() == Some("stateless")
         || std::env::var("MCP_SESSION_MODE")
@@ -1111,18 +1177,23 @@ pub async fn start_http_gateway(
 
     let state = Arc::new(GatewayHttpState {
         manager,
-        host_policy,
-        allowed_origins,
-        allowed_client_ips: runtime.allowed_client_ips.clone(),
-        ingest_allowed_ips: runtime.ingest_allowed_ips.clone(),
-        dashboard_allowed_ips: runtime.dashboard_allowed_ips.clone(),
-        trusted_proxies: runtime.trusted_proxies.clone(),
-        auth_required,
+        base_http_host: runtime.http_host.clone(),
+        allow_insecure_no_auth: runtime.allow_insecure_no_auth,
+        security: RwLock::new(RuntimeHttpSecurity {
+            host_policy,
+            allowed_origins,
+            allowed_client_ips: runtime.allowed_client_ips.clone(),
+            ingest_allowed_ips: runtime.ingest_allowed_ips.clone(),
+            dashboard_allowed_ips: runtime.dashboard_allowed_ips.clone(),
+            trusted_proxies: runtime.trusted_proxies.clone(),
+            auth_required,
+            global_read_only: runtime.read_only_mode,
+            global_deny_power: runtime.deny_power_actions,
+        }),
+        setup_lock: tokio::sync::Mutex::new(()),
         admin_digests,
         readonly_digests,
         ingest_digests,
-        global_read_only: runtime.read_only_mode,
-        global_deny_power: runtime.deny_power_actions,
         stateless_mode,
         enable_json_response,
         sessions: Mutex::new(HashMap::new()),
@@ -1160,6 +1231,14 @@ pub async fn start_http_gateway(
     let local_addr = listener
         .local_addr()
         .map_err(|e| AppError::msg(e.to_string()))?;
+
+    if let Some(db) = &state.manager.db {
+        if runtime.dashboard_enabled && db_setup_required {
+            db.publish_setup_code()?;
+        } else if !db_setup_required {
+            db.remove_setup_code_file();
+        }
+    }
 
     let health_state_file = std::env::var("MCP_HEALTH_STATE_FILE")
         .ok()

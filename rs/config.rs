@@ -1021,6 +1021,23 @@ fn load_profiles_from_env_hosts() -> AppResult<Vec<RouterProfile>> {
     Ok(profiles)
 }
 
+pub fn detect_linux_gateway_ip() -> Option<String> {
+    let raw = fs::read_to_string("/proc/net/route").ok()?;
+    for line in raw.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 3 && cols[1] == "00000000" && cols[2].len() == 8 && cols[2] != "00000000" {
+            if let Ok(val) = u32::from_str_radix(cols[2], 16) {
+                let octets = val.to_ne_bytes();
+                return Some(format!(
+                    "{}.{}.{}.{}",
+                    octets[0], octets[1], octets[2], octets[3]
+                ));
+            }
+        }
+    }
+    None
+}
+
 struct RegistryInner {
     profiles: Vec<RouterProfile>,
     default_router_id: Option<String>,
@@ -1064,6 +1081,18 @@ impl RouterRegistry {
 
     pub fn attach_database(&self, db: Arc<GatewayDatabase>) {
         self.inner.write().unwrap().db = Some(db);
+    }
+
+    pub(crate) fn reload_database_profiles(&self) -> AppResult<()> {
+        let mut guard = self.inner.write().unwrap();
+        let Some(db) = &guard.db else {
+            return Ok(());
+        };
+        let profiles = db.list_router_profiles()?;
+        let default_router_id = db.get_default_router_id();
+        guard.profiles = profiles;
+        guard.default_router_id = default_router_id;
+        Ok(())
     }
 
     pub fn from_environment(runtime: &GatewayRuntimeConfig) -> AppResult<Self> {
@@ -1222,15 +1251,15 @@ impl RouterRegistry {
     pub fn upsert(&self, profile: RouterProfile, make_default: bool) -> AppResult<RouterProfile> {
         profile.validate()?;
         let mut guard = self.inner.write().unwrap();
+        if let Some(db) = &guard.db {
+            db.upsert_router_profile(&profile)?;
+        }
         if let Some(existing) = guard.profiles.iter_mut().find(|p| p.id == profile.id) {
             *existing = profile.clone();
         } else {
             guard.profiles.push(profile.clone());
         }
         guard.runtime_modified_ids.insert(profile.id.clone());
-        if let Some(db) = &guard.db {
-            db.upsert_router_profile(&profile)?;
-        }
         if make_default || guard.profiles.len() == 1 {
             guard.default_router_id = Some(profile.id.clone());
             if let Some(db) = &guard.db {

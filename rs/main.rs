@@ -4,8 +4,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use mikrotik_mcp_gateway::clients::{RouterManager, RouterManagerOptions};
 use mikrotik_mcp_gateway::config::{
-    initialize_gateway_from_database, load_gateway_runtime_config, parse_boolean_env,
-    read_secret_env_or_file, split_env_host_entries, GatewayRuntimeConfig,
+    detect_linux_gateway_ip, initialize_gateway_from_database, load_gateway_runtime_config,
+    parse_boolean_env, read_secret_env_or_file, split_env_host_entries, GatewayRuntimeConfig,
 };
 use mikrotik_mcp_gateway::logging::McpAuditLoggerConfig;
 use mikrotik_mcp_gateway::monitoring::{
@@ -15,7 +15,6 @@ use mikrotik_mcp_gateway::server::http_gateway::start_http_gateway;
 use mikrotik_mcp_gateway::server::stdio_gateway::run_stdio_gateway;
 use mikrotik_mcp_gateway::server_version;
 use mikrotik_mcp_gateway::storage::GatewayDatabase;
-use rand::RngCore;
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::fs;
@@ -153,23 +152,6 @@ fn run_builtin_healthcheck() -> i32 {
     }
 }
 
-fn detect_linux_gateway_ip() -> Option<String> {
-    let raw = fs::read_to_string("/proc/net/route").ok()?;
-    for line in raw.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 3 && cols[1] == "00000000" && cols[2].len() == 8 && cols[2] != "00000000" {
-            if let Ok(val) = u32::from_str_radix(cols[2], 16) {
-                let octets = val.to_ne_bytes();
-                return Some(format!(
-                    "{}.{}.{}.{}",
-                    octets[0], octets[1], octets[2], octets[3]
-                ));
-            }
-        }
-    }
-    None
-}
-
 fn enumerate_linux_local_ips() -> Vec<String> {
     let mut hosts = BTreeSet::new();
     for def in ["127.0.0.1", "localhost", "[::1]", "*.routingthecloud.com"] {
@@ -256,20 +238,8 @@ fn expand_auto_host_list(raw_list: &str, gw_ip: Option<&str>) -> Option<String> 
     (!out.is_empty()).then(|| out.join(","))
 }
 
-fn is_file_or_dir_writable(p: &Path) -> bool {
-    if p.is_dir() {
-        let probe = p.join(format!(".wprobe.{}", std::process::id()));
-        if fs::write(&probe, b"").is_ok() {
-            let _ = fs::remove_file(&probe);
-            return true;
-        }
-        return false;
-    }
-    fs::OpenOptions::new().write(true).open(p).is_ok()
-}
-
-/// Built-in zero-shell container initialization matching `docker/entrypoint.sh`.
-fn prepare_container_environment() -> Result<bool, String> {
+/// Prepare container runtime defaults and load supported legacy configuration sources.
+fn prepare_container_environment() -> Result<(), String> {
     let _ = fs::create_dir_all("/app/config");
     let _ = fs::create_dir_all("/app/data");
     #[cfg(unix)]
@@ -308,50 +278,12 @@ fn prepare_container_environment() -> Result<bool, String> {
     let audit_val = std::env::var("MIKROTIK_ROUTER_AUDIT_LOG").unwrap_or_else(|_| "true".to_string());
     set_default_env("MIKROTIK_ROUTER_LOG_MARKERS", &audit_val);
 
-    let token_file = Path::new("/app/data/.bearer_token");
-    let had_token_file = token_file.exists();
-
     let allow_no_auth = parse_boolean_env(
         std::env::var("MCP_ALLOW_INSECURE_NO_AUTH").ok().as_deref(),
         false,
     );
-    let bearer_tokens_set = std::env::var("MCP_BEARER_TOKENS")
-        .ok()
-        .is_some_and(|s| !s.trim().is_empty());
-
-    if !allow_no_auth && !bearer_tokens_set {
-        let cur_tok = std::env::var("MCP_BEARER_TOKEN").unwrap_or_default();
-        let ro_toks = std::env::var("MCP_READONLY_TOKENS").unwrap_or_default();
-        let db_path = std::env::var("MCP_DB_PATH").unwrap_or_else(|_| "/app/data/gateway.db".to_string());
-        let db_nonempty = fs::metadata(&db_path).map(|m| m.len() > 0).unwrap_or(false);
-
-        if cur_tok.trim() == "auto"
-            || (cur_tok.trim().is_empty() && ro_toks.trim().is_empty() && !db_nonempty)
-        {
-            let tok_nonempty = fs::metadata(token_file).map(|m| m.len() > 0).unwrap_or(false);
-            let resolved_tok = if !tok_nonempty {
-                let mut bytes = [0u8; 24];
-                rand::thread_rng().fill_bytes(&mut bytes);
-                let generated = hex::encode(bytes);
-                let _ = fs::write(token_file, generated.as_bytes());
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(token_file, fs::Permissions::from_mode(0o600));
-                }
-                eprintln!("[entrypoint] Generated MCP Bearer token in {}", token_file.display());
-                generated
-            } else {
-                eprintln!("[entrypoint] Loaded MCP Bearer token from {}", token_file.display());
-                fs::read_to_string(token_file)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string()
-            };
-            if !resolved_tok.is_empty() {
-                std::env::set_var("MCP_BEARER_TOKEN", resolved_tok);
-            }
-        }
+    if std::env::var("MCP_BEARER_TOKEN").is_ok_and(|token| token.trim() == "auto") {
+        std::env::remove_var("MCP_BEARER_TOKEN");
     }
 
     if std::env::var("MIKROTIK_CA_CERT_PATH")
@@ -392,27 +324,6 @@ fn prepare_container_environment() -> Result<bool, String> {
         }
     }
 
-    if std::env::var("MIKROTIK_PERSIST_PATH")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .is_none()
-    {
-        let persist = if let Some(ref cf) = cfg_file {
-            if is_file_or_dir_writable(Path::new(cf)) {
-                cf.clone()
-            } else if is_file_or_dir_writable(Path::new("/app/config")) {
-                cf.clone()
-            } else {
-                "/app/data/routers.yaml".to_string()
-            }
-        } else if is_file_or_dir_writable(Path::new("/app/config")) {
-            "/app/config/routers.yaml".to_string()
-        } else {
-            "/app/data/routers.yaml".to_string()
-        };
-        std::env::set_var("MIKROTIK_PERSIST_PATH", persist);
-    }
-
     let h1 = std::env::var("MIKROTIK_HOST").unwrap_or_default();
     let h2 = std::env::var("MIKROTIK_HOSTS").unwrap_or_default();
     let combined_hosts = format!("{h1},{h2}").to_ascii_lowercase();
@@ -448,7 +359,7 @@ fn prepare_container_environment() -> Result<bool, String> {
         }
     }
 
-    Ok(had_token_file)
+    Ok(())
 }
 
 fn scrub_sensitive_process_env() {
@@ -529,14 +440,10 @@ fn main() {
     let container_mode = args.iter().any(|a| a == "--entrypoint")
         || parse_boolean_env(std::env::var("MCP_CONTAINER_MODE").ok().as_deref(), false);
 
-    let mut had_token_file = true;
     if container_mode {
-        match prepare_container_environment() {
-            Ok(had) => had_token_file = had,
-            Err(e) => {
-                eprintln!("[entrypoint] ERROR: {e}");
-                std::process::exit(1);
-            }
+        if let Err(e) = prepare_container_environment() {
+            eprintln!("[entrypoint] ERROR: {e}");
+            std::process::exit(1);
         }
     }
 
@@ -547,7 +454,7 @@ fn main() {
         .build()
         .expect("Failed building Tokio runtime");
 
-    if let Err(err) = rt.block_on(async_main(args, container_mode, had_token_file)) {
+    if let Err(err) = rt.block_on(async_main(args, container_mode)) {
         eprintln!("[mikrotik-mcp-gateway] Fatal startup error: {err}");
         std::process::exit(1);
     }
@@ -556,7 +463,6 @@ fn main() {
 async fn async_main(
     args: Vec<String>,
     container_mode: bool,
-    had_token_file: bool,
 ) -> mikrotik_mcp_gateway::errors::AppResult<()> {
     let initial_runtime = load_gateway_runtime_config(&args)?;
     let db_path = resolve_gateway_db_path(&initial_runtime);
@@ -601,9 +507,6 @@ async fn async_main(
     }
 
     if strip_env {
-        if bootstrapped_now && !had_token_file {
-            let _ = fs::remove_file("/app/data/.bearer_token");
-        }
         scrub_sensitive_process_env();
     }
 
@@ -674,10 +577,13 @@ async fn async_main(
 
     let gateway = start_http_gateway(&runtime, std::sync::Arc::clone(&manager)).await?;
     let actual_port = gateway.local_addr.port();
-    let auth_active = db.has_any_access_policy()
-        || !runtime.bearer_tokens.is_empty()
-        || !runtime.read_only_tokens.is_empty()
-        || !runtime.ingest_tokens.is_empty();
+    let setup_pending = db.is_setup_required(runtime.allow_insecure_no_auth);
+    let auth_active = !runtime.allow_insecure_no_auth
+        && (setup_pending
+            || db.has_any_access_policy()
+            || !runtime.bearer_tokens.is_empty()
+            || !runtime.read_only_tokens.is_empty()
+            || !runtime.ingest_tokens.is_empty());
     eprintln!(
         "[mikrotik-mcp-gateway] Streamable HTTP gateway listening on http://{}:{}{} (auth={}, routers={})",
         runtime.http_host,
@@ -686,6 +592,11 @@ async fn async_main(
         if auth_active { "bearer" } else { "DISABLED" },
         registry.list().len()
     );
+    if setup_pending {
+        eprintln!(
+            "[mikrotik-mcp-gateway] Initial setup pending: open /dashboard in your browser to configure admin token & routers"
+        );
+    }
 
     wait_for_shutdown_signal().await;
     eprintln!("[mikrotik-mcp-gateway] Shutting down...");

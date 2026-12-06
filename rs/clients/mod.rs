@@ -253,7 +253,8 @@ impl RouterManager {
         if let Some(existing) = guard.get(&cache_key) {
             return Ok((profile, Arc::clone(existing)));
         }
-        let client = Arc::new(RouterOsRestClient::new(effective)?);
+        let root_ca = self.default_root_ca();
+        let client = Arc::new(RouterOsRestClient::with_root_ca(effective, root_ca.as_deref())?);
         guard.insert(cache_key, Arc::clone(&client));
         Ok((profile, client))
     }
@@ -279,9 +280,16 @@ impl RouterManager {
         if let Some(existing) = guard.get(&cache_key) {
             return Ok((profile, Arc::clone(existing)));
         }
-        let client = Arc::new(RouterOsBinaryClient::new(effective));
+        let client = Arc::new(RouterOsBinaryClient::with_root_ca(effective, self.default_root_ca()));
         guard.insert(cache_key, Arc::clone(&client));
         Ok((profile, client))
+    }
+
+    pub(crate) fn default_root_ca(&self) -> Option<String> {
+        self.db
+            .as_ref()
+            .and_then(|db| db.get_persisted_settings())
+            .and_then(|settings| settings.root_ca_pem)
     }
 
     pub async fn invalidate_router(&self, router_id: &str) {

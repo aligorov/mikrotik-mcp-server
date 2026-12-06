@@ -2,6 +2,15 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [3.0.1] - 2026-12-06
+
+### Added
+
+- First-run setup at `/dashboard` uses a one-time code from `setup-code.txt` in the gateway data volume. Enter the router address and credentials, test the connection, then save and copy the generated admin Bearer token.
+- SQLite saves the first router, settings and Bearer token hashes in one transaction and consumes the setup code. The wizard also supports an unconfigured `3.0.0` database with a matching legacy `.bearer_token`.
+- **Settings & Routers** manages router profiles, access policies, IP allowlists and custom CA certificates from the dashboard.
+- The dashboard shows the running gateway version.
+
 ## [3.0.0] - 2026-12-06
 
 ### Changed (Full Rust Rewrite + Ultra-Minimal Static `musl` `FROM scratch` Container)

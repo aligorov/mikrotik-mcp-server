@@ -2,11 +2,12 @@ use crate::config::{GatewayRuntimeConfig, RouterProfile};
 use crate::errors::{AppError, AppResult};
 use crate::ros_val::now_iso;
 use rand::RngCore;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use subtle::ConstantTimeEq;
@@ -67,6 +68,8 @@ pub struct PersistedGatewaySettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub persist_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_ca_pem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub json_response: Option<bool>,
@@ -123,6 +126,7 @@ impl PersistedGatewaySettings {
             audit_log_path: rt.audit_log_path.clone(),
             snapshot_dir: rt.snapshot_dir.clone(),
             persist_path: rt.persist_path.clone(),
+            root_ca_pem: None,
             session_mode: rt.session_mode.clone(),
             json_response: rt.json_response,
             allow_private_webhooks: rt.allow_private_webhooks,
@@ -157,6 +161,21 @@ pub struct VerifiedAccessPolicy {
     pub label: String,
     pub role: String,
     pub deny_power_actions: bool,
+}
+
+pub struct InitialGatewaySetup<'a> {
+    pub router: Option<&'a RouterProfile>,
+    pub settings_patch: &'a serde_json::Map<String, serde_json::Value>,
+    pub admin_token: &'a str,
+    pub readonly_token: Option<&'a str>,
+    pub ingest_token: Option<&'a str>,
+    pub setup_code: &'a str,
+}
+
+pub enum InitialSetupResult {
+    Complete,
+    AlreadyComplete,
+    InvalidCode,
 }
 
 fn harden_db_files(db_path: &Path) {
@@ -316,29 +335,199 @@ impl GatewayDatabase {
         }
     }
 
+    fn read_schema_meta(conn: &Connection, key: &str) -> AppResult<Option<String>> {
+        conn.query_row("SELECT value FROM schema_meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+            .map_err(|e| AppError::msg(e.to_string()))
+    }
+
     pub fn get_schema_meta(&self, key: &str) -> Option<String> {
-        self.with_conn(|conn| {
-            conn.query_row("SELECT value FROM schema_meta WHERE key = ?1", [key], |r| r.get(0))
-                .optional()
-                .map_err(|e| AppError::msg(e.to_string()))
-        })
-        .ok()
-        .flatten()
+        self.with_conn(|conn| Self::read_schema_meta(conn, key))
+            .ok()
+            .flatten()
+    }
+
+    fn write_schema_meta(conn: &Connection, key: &str, value: &str) -> AppResult<()> {
+        conn.execute(
+            "INSERT INTO schema_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+        .map_err(|e| AppError::msg(e.to_string()))?;
+        Ok(())
     }
 
     fn set_schema_meta(&self, key: &str, value: &str) -> AppResult<()> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO schema_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, value],
-            )
-            .map_err(|e| AppError::msg(e.to_string()))?;
-            Ok(())
-        })
+        self.with_conn(|conn| Self::write_schema_meta(conn, key, value))
     }
 
     pub fn is_bootstrapped(&self) -> bool {
         self.get_schema_meta("bootstrap_completed").is_some()
+    }
+
+    pub fn set_setup_completed(&self) -> AppResult<()> {
+        self.set_schema_meta("setup_completed", &now_iso())
+    }
+
+    pub fn is_setup_required(&self, allow_insecure_no_auth: bool) -> bool {
+        !allow_insecure_no_auth
+            && self
+                .with_conn(|conn| self.setup_pending(conn))
+                .unwrap_or(false)
+    }
+
+    fn legacy_setup_digest(&self) -> Option<String> {
+        if self.db_path == ":memory:" {
+            return None;
+        }
+        let path = Path::new(&self.db_path).parent()?.join(".bearer_token");
+        let raw = fs::read_to_string(path).ok()?;
+        let token = raw.trim();
+        (!token.is_empty()).then(|| sha256_hex(token))
+    }
+
+    fn setup_pending(&self, conn: &Connection) -> AppResult<bool> {
+        if Self::read_schema_meta(conn, "setup_completed")?.is_some()
+            || Self::read_persisted_settings(conn)?.is_some_and(|s| s.allow_insecure_no_auth)
+        {
+            return Ok(false);
+        }
+        let has_router: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM router_profiles)", [], |r| r.get(0))
+            .map_err(|e| AppError::msg(e.to_string()))?;
+        if has_router {
+            return Ok(false);
+        }
+        let policy_count: usize = conn
+            .query_row("SELECT COUNT(*) FROM access_policies", [], |r| r.get(0))
+            .map_err(|e| AppError::msg(e.to_string()))?;
+        match policy_count {
+            0 => Ok(true),
+            1 => {
+                let Some(legacy_digest) = self.legacy_setup_digest() else {
+                    return Ok(false);
+                };
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM access_policies
+                     WHERE id = 'admin-1' AND role = 'admin' AND enabled = 1 AND token_hash = ?1)",
+                    [legacy_digest],
+                    |r| r.get(0),
+                )
+                .map_err(|e| AppError::msg(e.to_string()))
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn setup_code_path(&self) -> Option<PathBuf> {
+        if self.db_path == ":memory:" {
+            return None;
+        }
+        Path::new(&self.db_path)
+            .parent()
+            .map(|parent| parent.join("setup-code.txt"))
+    }
+
+    pub(crate) fn publish_setup_code(&self) -> AppResult<()> {
+        let path = self.setup_code_path().ok_or_else(|| {
+            AppError::validation("Initial setup requires a persistent gateway SQLite database.")
+        })?;
+        let mut random = [0u8; 24];
+        rand::thread_rng().fill_bytes(&mut random);
+        let code = hex::encode(&random[..16]);
+        let staging = path.with_extension(format!("tmp.{}", hex::encode(&random[16..])));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&staging)
+            .map_err(|e| AppError::msg(format!("Could not create temporary setup code file: {e}")))?;
+        let result = (|| {
+            writeln!(file, "{code}").and_then(|_| file.sync_all())
+                .map_err(|e| AppError::msg(format!("Could not write setup code file: {e}")))?;
+            self.issue_setup_code(&code)?;
+            fs::rename(&staging, &path)
+                .map_err(|e| AppError::msg(format!("Could not publish setup code file: {e}")))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(staging);
+        }
+        result
+    }
+
+    pub(crate) fn remove_setup_code_file(&self) {
+        if let Some(path) = self.setup_code_path() {
+            if let Err(e) = fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("[mikrotik-mcp-gateway] Could not remove expired setup code file: {e}");
+                }
+            }
+        }
+    }
+
+    fn issue_setup_code(&self, raw_code: &str) -> AppResult<()> {
+        let code = raw_code.trim();
+        if code.len() < 24 {
+            return Err(AppError::validation("Setup code must be at least 24 characters."));
+        }
+        self.with_conn(|conn| {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            if !self.setup_pending(&tx)? {
+                return Err(AppError::validation("Initial setup is already complete."));
+            }
+            Self::write_schema_meta(&tx, "setup_code_sha256", &sha256_hex(code))?;
+            tx.commit().map_err(|e| AppError::msg(e.to_string()))
+        })
+    }
+
+    fn check_setup_code(conn: &Connection, raw_code: &str) -> AppResult<bool> {
+        let Some(stored) = Self::read_schema_meta(conn, "setup_code_sha256")? else {
+            return Ok(false);
+        };
+        let candidate = sha256_hex(raw_code.trim());
+        Ok(bool::from(stored.as_bytes().ct_eq(candidate.as_bytes())))
+    }
+
+    pub fn verify_setup_code(&self, raw_code: &str) -> bool {
+        self.with_conn(|conn| Ok(self.setup_pending(conn)? && Self::check_setup_code(conn, raw_code)?))
+            .unwrap_or(false)
+    }
+
+    pub fn complete_initial_setup(&self, setup: InitialGatewaySetup<'_>) -> AppResult<InitialSetupResult> {
+        self.with_conn(|conn| {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            if !self.setup_pending(&tx)? {
+                return Ok(InitialSetupResult::AlreadyComplete);
+            }
+            if !Self::check_setup_code(&tx, setup.setup_code)? {
+                return Ok(InitialSetupResult::InvalidCode);
+            }
+
+            if setup.admin_token.trim().is_empty() {
+                return Err(AppError::validation("Admin Bearer token is required."));
+            }
+            if let Some(router) = setup.router {
+                Self::write_router_profile(&tx, router)?;
+                Self::write_default_router(&tx, Some(&router.id))?;
+            }
+            Self::patch_persisted_settings(&tx, setup.settings_patch)?;
+            Self::write_access_policy(&tx, "admin-1", Some("Admin Token"), "admin", Some(setup.admin_token), false, Some(true))?;
+            if let Some(token) = setup.readonly_token {
+                Self::write_access_policy(&tx, "readonly-1", Some("Read-Only Token"), "readonly", Some(token), true, Some(true))?;
+            }
+            if let Some(token) = setup.ingest_token {
+                Self::write_access_policy(&tx, "ingest-1", Some("IDS Ingest Token"), "ingest", Some(token), true, Some(true))?;
+            }
+            Self::write_schema_meta(&tx, "setup_completed", &now_iso())?;
+            tx.execute("DELETE FROM schema_meta WHERE key = 'setup_code_sha256'", [])
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            tx.commit().map_err(|e| AppError::msg(e.to_string()))?;
+            Ok(InitialSetupResult::Complete)
+        })
     }
 
     pub fn get_default_router_id(&self) -> Option<String> {
@@ -358,57 +547,74 @@ impl GatewayDatabase {
             .filter(|s| !s.trim().is_empty())
     }
 
-    pub fn set_default_router_id(&self, router_id: Option<&str>) -> AppResult<()> {
+    fn write_default_router(conn: &Connection, router_id: Option<&str>) -> AppResult<()> {
         let now = now_iso();
         let json_str =
             serde_json::to_string(&router_id).map_err(|e| AppError::msg(e.to_string()))?;
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO gateway_settings (key, value_json, updated_at) VALUES ('default_router', ?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-                params![json_str, now],
+        conn.execute(
+            "INSERT INTO gateway_settings (key, value_json, updated_at) VALUES ('default_router', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![json_str, now],
+        )
+        .map_err(|e| AppError::msg(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn set_default_router_id(&self, router_id: Option<&str>) -> AppResult<()> {
+        self.with_conn(|conn| Self::write_default_router(conn, router_id))
+    }
+
+    fn read_persisted_settings(conn: &Connection) -> AppResult<Option<PersistedGatewaySettings>> {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM gateway_settings WHERE key = 'runtime_settings'",
+                [],
+                |r| r.get(0),
             )
+            .optional()
             .map_err(|e| AppError::msg(e.to_string()))?;
-            Ok(())
-        })
+        raw.map(|s| serde_json::from_str(&s).map_err(|e| AppError::msg(e.to_string())))
+            .transpose()
     }
 
     pub fn get_persisted_settings(&self) -> Option<PersistedGatewaySettings> {
-        let raw: Option<String> = self
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT value_json FROM gateway_settings WHERE key = 'runtime_settings'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| AppError::msg(e.to_string()))
-            })
-            .ok()
-            .flatten();
-        raw.and_then(|s| serde_json::from_str::<PersistedGatewaySettings>(&s).ok())
+        self.with_conn(Self::read_persisted_settings).ok().flatten()
+    }
+
+    fn write_persisted_settings(conn: &Connection, settings: &PersistedGatewaySettings) -> AppResult<()> {
+        let now = now_iso();
+        let json_str = serde_json::to_string(settings).map_err(|e| AppError::msg(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO gateway_settings (key, value_json, updated_at) VALUES ('runtime_settings', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![json_str, now],
+        )
+        .map_err(|e| AppError::msg(e.to_string()))?;
+        Ok(())
     }
 
     pub fn save_persisted_settings(&self, settings: &PersistedGatewaySettings) -> AppResult<()> {
-        let now = now_iso();
-        let json_str = serde_json::to_string(settings).map_err(|e| AppError::msg(e.to_string()))?;
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO gateway_settings (key, value_json, updated_at) VALUES ('runtime_settings', ?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-                params![json_str, now],
-            )
-            .map_err(|e| AppError::msg(e.to_string()))?;
-            Ok(())
-        })
+        self.with_conn(|conn| Self::write_persisted_settings(conn, settings))
     }
 
     pub fn update_persisted_settings_json(
         &self,
         patch: &serde_json::Map<String, serde_json::Value>,
     ) -> AppResult<PersistedGatewaySettings> {
-        let current = self
-            .get_persisted_settings()
+        self.with_conn(|conn| {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            let merged = Self::patch_persisted_settings(&tx, patch)?;
+            tx.commit().map_err(|e| AppError::msg(e.to_string()))?;
+            Ok(merged)
+        })
+    }
+
+    fn patch_persisted_settings(
+        conn: &Connection,
+        patch: &serde_json::Map<String, serde_json::Value>,
+    ) -> AppResult<PersistedGatewaySettings> {
+        let current = Self::read_persisted_settings(conn)?
             .unwrap_or_else(|| PersistedGatewaySettings::from_runtime(&GatewayRuntimeConfig::default()));
         let mut val = serde_json::to_value(&current).map_err(|e| AppError::msg(e.to_string()))?;
         if let Some(obj) = val.as_object_mut() {
@@ -423,7 +629,7 @@ impl GatewayDatabase {
         let mut merged: PersistedGatewaySettings =
             serde_json::from_value(val).map_err(|e| AppError::validation(e.to_string()))?;
         merged.watch_interval_sec = merged.watch_interval_sec.max(15);
-        self.save_persisted_settings(&merged)?;
+        Self::write_persisted_settings(conn, &merged)?;
         Ok(merged)
     }
 
@@ -447,19 +653,21 @@ impl GatewayDatabase {
         })
     }
 
-    pub fn upsert_router_profile(&self, profile: &RouterProfile) -> AppResult<()> {
+    fn write_router_profile(conn: &Connection, profile: &RouterProfile) -> AppResult<()> {
         profile.validate()?;
         let now = now_iso();
         let json_str = serde_json::to_string(profile).map_err(|e| AppError::msg(e.to_string()))?;
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO router_profiles (id, profile_json, updated_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET profile_json = excluded.profile_json, updated_at = excluded.updated_at",
-                params![profile.id, json_str, now],
-            )
-            .map_err(|e| AppError::msg(e.to_string()))?;
-            Ok(())
-        })
+        conn.execute(
+            "INSERT INTO router_profiles (id, profile_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET profile_json = excluded.profile_json, updated_at = excluded.updated_at",
+            params![profile.id, json_str, now],
+        )
+        .map_err(|e| AppError::msg(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn upsert_router_profile(&self, profile: &RouterProfile) -> AppResult<()> {
+        self.with_conn(|conn| Self::write_router_profile(conn, profile))
     }
 
     pub fn delete_router_profile(&self, router_id: &str) -> AppResult<bool> {
@@ -518,75 +726,87 @@ impl GatewayDatabase {
         deny_power_actions: bool,
         enabled: Option<bool>,
     ) -> AppResult<(AccessPolicySummary, Option<String>)> {
+        self.with_conn(|conn| {
+            Self::write_access_policy(conn, id, label, role, token, deny_power_actions, enabled)
+        })
+    }
+
+    fn write_access_policy(
+        conn: &Connection,
+        id: &str,
+        label: Option<&str>,
+        role: &str,
+        token: Option<&str>,
+        deny_power_actions: bool,
+        enabled: Option<bool>,
+    ) -> AppResult<(AccessPolicySummary, Option<String>)> {
         if !matches!(role, "admin" | "readonly" | "ingest") {
             return Err(AppError::validation(format!("Invalid policy role '{role}'")));
         }
         let now = now_iso();
-        self.with_conn(|conn| {
-            let existing: Option<(String, String, String)> = conn
-                .query_row(
-                    "SELECT label, token_hash, created_at FROM access_policies WHERE id = ?1",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_err(|e| AppError::msg(e.to_string()))?;
-
-            let mut generated_token = None;
-            let raw_tok = token.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
-            let final_raw = if existing.is_none() && raw_tok.is_none() {
-                let mut bytes = [0u8; 24];
-                rand::thread_rng().fill_bytes(&mut bytes);
-                let g = hex::encode(bytes);
-                generated_token = Some(g.clone());
-                Some(g)
-            } else {
-                raw_tok
-            };
-
-            let token_hash = match (&final_raw, &existing) {
-                (Some(t), _) => sha256_hex(t),
-                (None, Some((_, old_hash, _))) => old_hash.clone(),
-                (None, None) => unreachable!(),
-            };
-            let eff_label = label
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .or_else(|| existing.as_ref().map(|(l, _, _)| l.clone()))
-                .unwrap_or_else(|| id.to_string());
-            let deny_i = i64::from(deny_power_actions);
-            let enabled_i = i64::from(enabled.unwrap_or(true));
-            let created_at = existing
-                .map(|(_, _, c)| c)
-                .unwrap_or_else(|| now.clone());
-
-            conn.execute(
-                "INSERT INTO access_policies (id, label, token_hash, role, deny_power_actions, enabled, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(id) DO UPDATE SET
-                   label = excluded.label,
-                   token_hash = excluded.token_hash,
-                   role = excluded.role,
-                   deny_power_actions = excluded.deny_power_actions,
-                   enabled = excluded.enabled,
-                   updated_at = excluded.updated_at",
-                params![id, eff_label, token_hash, role, deny_i, enabled_i, created_at, now],
+        let existing: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT label, token_hash, created_at FROM access_policies WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
+            .optional()
             .map_err(|e| AppError::msg(e.to_string()))?;
 
-            let summary = AccessPolicySummary {
-                id: id.to_string(),
-                label: eff_label,
-                role: role.to_string(),
-                deny_power_actions,
-                enabled: enabled_i == 1,
-                token_hash_prefix: format!("{}...", &token_hash[..token_hash.len().min(10)]),
-                created_at,
-                updated_at: now,
-            };
-            Ok((summary, generated_token))
-        })
+        let mut generated_token = None;
+        let raw_tok = token.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+        let final_raw = if existing.is_none() && raw_tok.is_none() {
+            let mut bytes = [0u8; 24];
+            rand::thread_rng().fill_bytes(&mut bytes);
+            let g = hex::encode(bytes);
+            generated_token = Some(g.clone());
+            Some(g)
+        } else {
+            raw_tok
+        };
+
+        let token_hash = match (&final_raw, &existing) {
+            (Some(t), _) => sha256_hex(t),
+            (None, Some((_, old_hash, _))) => old_hash.clone(),
+            (None, None) => unreachable!(),
+        };
+        let eff_label = label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| existing.as_ref().map(|(l, _, _)| l.clone()))
+            .unwrap_or_else(|| id.to_string());
+        let deny_i = i64::from(deny_power_actions);
+        let enabled_i = i64::from(enabled.unwrap_or(true));
+        let created_at = existing
+            .map(|(_, _, c)| c)
+            .unwrap_or_else(|| now.clone());
+
+        conn.execute(
+            "INSERT INTO access_policies (id, label, token_hash, role, deny_power_actions, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               label = excluded.label,
+               token_hash = excluded.token_hash,
+               role = excluded.role,
+               deny_power_actions = excluded.deny_power_actions,
+               enabled = excluded.enabled,
+               updated_at = excluded.updated_at",
+            params![id, eff_label, token_hash, role, deny_i, enabled_i, created_at, now],
+        )
+        .map_err(|e| AppError::msg(e.to_string()))?;
+
+        let summary = AccessPolicySummary {
+            id: id.to_string(),
+            label: eff_label,
+            role: role.to_string(),
+            deny_power_actions,
+            enabled: enabled_i == 1,
+            token_hash_prefix: format!("{}...", &token_hash[..token_hash.len().min(10)]),
+            created_at,
+            updated_at: now,
+        };
+        Ok((summary, generated_token))
     }
 
     pub fn set_access_policy_enabled(&self, id: &str, enabled: bool) -> AppResult<bool> {
@@ -740,6 +960,17 @@ impl GatewayDatabase {
                 .unwrap_or_else(|| "env".to_string());
             self.set_schema_meta("bootstrap_completed", &now)?;
             self.set_schema_meta("bootstrap_source", &boot_src)?;
+            let has_legacy_fallback = runtime.bearer_tokens.len() == 1
+                && self.legacy_setup_digest().is_some_and(|digest| {
+                    digest == sha256_hex(&runtime.bearer_tokens[0])
+                });
+            let has_explicit_seed = !seeded_profiles.is_empty()
+                || !runtime.read_only_tokens.is_empty()
+                || !runtime.ingest_tokens.is_empty()
+                || (!runtime.bearer_tokens.is_empty() && !has_legacy_fallback);
+            if has_explicit_seed {
+                self.set_schema_meta("setup_completed", &now)?;
+            }
 
             if self.db_path != ":memory:" {
                 harden_db_files(Path::new(&self.db_path));

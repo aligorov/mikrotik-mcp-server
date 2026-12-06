@@ -18,7 +18,8 @@
   .pill.ok { color: #86efac; border-color: #166534; background: #052e16; }
   .pill.warn { color: #fde68a; border-color: #92400e; background: #451a03; }
   .pill.crit { color: #fca5a5; border-color: #991b1b; background: #450a0a; }
-  .auth-bar { display: flex; gap: 8px; align-items: center; }
+  .auth-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  [hidden] { display: none !important; }
   input[type=password], input[type=text], select { background: var(--bg); border: 1px solid var(--border); color: var(--text); padding: 7px 10px; border-radius: 6px; font-family: var(--mono); font-size: 12px; }
   input[type=password], input[type=text] { width: 260px; }
   button { background: var(--accent); color: #061224; border: none; padding: 7px 12px; border-radius: 6px; font-weight: 600; font-size: 12px; cursor: pointer; transition: opacity 0.15s; }
@@ -160,33 +161,125 @@
   .diff-del { background: #450a0a; color: #fca5a5; }
   .diff-hunk { color: #38bdf8; font-weight: bold; background: #0c4a6e22; border-top: 1px solid #1e3a8a; border-bottom: 1px solid #1e3a8a; }
   .diff-normal { color: #94a3b8; }
+  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .field input, .field select, .field textarea { width: 100%; background: var(--bg); border: 1px solid var(--border); color: var(--text); padding: 7px 10px; border-radius: 6px; font-family: var(--mono); font-size: 12px; }
+  .field textarea { min-height: 76px; resize: vertical; }
+  .field-wide { grid-column: 1 / -1; }
+  .check-row { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin: 10px 0; font-size: 12px; }
+  .check-row label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  .form-options { margin-top: 14px; border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; }
+  .form-options summary { color: var(--text); cursor: pointer; font-size: 13px; }
+  .form-options .form-grid { margin-top: 12px; }
+  .table-scroll { overflow-x: auto; }
+  .secret-banner { padding: 12px 14px; border-radius: 8px; background: #0c4a6e44; border: 1px solid #38bdf8; margin-bottom: 14px; }
+  .secret-banner code { user-select: all; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
 <header>
-  <h1>MikroTik MCP Gateway <span class="pill" id="verPill">v2</span> <span class="pill" id="scopePill">locked</span></h1>
-  <div class="auth-bar">
-    <input id="tokenInput" type="password" placeholder="MCP Bearer Token (admin or read-only)" />
-    <button id="connectBtn">Connect</button>
-    <button id="logoutBtn" class="secondary" style="display:none">Clear</button>
-  </div>
+  <h1>MikroTik MCP Gateway <span class="pill" id="verPill">v3</span> <span class="pill" id="scopePill">locked</span></h1>
+  <form id="connectForm" class="auth-bar">
+    <label for="tokenInput" class="meta">MCP Bearer Token</label>
+    <input id="tokenInput" type="password" autocomplete="off" spellcheck="false" required />
+    <button id="connectBtn" type="submit">Connect</button>
+  </form>
+  <button id="logoutBtn" class="secondary" type="button" hidden>Disconnect</button>
 </header>
-<nav id="tabs">
+<nav id="tabs" hidden>
   <button data-tab="overview" class="active">Fleet Overview</button>
   <button data-tab="audit">Security Audit</button>
   <button data-tab="topology">Topology Map</button>
   <button data-tab="snapshots">Config Snapshots</button>
   <button data-tab="incidents">Incidents</button>
   <button data-tab="logs">MCP Audit Log</button>
+  <button data-tab="settings" id="settingsTabBtn" hidden>Settings &amp; Routers</button>
 </nav>
 <main>
-  <div id="errBox"></div>
-  <div id="okBox"></div>
+  <div id="errBox" role="alert"></div>
+  <div id="okBox" role="status"></div>
+  <div id="secretBanner" class="secret-banner" hidden></div>
+
+  <form id="setupView" class="card" style="border-color:var(--accent);margin-bottom:18px" hidden>
+      <h3>Set up MikroTik MCP Gateway</h3>
+      <p class="meta">In WinBox, go to Files and download <code>setup-code.txt</code> from this app's <code>mcp-data</code> folder. Enter the code below.</p>
+      <div class="form-grid">
+        <div class="field field-wide">
+          <label for="setupCode">One-time setup code</label>
+          <input id="setupCode" type="password" autocomplete="off" spellcheck="false" required />
+        </div>
+        <div class="field">
+          <label for="setupRouterId">Router ID</label>
+          <input id="setupRouterId" type="text" value="local-router" maxlength="64" pattern="[A-Za-z0-9._\-]+" required />
+        </div>
+        <div class="field">
+          <label for="setupRouterHost">Router IP or hostname</label>
+          <input id="setupRouterHost" type="text" placeholder="192.168.88.1" spellcheck="false" required />
+        </div>
+        <div class="field">
+          <label for="setupRouterUser">RouterOS username</label>
+          <input id="setupRouterUser" type="text" value="mcp" autocomplete="off" required />
+        </div>
+        <div class="field">
+          <label for="setupRouterPass">RouterOS password</label>
+          <input id="setupRouterPass" type="password" autocomplete="new-password" required />
+        </div>
+      </div>
+
+      <details class="form-options">
+        <summary>Router connection options</summary>
+        <div class="form-grid">
+          <div class="field"><label for="setupRouterPref">Preferred transport</label><select id="setupRouterPref"><option value="auto">Automatic</option><option value="rest">REST</option><option value="api">Binary API</option></select></div>
+          <div class="field"><label for="setupRouterRestProto">REST protocol</label><select id="setupRouterRestProto"><option value="https">HTTPS</option><option value="http">HTTP</option></select></div>
+          <div class="field"><label for="setupRouterRestPort">REST port</label><input id="setupRouterRestPort" type="number" min="1" max="65535" placeholder="443" /></div>
+          <div class="field"><label for="setupRouterApiPort">Binary API port</label><input id="setupRouterApiPort" type="number" min="1" max="65535" placeholder="8729" /></div>
+          <div class="field"><label for="setupRouterRestTimeout">REST timeout (ms)</label><input id="setupRouterRestTimeout" type="number" min="500" max="120000" placeholder="30000" /></div>
+          <div class="field"><label for="setupRouterApiTimeout">Binary API timeout (ms)</label><input id="setupRouterApiTimeout" type="number" min="500" max="120000" placeholder="15000" /></div>
+          <div class="field"><label for="setupRouterReadUser">Read-only username (optional)</label><input id="setupRouterReadUser" type="text" placeholder="mcp-read" autocomplete="off" /></div>
+          <div class="field"><label for="setupRouterReadPass">Read-only password (optional)</label><input id="setupRouterReadPass" type="password" autocomplete="new-password" /></div>
+        </div>
+        <div class="check-row">
+          <label><input type="checkbox" id="setupRouterRestEnabled" checked /> Enable REST</label>
+          <label><input type="checkbox" id="setupRouterApiEnabled" checked /> Enable binary API</label>
+          <label><input type="checkbox" id="setupRouterApiTls" checked /> Use TLS for binary API</label>
+          <label><input type="checkbox" id="setupRouterRestTlsVerify" checked /> Verify REST TLS certificate</label>
+          <label><input type="checkbox" id="setupRouterApiTlsVerify" checked /> Verify binary API TLS certificate</label>
+        </div>
+        <div class="field">
+          <label for="setupCaPem">Custom CA certificate (PEM, optional)</label>
+          <textarea id="setupCaPem" placeholder="-----BEGIN CERTIFICATE-----" spellcheck="false"></textarea>
+        </div>
+      </details>
+
+      <details class="form-options">
+        <summary>Access tokens and IP filters</summary>
+        <div class="form-grid">
+          <div class="field">
+            <label for="setupAdminToken">Custom administrator token (optional)</label>
+            <input id="setupAdminToken" type="password" minlength="12" placeholder="Generated on save" autocomplete="new-password" />
+          </div>
+          <div class="field"><label for="setupRoToken">Read-only token (optional)</label><input id="setupRoToken" type="password" minlength="12" autocomplete="new-password" /></div>
+          <div class="field"><label for="setupIngestToken">IDS ingest token (optional)</label><input id="setupIngestToken" type="password" minlength="12" autocomplete="new-password" /></div>
+          <div class="field"><label for="setupAllowedHosts">Allowed dashboard and API hostnames</label><input id="setupAllowedHosts" type="text" value="*.routingthecloud.com,127.0.0.1,localhost" spellcheck="false" /></div>
+          <div class="field"><label for="setupAllowedClientIps">Allowed MCP client IPs / CIDRs</label><input id="setupAllowedClientIps" type="text" placeholder="e.g. 192.168.200.0/24" /></div>
+          <div class="field"><label for="setupDashboardIps">Allowed dashboard client IPs / CIDRs</label><input id="setupDashboardIps" type="text" placeholder="e.g. 192.168.200.0/24" /></div>
+          <div class="field"><label for="setupIngestIps">Allowed IDS ingest IPs / CIDRs</label><input id="setupIngestIps" type="text" placeholder="e.g. 192.168.254.50/32" /></div>
+          <div class="field"><label for="setupTrustedProxies">Trusted reverse proxies (CIDRs)</label><input id="setupTrustedProxies" type="text" placeholder="e.g. 172.18.0.1/32" /></div>
+        </div>
+      </details>
+      <div class="check-row">
+        <button id="setupTestBtn" class="secondary" type="button">Test connection</button>
+        <button id="setupSaveBtn" class="ok" type="submit">Save setup</button>
+        <span class="meta">Copy the administrator token after saving. The gateway stores its hash in SQLite.</span>
+      </div>
+      <div class="meta" id="setupProgress" role="status"></div>
+  </form>
 
   <section id="tab-overview" class="tab active">
     <div class="toolbar">
       <div class="meta" id="overviewMeta">Enter your Bearer token above and click Connect.</div>
-      <button class="secondary" id="refreshOverview">Refresh</button>
+      <button class="secondary" id="refreshOverview" hidden>Refresh</button>
     </div>
     <div class="grid" id="routerGrid"></div>
   </section>
@@ -275,6 +368,115 @@
     </div>
     <div class="card"><table id="logTable"><thead><tr><th>Time</th><th>Router</th><th>Tool</th><th>Action</th><th>Mutating</th><th>Status</th><th>ms</th></tr></thead><tbody></tbody></table></div>
   </section>
+
+  <section id="tab-settings" class="tab">
+    <div class="card" style="margin-bottom:14px">
+      <h3><span>Routers</span><button class="secondary" id="newRouterFormBtn" type="button">Add router</button></h3>
+      <div class="table-scroll">
+        <table id="cfgRouterTable">
+          <thead><tr><th>ID</th><th>Host</th><th>Users (Write / Read)</th><th>Transport &amp; Ports</th><th>Actions</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <hr style="border:none;border-top:1px solid var(--border);margin:14px 0" />
+      <form id="routerForm">
+        <h4 id="routerFormTitle" style="margin:0 0 8px 0;font-size:13px">Add router</h4>
+        <div class="form-grid">
+          <div class="field"><label for="rId">Router ID</label><input id="rId" type="text" placeholder="local-router" maxlength="64" pattern="[A-Za-z0-9._\-]+" required /></div>
+          <div class="field"><label for="rHost">Router IP or hostname <span id="rGwHint"></span></label><input id="rHost" type="text" placeholder="192.168.88.1" spellcheck="false" required /></div>
+          <div class="field"><label for="rUser">RouterOS username</label><input id="rUser" type="text" value="mcp" autocomplete="off" required /></div>
+          <div class="field"><label for="rPass">RouterOS password</label><input id="rPass" type="password" autocomplete="new-password" /></div>
+        </div>
+        <details class="form-options" id="routerOptions">
+          <summary>Connection and profile options</summary>
+          <div class="form-grid">
+            <div class="field"><label for="rPref">Preferred transport</label><select id="rPref"><option value="auto">Automatic</option><option value="rest">REST</option><option value="api">Binary API</option></select></div>
+            <div class="field"><label for="rRestProto">REST protocol</label><select id="rRestProto"><option value="https">HTTPS</option><option value="http">HTTP</option></select></div>
+            <div class="field"><label for="rRestPort">REST port</label><input id="rRestPort" type="number" min="1" max="65535" placeholder="443" /></div>
+            <div class="field"><label for="rApiPort">Binary API port</label><input id="rApiPort" type="number" min="1" max="65535" placeholder="8729" /></div>
+            <div class="field"><label for="rRestBasePath">REST base path</label><input id="rRestBasePath" type="text" value="/rest" spellcheck="false" required /></div>
+            <div class="field"><label for="rRestTimeout">REST timeout (ms)</label><input id="rRestTimeout" type="number" min="500" max="120000" placeholder="30000" /></div>
+            <div class="field"><label for="rApiTimeout">Binary API timeout (ms)</label><input id="rApiTimeout" type="number" min="500" max="120000" placeholder="15000" /></div>
+            <div class="field"><label for="rReadUser">Read-only username (optional)</label><input id="rReadUser" type="text" placeholder="mcp-read" autocomplete="off" /></div>
+            <div class="field"><label for="rReadPass">Read-only password (optional)</label><input id="rReadPass" type="password" autocomplete="new-password" /></div>
+            <div class="field"><label for="rTags">Tags (comma-separated)</label><input id="rTags" type="text" placeholder="core, wan" /></div>
+            <div class="field"><label for="rDesc">Description</label><input id="rDesc" type="text" maxlength="300" /></div>
+          </div>
+          <div class="check-row">
+            <label><input type="checkbox" id="rRestEnabled" checked /> Enable REST</label>
+            <label><input type="checkbox" id="rApiEnabled" checked /> Enable binary API</label>
+            <label><input type="checkbox" id="rApiTls" checked /> Use TLS for binary API</label>
+            <label><input type="checkbox" id="rRestTlsVerify" checked /> Verify REST TLS certificate</label>
+            <label><input type="checkbox" id="rApiTlsVerify" checked /> Verify binary API TLS certificate</label>
+            <label><input type="checkbox" id="rMakeDefault" /> Set as default router</label>
+          </div>
+        </details>
+        <div class="check-row">
+          <button id="saveRouterBtn" class="ok" type="submit">Save router</button>
+          <span class="meta" id="routerTestResult" role="status"></span>
+        </div>
+      </form>
+    </div>
+
+    <div class="card" style="margin-bottom:14px">
+      <h3><span>Access Tokens (RBAC)</span><span class="meta">Stored as SHA-256 hashes in gateway.db</span></h3>
+      <table id="policyTable">
+        <thead><tr><th>ID</th><th>Label</th><th>Role</th><th>Prefix</th><th>Status</th><th>Actions</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <hr style="border:none;border-top:1px solid var(--border);margin:14px 0" />
+      <div class="form-grid">
+        <div class="field"><label>Token ID (optional)</label><input id="pId" type="text" placeholder="auto-generated if empty" /></div>
+        <div class="field"><label>Label</label><input id="pLabel" type="text" placeholder="Cursor Mac / Suricata Sensor" /></div>
+        <div class="field"><label>Role</label><select id="pRole"><option value="admin">admin (full)</option><option value="readonly">readonly (inspect only)</option><option value="ingest">ingest (/api/ingest/alerts only)</option></select></div>
+        <div class="field"><label for="pToken">Custom token (optional)</label><input id="pToken" type="password" minlength="12" placeholder="Generated for a new token if blank" autocomplete="new-password" /></div>
+      </div>
+      <div class="check-row">
+        <label><input type="checkbox" id="pDenyPower" /> Deny power actions (reboot/shutdown/reset)</label>
+        <button id="createPolicyBtn" class="ok">Create / Update Token</button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px">
+      <h3><span>Gateway Network Security, IP Whitelists &amp; IDS Guardrails</span><span class="meta" id="caStatusBadge"></span></h3>
+      <div class="form-grid">
+        <div class="field"><label>Allowed Hosts (CSV / wildcard *.domain)</label><input id="sAllowedHosts" type="text" /></div>
+        <div class="field"><label>Allowed Client IPs / CIDRs (MCP &amp; API)</label><input id="sAllowedClientIps" type="text" placeholder="empty = all IPs with valid token" /></div>
+        <div class="field"><label>Dashboard Allowed IPs / CIDRs</label><input id="sDashboardIps" type="text" placeholder="empty = allow all" /></div>
+        <div class="field"><label>IDS Ingest Allowed IPs / CIDRs</label><input id="sIngestIps" type="text" placeholder="empty = allow all" /></div>
+        <div class="field"><label>Trusted Reverse Proxies (CIDRs)</label><input id="sTrustedProxies" type="text" placeholder="e.g. 172.18.0.1/32" /></div>
+        <div class="field"><label>Allowed CORS Origins (CSV)</label><input id="sAllowedOrigins" type="text" /></div>
+      </div>
+      <div class="check-row">
+        <label><input type="checkbox" id="sReadOnly" /> Global Read-Only Mode</label>
+        <label><input type="checkbox" id="sDenyPower" /> Global Deny Power Actions</label>
+        <label><input type="checkbox" id="sRouterAudit" /> Provision Router Audit Log (mcpdisk)</label>
+        <label><input type="checkbox" id="sRouterMarkers" /> Emit [MCP] Log Markers</label>
+        <label><input type="checkbox" id="sWatchEnabled" /> Fleet Watcher Enabled</label>
+        <label><input type="checkbox" id="sIdsAutoBan" /> IDS Auto-Ban Enabled</label>
+      </div>
+      <div class="form-grid" style="margin-bottom:10px">
+        <div class="field"><label>Watch Interval (sec &gt;=15)</label><input id="sWatchInterval" type="text" value="60" /></div>
+        <div class="field"><label>IDS Auto-Ban Target Router ID</label><input id="sAutoBanRouter" type="text" placeholder="optional router id" /></div>
+        <div class="field"><label>IDS Ban Timeout</label><input id="sAutoBanTimeout" type="text" value="1d" /></div>
+        <div class="field"><label>IDS Min Severity</label><select id="sAutoBanSev"><option value="critical">critical</option><option value="high">high</option><option value="medium">medium</option></select></div>
+      </div>
+      <div style="margin-bottom:14px">
+        <button id="saveSettingsBtn" class="ok">Save gateway settings</button>
+      </div>
+      <hr style="border:none;border-top:1px solid var(--border);margin:14px 0" />
+      <div class="form-grid">
+        <div class="field" style="grid-column:span 2">
+          <label>Upload / Paste Root CA Certificate Bundle (ca.pem)</label>
+          <textarea id="caPemInput" placeholder="-----BEGIN CERTIFICATE----- ..."></textarea>
+        </div>
+      </div>
+      <div class="check-row">
+        <label><input type="checkbox" id="caApplyAll" checked /> Apply CA bundle path to all routers</label>
+        <button id="saveCaBtn" class="secondary">Save Root CA (ca.pem)</button>
+      </div>
+    </div>
+  </section>
 </main>
 
 <!-- Universal Modal Overlay -->
@@ -293,15 +495,19 @@
 
 <script>
 (function () {
-  let token = sessionStorage.getItem("mcp_dash_token") || "";
+  let token = "";
+  let sessionController = new AbortController();
   let lastMermaid = "";
   let lastTopoData = null;
   let activeTopoFilter = "all";
   let showStats = true;
   let overviewRouters = [];
+  let okTimer;
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
+  const dashboardStatus = ["overviewMeta", "auditMeta", "topoMeta", "mermaidPre", "snapMeta", "incMeta"];
+  const initialStatus = dashboardStatus.map((id) => $(id).textContent);
 
   function formatBytes(bytes) {
     const n = Number(bytes);
@@ -321,10 +527,11 @@
 
   function showOk(msg) {
     const box = $("okBox");
+    clearTimeout(okTimer);
     if (!msg) { box.style.display = "none"; return; }
     box.textContent = msg;
     box.style.display = "block";
-    setTimeout(() => { box.style.display = "none"; }, 5000);
+    okTimer = setTimeout(() => { box.style.display = "none"; }, 5000);
   }
 
   function openModal(title, bodyHtml, actionBtnConfig) {
@@ -344,25 +551,40 @@
 
   function closeModal() {
     $("modalOverlay").classList.remove("active");
+    $("modalTitle").textContent = "";
     $("modalBody").innerHTML = "";
+    $("modalActionBtn").onclick = null;
   }
   $("modalCloseBtn").onclick = closeModal;
   $("modalOverlay").onclick = (e) => { if (e.target === $("modalOverlay")) closeModal(); };
 
-  async function api(path, method = "GET", body = null) {
-    showError("");
-    if (!token) throw new Error("Enter Bearer token and click Connect.");
-    const opts = { method, headers: { Authorization: "Bearer " + token } };
+  async function requestJson(path, method = "GET", body = null, bearer = "", signal) {
+    const opts = { method, headers: {}, cache: "no-store", signal };
+    if (bearer) opts.headers.Authorization = "Bearer " + bearer;
     if (body) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
     }
     const res = await fetch(path, opts);
+    const data = await res.json().catch(() => null);
+    signal?.throwIfAborted();
     if (!res.ok) {
-      const txt = await res.text();
-      throw new Error("HTTP " + res.status + ": " + txt.slice(0, 300));
+      throw new Error(typeof data?.error === "string" ? data.error : "Request failed (HTTP " + res.status + ").");
     }
-    return res.json();
+    if (!data) throw new Error("Invalid gateway response.");
+    return data;
+  }
+
+  async function api(path, method = "GET", body = null) {
+    showError("");
+    if (!token) throw new Error("Enter your Bearer token and click Connect.");
+    const signal = sessionController.signal;
+    try {
+      return await requestJson(path, method, body, token, signal);
+    } catch (error) {
+      if (signal.aborted) throw new Error("");
+      throw error;
+    }
   }
 
   // --- Topology Pan & Zoom Engine ---
@@ -646,12 +868,16 @@
   };
 
   window.downloadSnapshot = async function (routerId, snapshotId) {
+    const signal = sessionController.signal;
     try {
       const res = await fetch("/api/dashboard/snapshots/" + encodeURIComponent(routerId) + "/" + encodeURIComponent(snapshotId) + "/download", {
-        headers: { Authorization: "Bearer " + token }
+        headers: { Authorization: "Bearer " + token },
+        cache: "no-store",
+        signal
       });
       if (!res.ok) throw new Error("HTTP " + res.status + ": Failed to download snapshot");
       const blob = await res.blob();
+      signal.throwIfAborted();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -661,7 +887,7 @@
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
       showOk("Downloaded " + snapshotId + ".rsc");
-    } catch (err) { showError(err.message); }
+    } catch (err) { if (!signal.aborted) showError(err.message); }
   };
 
   window.deleteSnapshot = async function (routerId, snapshotId) {
@@ -708,18 +934,108 @@
 
   // --- Tab Loaders ---
   async function loadOverview() {
-    const data = await api("/api/dashboard/overview");
+    renderOverview(await api("/api/dashboard/overview"));
+  }
+
+  function renderOverview(data) {
     overviewRouters = data.routers || [];
     $("verPill").textContent = "v" + data.version;
     $("scopePill").textContent = data.accessMode;
     $("scopePill").className = "pill " + (data.accessMode === "readonly" ? "warn" : "ok");
+    const canManageSettings = data.canManageSettings ?? (data.accessMode === "admin");
+    $("settingsTabBtn").hidden = !canManageSettings;
     $("overviewMeta").textContent = "Routers: " + data.routers.length + " | Open incidents: " + data.watcher.incidents.open + " | Stored snapshots: " + data.snapshotsCount;
     $("routerGrid").innerHTML = data.routers.map((r) =>
       '<div class="card"><h3><span>' + esc(r.id) + (r.isDefault ? ' <span class="pill ok">default</span>' : "") + '</span><span class="pill">' + esc(r.transportPreference) + '</span></h3>' +
       '<div class="meta">Host: ' + esc(r.host) + '<br/>REST: ' + (r.rest.enabled ? esc(r.rest.protocol + "://" + r.host + ":" + r.rest.port) : "off") +
       '<br/>API: ' + (r.api.enabled ? esc((r.api.tls ? "api-ssl" : "api") + ":" + r.api.port) : "off") +
       (r.tags.length ? '<br/>Tags: ' + esc(r.tags.join(", ")) : "") + '</div></div>'
-    ).join("") || '<div class="card"><div class="meta">No routers configured yet.</div></div>';
+    ).join("") || '<div class="card"><div class="meta">No routers configured yet.' +
+      (canManageSettings ? ' Open Settings &amp; Routers to add one.' : '') + '</div></div>';
+  }
+
+  function clearSecretBanner() {
+    $("secretBanner").replaceChildren();
+    $("secretBanner").hidden = true;
+  }
+
+  function showSecretBanner(title, bearer) {
+    const banner = $("secretBanner");
+    banner.innerHTML =
+      '<strong>' + esc(title) + '</strong>' +
+      '<p class="meta"><code>' + esc(bearer) + '</code></p>' +
+      '<div class="check-row"><button id="copySecretBtn" type="button">Copy token</button>' +
+      '<button id="dismissSecretBtn" class="secondary" type="button">Dismiss</button></div>' +
+      '<p class="meta">Save the token now. The gateway stores only its hash.</p>';
+    banner.hidden = false;
+    const copyButton = $("copySecretBtn");
+    copyButton.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(bearer);
+        if (copyButton.isConnected) showOk("Token copied.");
+      } catch (_) {
+        if (copyButton.isConnected) showError("Clipboard unavailable. Select and copy the displayed token.");
+      }
+    };
+    $("dismissSecretBtn").onclick = clearSecretBanner;
+    copyButton.focus();
+  }
+
+  let loadedRoutersCache = [];
+  async function loadSettingsTab() {
+    const [rData, pData, sData] = await Promise.all([
+      api("/api/dashboard/routers"),
+      api("/api/dashboard/policies"),
+      api("/api/dashboard/settings")
+    ]);
+    loadedRoutersCache = rData.routers || [];
+    $("rGwHint").textContent = rData.detectedGatewayIp ? '("auto" = ' + rData.detectedGatewayIp + ")" : "";
+    $("cfgRouterTable").querySelector("tbody").innerHTML = loadedRoutersCache.map((r) => {
+      const readCol = r.readUsername ? " / " + esc(r.readUsername) : "";
+      const restTxt = r.rest.enabled ? (r.rest.protocol + ":" + r.rest.resolvedPort) : "off";
+      const apiTxt = r.api.enabled ? ((r.api.tls ? "api-ssl:" : "api:") + r.api.resolvedPort) : "off";
+      return '<tr><td><strong>' + esc(r.id) + '</strong>' + (r.isDefault ? ' <span class="pill ok">default</span>' : '') + '</td>' +
+        '<td class="meta">' + esc(r.host) + '</td>' +
+        '<td class="meta">' + esc(r.username) + readCol + '</td>' +
+        '<td class="meta">' + esc(r.transportPreference) + ' (' + esc(restTxt) + ', ' + esc(apiTxt) + ', tlsVerify=' + !!r.rest.tlsVerify + ')</td>' +
+        '<td><div style="display:flex;gap:5px;flex-wrap:wrap">' +
+          '<button class="secondary" style="padding:4px 8px;font-size:11px" data-r-action="test" data-id="' + esc(r.id) + '">Test</button>' +
+          '<button class="secondary" style="padding:4px 8px;font-size:11px" data-r-action="edit" data-id="' + esc(r.id) + '">Edit</button>' +
+          (r.isDefault ? '' : '<button class="secondary" style="padding:4px 8px;font-size:11px" data-r-action="default" data-id="' + esc(r.id) + '">Default</button>') +
+          '<button class="secondary crit" style="padding:4px 8px;font-size:11px" data-r-action="delete" data-id="' + esc(r.id) + '">Delete</button>' +
+        '</div></td></tr>';
+    }).join("") || '<tr><td colspan="5" class="meta">No routers configured.</td></tr>';
+
+    const policies = pData.policies || [];
+    $("policyTable").querySelector("tbody").innerHTML = policies.map((p) =>
+      '<tr><td class="meta">' + esc(p.id) + '</td><td>' + esc(p.label) + '</td>' +
+      '<td><span class="pill ' + (p.role === "admin" ? "ok" : p.role === "ingest" ? "warn" : "") + '">' + esc(p.role) + '</span></td>' +
+      '<td class="meta">' + esc(p.tokenHashPrefix) + '...</td>' +
+      '<td><span class="pill ' + (p.enabled ? "ok" : "crit") + '">' + (p.enabled ? "enabled" : "disabled") + '</span></td>' +
+      '<td><div style="display:flex;gap:5px">' +
+        '<button class="secondary" style="padding:4px 8px;font-size:11px" data-p-action="toggle" data-id="' + esc(p.id) + '" data-next="' + (!p.enabled) + '">' + (p.enabled ? "Disable" : "Enable") + '</button>' +
+        '<button class="secondary crit" style="padding:4px 8px;font-size:11px" data-p-action="delete" data-id="' + esc(p.id) + '">Revoke</button>' +
+      '</div></td></tr>'
+    ).join("") || '<tr><td colspan="6" class="meta">No DB token policies found.</td></tr>';
+
+    const st = sData.settings || {};
+    $("sAllowedHosts").value = (st.allowedHosts || []).join(", ");
+    $("sAllowedClientIps").value = (st.allowedClientIps || []).join(", ");
+    $("sDashboardIps").value = (st.dashboardAllowedIps || []).join(", ");
+    $("sIngestIps").value = (st.ingestAllowedIps || []).join(", ");
+    $("sTrustedProxies").value = (st.trustedProxies || []).join(", ");
+    $("sAllowedOrigins").value = (st.allowedOrigins || []).join(", ");
+    $("sReadOnly").checked = !!st.readOnlyMode;
+    $("sDenyPower").checked = !!st.denyPowerActions;
+    $("sRouterAudit").checked = !!st.routerAuditLog;
+    $("sRouterMarkers").checked = !!st.routerLogMarkers;
+    $("sWatchEnabled").checked = !!st.watchEnabled;
+    $("sIdsAutoBan").checked = !!st.idsAutoBanEnabled;
+    $("sWatchInterval").value = st.watchIntervalSec || 60;
+    $("sAutoBanRouter").value = st.idsAutoBanRouter || "";
+    $("sAutoBanTimeout").value = st.idsAutoBanTimeout || "1d";
+    $("sAutoBanSev").value = st.idsAutoBanMinSeverity || "critical";
+    $("caStatusBadge").textContent = sData.caFilePresent ? "CA certificate stored" : "No custom CA certificate";
   }
 
   async function loadAudit() {
@@ -792,26 +1108,373 @@
     ).join("") || '<tr><td colspan="7" class="meta">No audit entries yet.</td></tr>';
   }
 
-  async function connect() {
-    const val = $("tokenInput").value.trim();
-    if (val) {
-      token = val;
-      sessionStorage.setItem("mcp_dash_token", token);
-    }
+  async function connect(bearer) {
+    $("connectBtn").disabled = true;
+    showError("");
     try {
-      await loadOverview();
-      $("logoutBtn").style.display = "inline-block";
-    } catch (e) { showError(e.message); }
+      const overview = await requestJson("/api/dashboard/overview", "GET", null, bearer, sessionController.signal);
+      renderOverview(overview);
+      token = bearer;
+      sessionStorage.setItem("mcp_dash_token", token);
+      $("connectForm").hidden = true;
+      $("tabs").hidden = false;
+      $("logoutBtn").hidden = false;
+      $("setupView").reset();
+      $("setupView").hidden = true;
+      $("tab-overview").hidden = false;
+      $("refreshOverview").hidden = false;
+      return true;
+    } catch (e) {
+      sessionStorage.removeItem("mcp_dash_token");
+      showError(e.message);
+      return false;
+    } finally {
+      $("tokenInput").value = "";
+      $("connectBtn").disabled = false;
+    }
   }
 
-  $("connectBtn").onclick = connect;
+  async function checkInitialSetup() {
+    const signal = sessionController.signal;
+    try {
+      const st = await requestJson("/api/dashboard/setup/status", "GET", null, "", signal);
+      if (token) return;
+      if (st.version) $("verPill").textContent = "v" + st.version;
+      if (st.requestHost) {
+        const hosts = $("setupAllowedHosts").value.split(",").map((s) => s.trim()).filter(Boolean);
+        if (!hosts.some((host) => host.toLowerCase() === st.requestHost.toLowerCase())) {
+          $("setupAllowedHosts").value = hosts.concat(st.requestHost).join(", ");
+        }
+      }
+      $("setupView").hidden = !st.setupRequired;
+      $("tab-overview").hidden = st.setupRequired;
+    } catch (_) {}
+  }
+
+  function optionalNumber(id) {
+    return Number.isFinite($(id).valueAsNumber) ? $(id).valueAsNumber : null;
+  }
+
+  function setupPayload() {
+    return {
+      setupCode: $("setupCode").value.trim(),
+      adminToken: $("setupAdminToken").value.trim() || null,
+      readonlyToken: $("setupRoToken").value.trim() || null,
+      ingestToken: $("setupIngestToken").value.trim() || null,
+      allowedHosts: $("setupAllowedHosts").value,
+      allowedClientIps: $("setupAllowedClientIps").value,
+      dashboardAllowedIps: $("setupDashboardIps").value,
+      ingestAllowedIps: $("setupIngestIps").value,
+      trustedProxies: $("setupTrustedProxies").value,
+      caPem: $("setupCaPem").value.trim() || null,
+      router: {
+        id: $("setupRouterId").value.trim(),
+        host: $("setupRouterHost").value.trim(),
+        username: $("setupRouterUser").value.trim(),
+        password: $("setupRouterPass").value,
+        readUsername: $("setupRouterReadUser").value.trim() || null,
+        readPassword: $("setupRouterReadPass").value || null,
+        transportPreference: $("setupRouterPref").value,
+        restEnabled: $("setupRouterRestEnabled").checked,
+        restProtocol: $("setupRouterRestProto").value,
+        restPort: optionalNumber("setupRouterRestPort"),
+        restTimeoutMs: optionalNumber("setupRouterRestTimeout"),
+        restTlsVerify: $("setupRouterRestTlsVerify").checked,
+        apiEnabled: $("setupRouterApiEnabled").checked,
+        apiTls: $("setupRouterApiTls").checked,
+        apiPort: optionalNumber("setupRouterApiPort"),
+        apiTimeoutMs: optionalNumber("setupRouterApiTimeout"),
+        apiTlsVerify: $("setupRouterApiTlsVerify").checked
+      }
+    };
+  }
+
+  async function runSetup(testOnly) {
+    if ($("setupSaveBtn").disabled || $("connectBtn").disabled || !$("setupView").reportValidity()) return;
+    showError("");
+    showOk("");
+    const testButton = $("setupTestBtn");
+    const saveButton = $("setupSaveBtn");
+    const signal = sessionController.signal;
+    testButton.disabled = true;
+    saveButton.disabled = true;
+    $("connectBtn").disabled = true;
+    $("setupProgress").textContent = testOnly ? "Testing the router connection…" : "Verifying the router and saving settings…";
+    try {
+      const path = testOnly ? "/api/dashboard/setup/test" : "/api/dashboard/setup";
+      const data = await requestJson(path, "POST", setupPayload(), "", signal);
+      if (testOnly) {
+        const protocol = data.protocol ? " over " + data.protocol.toUpperCase() : "";
+        showOk("Router connected" + protocol + (data.version ? " (RouterOS " + data.version + ")." : "."));
+        return;
+      }
+      $("setupView").reset();
+      $("setupView").hidden = true;
+      $("tab-overview").hidden = false;
+      if (typeof data.adminToken !== "string" || !data.adminToken) throw new Error("Gateway response is missing the administrator token.");
+      const connected = await connect(data.adminToken);
+      showSecretBanner("Administrator Bearer token", data.adminToken);
+      if (data.restartRequired) showOk("Setup saved. Restart the container to apply the saved settings.");
+      else if (connected) showOk("Setup saved.");
+    } catch (e) {
+      if (!signal.aborted) showError(e.message);
+    } finally {
+      $("setupProgress").textContent = "";
+      testButton.disabled = false;
+      saveButton.disabled = false;
+      $("connectBtn").disabled = false;
+    }
+  }
+
+  $("setupTestBtn").onclick = () => runSetup(true);
+  $("setupView").onsubmit = (event) => {
+    event.preventDefault();
+    runSetup(false);
+  };
+
+  function resetRouterForm() {
+    $("routerForm").reset();
+    $("routerFormTitle").textContent = "Add router";
+    $("rId").readOnly = false;
+    $("rPass").placeholder = "";
+    $("rReadPass").placeholder = "";
+    $("routerOptions").open = false;
+    $("routerTestResult").textContent = "";
+    updatePortHints("rRestProto", "rApiTls", "rRestPort", "rApiPort");
+  }
+
+  function updatePortHints(restProtocolId, apiTlsId, restPortId, apiPortId) {
+    $(restPortId).placeholder = $(restProtocolId).value === "https" ? "443" : "80";
+    $(apiPortId).placeholder = $(apiTlsId).checked ? "8729" : "8728";
+  }
+
+  for (const form of [
+    { restProtocol: "setupRouterRestProto", apiTls: "setupRouterApiTls", restPort: "setupRouterRestPort", apiPort: "setupRouterApiPort" },
+    { restProtocol: "rRestProto", apiTls: "rApiTls", restPort: "rRestPort", apiPort: "rApiPort" }
+  ]) {
+    const update = () => updatePortHints(form.restProtocol, form.apiTls, form.restPort, form.apiPort);
+    $(form.restProtocol).addEventListener("change", update);
+    $(form.apiTls).addEventListener("change", update);
+  }
+  for (const id of ["setupView", "routerForm"]) {
+    $(id).addEventListener("invalid", (event) => {
+      const options = event.target.closest("details");
+      if (options) options.open = true;
+    }, true);
+  }
+
+  $("newRouterFormBtn").onclick = () => {
+    resetRouterForm();
+    $("rId").focus();
+  };
+
+  $("routerForm").onsubmit = async (event) => {
+    event.preventDefault();
+    const button = $("saveRouterBtn");
+    button.disabled = true;
+    try {
+      const payload = {
+        id: $("rId").value.trim(),
+        host: $("rHost").value.trim(),
+        username: $("rUser").value.trim(),
+        password: $("rPass").value || null,
+        readUsername: $("rReadUser").value.trim() || null,
+        readPassword: $("rReadPass").value || null,
+        clearReadAccount: !$("rReadUser").value.trim(),
+        tags: $("rTags").value.split(",").map((x) => x.trim()).filter(Boolean),
+        description: $("rDesc").value.trim() || null,
+        transportPreference: $("rPref").value,
+        restEnabled: $("rRestEnabled").checked,
+        restProtocol: $("rRestProto").value,
+        restPort: optionalNumber("rRestPort"),
+        restBasePath: $("rRestBasePath").value.trim(),
+        restTimeoutMs: optionalNumber("rRestTimeout"),
+        restTlsVerify: $("rRestTlsVerify").checked,
+        apiEnabled: $("rApiEnabled").checked,
+        apiTls: $("rApiTls").checked,
+        apiPort: optionalNumber("rApiPort"),
+        apiTimeoutMs: optionalNumber("rApiTimeout"),
+        apiTlsVerify: $("rApiTlsVerify").checked,
+        makeDefault: $("rMakeDefault").checked
+      };
+      await api("/api/dashboard/routers", "POST", payload);
+      resetRouterForm();
+      showOk("Router " + payload.id + " saved.");
+      await Promise.all([loadSettingsTab(), loadOverview()]);
+    } catch (e) {
+      showError(e.message);
+    } finally {
+      button.disabled = false;
+    }
+  };
+
+  $("cfgRouterTable").onclick = async (e) => {
+    const btn = e.target.closest("button[data-r-action]");
+    if (!btn) return;
+    const act = btn.dataset.rAction, id = btn.dataset.id;
+    try {
+      if (act === "edit") {
+        const r = loadedRoutersCache.find((x) => x.id === id);
+        if (!r) return;
+        resetRouterForm();
+        $("routerFormTitle").textContent = "Edit router " + r.id;
+        $("rId").value = r.id;
+        $("rId").readOnly = true;
+        $("rHost").value = r.host; $("rUser").value = r.username;
+        $("rPass").placeholder = r.hasPassword ? "Leave blank to keep the saved password" : "";
+        $("rReadUser").value = r.readUsername || "";
+        $("rReadPass").placeholder = r.hasReadPassword ? "Leave blank to keep the saved password" : "";
+        $("rTags").value = (r.tags || []).join(", "); $("rDesc").value = r.description || "";
+        $("rPref").value = r.transportPreference; $("rRestProto").value = r.rest.protocol;
+        $("rRestPort").value = r.rest.port ?? ""; $("rApiPort").value = r.api.port ?? "";
+        $("rRestBasePath").value = r.rest.basePath;
+        $("rRestTimeout").value = r.rest.timeoutMs; $("rApiTimeout").value = r.api.timeoutMs;
+        $("rRestEnabled").checked = r.rest.enabled; $("rApiEnabled").checked = r.api.enabled;
+        $("rApiTls").checked = r.api.tls; $("rMakeDefault").checked = r.isDefault;
+        $("rRestTlsVerify").checked = r.rest.tlsVerify;
+        $("rApiTlsVerify").checked = r.api.tlsVerify;
+        updatePortHints("rRestProto", "rApiTls", "rRestPort", "rApiPort");
+        $("rHost").focus();
+      } else if (act === "default") {
+        await api("/api/dashboard/routers/" + encodeURIComponent(id) + "/default", "POST");
+        showOk("Default router set to '" + id + "'.");
+        await Promise.all([loadSettingsTab(), loadOverview()]);
+      } else if (act === "delete") {
+        if (!confirm("Delete router '" + id + "'?")) return;
+        await api("/api/dashboard/routers/" + encodeURIComponent(id), "DELETE");
+        showOk("Router '" + id + "' removed.");
+        await Promise.all([loadSettingsTab(), loadOverview()]);
+      } else if (act === "test") {
+        $("routerTestResult").textContent = "Testing '" + id + "'...";
+        const tr = await api("/api/dashboard/routers/" + encodeURIComponent(id) + "/test", "POST");
+        $("routerTestResult").textContent = (tr.ok ? "OK" : "FAILED") +
+          " | REST: " + (tr.restOk ? ("OK " + (tr.identity || "") + " " + (tr.version || "")) : (tr.restError || "off")) +
+          " | API: " + (tr.apiOk ? "OK" : (tr.apiError || "off"));
+      }
+    } catch (err) { showError(err.message); }
+  };
+
+  $("createPolicyBtn").onclick = async () => {
+    try {
+      const res = await api("/api/dashboard/policies", "POST", {
+        id: $("pId").value.trim() || null,
+        label: $("pLabel").value.trim() || null,
+        role: $("pRole").value,
+        token: $("pToken").value.trim() || null,
+        denyPowerActions: $("pDenyPower").checked
+      });
+      $("pId").value = ""; $("pLabel").value = ""; $("pToken").value = "";
+      if (res.generatedToken) {
+        showSecretBanner("Bearer token for " + res.policy.id + " (" + res.policy.role + ")", res.generatedToken);
+      }
+      showOk("Access policy saved.");
+      await loadSettingsTab();
+    } catch (e) { showError(e.message); }
+  };
+
+  $("policyTable").onclick = async (e) => {
+    const btn = e.target.closest("button[data-p-action]");
+    if (!btn) return;
+    const act = btn.dataset.pAction, id = btn.dataset.id;
+    try {
+      if (act === "toggle") {
+        await api("/api/dashboard/policies/" + encodeURIComponent(id) + "/toggle", "POST", { enabled: btn.dataset.next === "true" });
+        await loadSettingsTab();
+      } else if (act === "delete") {
+        if (!confirm("Revoke token '" + id + "'?")) return;
+        await api("/api/dashboard/policies/" + encodeURIComponent(id), "DELETE");
+        showOk("Token revoked.");
+        await loadSettingsTab();
+      }
+    } catch (err) { showError(err.message); }
+  };
+
+  $("saveSettingsBtn").onclick = async () => {
+    try {
+      await api("/api/dashboard/settings", "POST", {
+        allowedHosts: $("sAllowedHosts").value,
+        allowedClientIps: $("sAllowedClientIps").value,
+        dashboardAllowedIps: $("sDashboardIps").value,
+        ingestAllowedIps: $("sIngestIps").value,
+        trustedProxies: $("sTrustedProxies").value,
+        allowedOrigins: $("sAllowedOrigins").value,
+        readOnlyMode: $("sReadOnly").checked,
+        denyPowerActions: $("sDenyPower").checked,
+        routerAuditLog: $("sRouterAudit").checked,
+        routerLogMarkers: $("sRouterMarkers").checked,
+        watchEnabled: $("sWatchEnabled").checked,
+        watchIntervalSec: parseInt($("sWatchInterval").value, 10) || 60,
+        idsAutoBanEnabled: $("sIdsAutoBan").checked,
+        idsAutoBanRouter: $("sAutoBanRouter").value.trim() || null,
+        idsAutoBanTimeout: $("sAutoBanTimeout").value.trim() || "1d",
+        idsAutoBanMinSeverity: $("sAutoBanSev").value
+      });
+      showOk("Gateway settings saved.");
+      await loadOverview();
+      if (!$("settingsTabBtn").hidden) await loadSettingsTab();
+    } catch (e) { showError(e.message); }
+  };
+
+  $("saveCaBtn").onclick = async () => {
+    try {
+      const res = await api("/api/dashboard/ca", "POST", {
+        pem: $("caPemInput").value,
+        applyToRouters: $("caApplyAll").checked
+      });
+      $("caPemInput").value = "";
+      if (res.ok) showOk("CA certificate saved.");
+      await loadSettingsTab();
+    } catch (e) { showError(e.message); }
+  };
+
+  $("connectForm").onsubmit = (event) => {
+    event.preventDefault();
+    if (!$("connectBtn").disabled) connect($("tokenInput").value.trim());
+  };
   $("logoutBtn").onclick = () => {
+    sessionController.abort();
+    sessionController = new AbortController();
     token = "";
     sessionStorage.removeItem("mcp_dash_token");
-    $("tokenInput").value = "";
+    $("connectForm").reset();
+    $("connectForm").hidden = false;
+    $("logoutBtn").hidden = true;
     $("scopePill").textContent = "locked";
     $("scopePill").className = "pill";
-    $("logoutBtn").style.display = "none";
+    $("tabs").hidden = true;
+    $("settingsTabBtn").hidden = true;
+    $("refreshOverview").hidden = true;
+    document.querySelectorAll("#tabs button").forEach((button) => {
+      button.classList.toggle("active", button.dataset.tab === "overview");
+    });
+    document.querySelectorAll(".tab").forEach((tab) => {
+      tab.classList.toggle("active", tab.id === "tab-overview");
+    });
+    clearSecretBanner();
+    closeModal();
+    resetRouterForm();
+    $("tab-settings").querySelectorAll("input, select, textarea").forEach((field) => {
+      if (field.form) return;
+      if (field.type === "checkbox") field.checked = field.defaultChecked;
+      else if (field.tagName === "SELECT") field.selectedIndex = 0;
+      else field.value = field.defaultValue;
+    });
+    $("topoWrapper").classList.remove("fullscreen");
+    for (const id of ["routerGrid", "auditContainer", "topoScene", "rGwHint", "caStatusBadge"]) {
+      $(id)?.replaceChildren();
+    }
+    for (const id of ["snapTable", "incTable", "logTable", "cfgRouterTable", "policyTable"]) {
+      $(id).querySelector("tbody").replaceChildren();
+    }
+    dashboardStatus.forEach((id, index) => { $(id).textContent = initialStatus[index]; });
+    loadedRoutersCache = [];
+    overviewRouters = [];
+    lastTopoData = null;
+    lastMermaid = "";
+    showError("");
+    showOk("");
+    $("tokenInput").focus();
+    checkInitialSetup();
   };
   $("refreshOverview").onclick = () => loadOverview().catch((e) => showError(e.message));
   $("runAuditBtn").onclick = () => loadAudit().catch((e) => showError(e.message));
@@ -853,12 +1516,17 @@
       if (tab === "snapshots") loadSnapshots().catch((e) => showError(e.message));
       if (tab === "incidents") loadIncidents().catch((e) => showError(e.message));
       if (tab === "logs") loadLogs().catch((e) => showError(e.message));
+      if (tab === "settings") loadSettingsTab().catch((e) => showError(e.message));
     };
   });
 
-  if (token) {
-    $("tokenInput").value = token;
-    connect();
+  const storedToken = sessionStorage.getItem("mcp_dash_token");
+  if (storedToken) {
+    connect(storedToken).then((connected) => {
+      if (!connected) checkInitialSetup();
+    });
+  } else {
+    checkInitialSetup();
   }
 })();
 </script>

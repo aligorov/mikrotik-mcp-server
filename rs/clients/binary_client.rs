@@ -68,7 +68,10 @@ impl ServerCertVerifier for NoCertVerifier {
 }
 
 #[allow(deprecated)]
-fn build_tls_connector(profile: &RouterProfile) -> Result<TlsConnector, MikroTikError> {
+fn build_tls_connector(
+    profile: &RouterProfile,
+    root_ca_pem: Option<&str>,
+) -> Result<TlsConnector, MikroTikError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
@@ -84,16 +87,20 @@ fn build_tls_connector(profile: &RouterProfile) -> Result<TlsConnector, MikroTik
             .with_no_client_auth()
     } else {
         let mut roots = RootCertStore::empty();
-        if let Some(ca_path) = &profile.api.ca_cert_path {
-            let file = File::open(ca_path).map_err(|_| {
+        if root_ca_pem.is_some() || profile.api.ca_cert_path.is_some() {
+            let mut reader: Box<dyn std::io::BufRead> = if let Some(ca_path) = &profile.api.ca_cert_path {
+                let file = File::open(ca_path).map_err(|_| {
                 MikroTikError::new(
                     "Unable to read configured Binary API CA certificate.",
                     MikroTikProtocol::Api,
                 )
                 .with_router(&profile.id)
                 .with_hint("Check api.caCertPath points to a readable CA certificate file.")
-            })?;
-            let mut reader = BufReader::new(file);
+                })?;
+                Box::new(BufReader::new(file))
+            } else {
+                Box::new(root_ca_pem.unwrap_or_default().as_bytes())
+            };
             let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| {
@@ -183,14 +190,20 @@ pub struct ApiStreamResult {
 
 pub struct RouterOsBinaryClient {
     profile: RouterProfile,
+    root_ca_pem: Option<String>,
     conn_lock: AsyncMutex<Option<Arc<ActiveConnection>>>,
     tag_counter: AtomicU64,
 }
 
 impl RouterOsBinaryClient {
     pub fn new(profile: RouterProfile) -> Self {
+        Self::with_root_ca(profile, None)
+    }
+
+    pub(crate) fn with_root_ca(profile: RouterProfile, root_ca_pem: Option<String>) -> Self {
         Self {
             profile,
+            root_ca_pem,
             conn_lock: AsyncMutex::new(None),
             tag_counter: AtomicU64::new(0),
         }
@@ -448,7 +461,7 @@ impl RouterOsBinaryClient {
         let _ = tcp.set_nodelay(true);
 
         let active = if api.tls {
-            let connector = build_tls_connector(&self.profile)?;
+            let connector = build_tls_connector(&self.profile, self.root_ca_pem.as_deref())?;
             let clean_host = self
                 .profile
                 .host

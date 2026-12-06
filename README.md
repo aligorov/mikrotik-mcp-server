@@ -6,6 +6,26 @@ Supports **stdio** (default for Claude Desktop, Cursor, Codex) and **Streamable 
 
 ---
 
+## First-time setup in the dashboard
+
+For a fresh RouterOS `/app` installation, open the app’s HTTPS dashboard at `/dashboard`. In **WinBox → Files**, find `setup-code.txt` in the app’s `mcp-data` folder and choose **Download**. For example, the file may be under `usb2/apps/A-mikrotik-mcp/mcp-data/`. Each gateway restart before setup replaces the code. [RouterOS Files](https://manual.mikrotik.com/docs/system-information-and-utilities/files/)
+
+For a local Docker Compose installation, use the commands below to start the gateway and read the setup code.
+
+```bash
+docker compose up -d --build
+docker compose cp mikrotik-mcp-gateway:/app/data/setup-code.txt ./setup-code.txt
+```
+
+Open [the local dashboard](http://127.0.0.1:3000/dashboard) from the Docker host.
+
+1. Open the downloaded file and enter the code.
+2. Enter the first router’s management IP address and RouterOS API credentials. Use `auto` if the container’s detected default gateway IP belongs to that router. Select **Test connection**.
+3. Select **Save setup** and copy the Admin Bearer token displayed in the browser. Use that token to reconnect to the dashboard and authenticate to `/mcp`.
+4. Open **Settings & Routers** to manage router profiles, token roles and IP allowlists.
+
+The gateway stores router profiles, settings and Bearer token hashes in SQLite. It removes `setup-code.txt` after successful setup. Keep the existing `mcp-data` volume when upgrading. An unconfigured `3.0.0` installation with its original automatic token opens the wizard after upgrade. A configured gateway continues to use its current Admin Bearer token. If an existing Docker Compose router profile refers to a CA under `/app/config`, keep its previous config mount until switching that profile to the uploaded SQLite CA in Settings.
+
 ## Quick Start (Claude Desktop / Cursor)
 
 Add the gateway directly to your Claude Desktop (`claude_desktop_config.json`) or Cursor MCP settings:
@@ -65,7 +85,7 @@ On each target MikroTik router:
 
 ---
 
-## Build & Verification (`v3.0.0` Rust)
+## Build & Verification (Rust)
 
 ```bash
 cargo build --release
@@ -76,8 +96,9 @@ cargo test --test parity
 
 ## Configuration
 
-### 1. Gateway Environment (`.env`)
-Copy `.env.example` to `.env` (or pass environment variables / CLI flags):
+### 1. Legacy startup options
+
+The following options apply to existing installations that supply settings or credentials at startup. For a fresh container, use the dashboard setup above.
 
 - `--http` / `MCP_TRANSPORT=http` (default), `--host` (`MCP_HOST=127.0.0.1`), `--port` (`MCP_PORT=3000`), `--path` (`MCP_PATH=/mcp`), `--config` (`MIKROTIK_CONFIG_PATH`)
 - `--stdio` / `MCP_TRANSPORT=stdio` for local stdio MCP hosts
@@ -137,18 +158,11 @@ Alternatives:
 - `MIKROTIK_ROUTERS_JSON`: inline JSON array of router profiles or `{ defaultRouter, routers: { ... } }` map.
 - Single-router quick fallback: `MIKROTIK_HOST`, `MIKROTIK_USERNAME`, `MIKROTIK_PASSWORD`, `MIKROTIK_TLS_VERIFY`, `MIKROTIK_REST_PROTOCOL`, `MIKROTIK_API_TLS`, etc.
 
-### Container & Docker Compose Deployment
+### Container storage
 
-The multi-arch container image (`linux/arm64`, `linux/amd64`) is built on **`FROM scratch`** around a statically linked Rust `musl` binary (`+crt-static` + `mimalloc`) with built-in `--entrypoint` and `--healthcheck`, root CA bundle, and `tzdata` (~3.74 MB compressed download / ~11.7 MB unpacked Docker size, ~10.2 MiB idle RAM), runs as non-root UID/GID `10001:10001`, exposes PID 1 `SIGTERM` handling for clean SQLite WAL checkpoints on MikroTik `/container`, and supports `read_only: true` root filesystems (`TMPDIR=/tmp`, `SQLITE_TMPDIR=/tmp`):
+The `linux/arm64` and `linux/amd64` images run the static Rust binary as UID/GID `10001:10001` with a read-only root filesystem and writable `/tmp`. The process handles `SIGTERM` to close the SQLite WAL on shutdown.
 
-```bash
-docker compose up -d --build
-```
-
-- `/app/data` must be writable by UID `10001` (SQLite `gateway.db`, `incidents.db`, `.bearer_token`, snapshots, and JSONL audit log).
-- `/app/config` can be mounted read-only (`./config:/app/config:ro`) with `routers.yaml` and `ca.pem`; when `/app/config` is read-only, `MIKROTIK_PERSIST_PATH` automatically falls back to `/app/data/routers.yaml` while SQLite (`gateway.db`) remains the primary single source of truth.
-- All secret variables (`MCP_BEARER_TOKEN`, `MCP_READONLY_TOKENS`, `MCP_INGEST_TOKENS`, `MIKROTIK_PASSWORD`, `MIKROTIK_READ_PASSWORD`, `MCP_ALERT_WEBHOOK_SECRET`) also support `<VAR>_FILE=/run/secrets/...` mounts.
-- Set `MCP_STRIP_ENV=true` (or launch with `--container-import` + `--container-run`) to scrub sensitive `MIKROTIK_*` / `MCP_*` environment variables after seeding SQLite.
+Docker Compose publishes the dashboard on `127.0.0.1:3000`. Its `mcp-data` volume mounts at `/app/data` and contains `gateway.db`, `incidents.db`, snapshots and the audit log. On RouterOS, preserve the existing `/app/data` mount when updating the container and keep it writable by UID `10001`.
 
 ### Start Server
 

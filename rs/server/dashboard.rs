@@ -1,8 +1,19 @@
+use crate::clients::binary_client::{ApiCommandOptions, RouterOsBinaryClient};
+use crate::clients::rest_client::{value_to_ros_maps, RouterOsRestClient};
 use crate::clients::{QueryMenuOptions, RequestedProtocol};
+use crate::config::{
+    detect_linux_gateway_ip, ApiConfig, GatewayRuntimeConfig, RestConfig, RouterProfile,
+    TransportPreference,
+};
+use crate::errors::{AppError, AppResult};
 use crate::logging::McpAuditEntry;
 use crate::ros_val::{now_iso, RosMapExt};
-use crate::server::http_gateway::{check_bearer_auth, check_ip_whitelist, GatewayHttpState};
+use crate::server::http_gateway::{
+    build_host_validation_policy, check_bearer_auth, check_ip_whitelist, GatewayHttpState,
+};
+use crate::server::ip_filter::parse_ip;
 use crate::snapshots::{compute_unified_diff, SaveSnapshotInput};
+use crate::storage::{GatewayDatabase, InitialGatewaySetup, InitialSetupResult};
 use crate::tools::helpers::{export_full_router_config, ExportRouterConfigOptions};
 use crate::{server_version, SERVER_NAME};
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
@@ -10,18 +21,33 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use rand::RngCore;
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
 
 pub fn dashboard_router() -> Router<Arc<GatewayHttpState>> {
     Router::new()
         .route("/dashboard", get(get_dashboard_html))
+        .route("/api/dashboard/setup/status", get(get_setup_status))
+        .route("/api/dashboard/setup/test", post(post_setup_test))
+        .route("/api/dashboard/setup", post(post_setup))
         .route("/api/dashboard/overview", get(get_overview))
+        .route("/api/dashboard/routers", get(get_routers).post(post_router_upsert))
+        .route("/api/dashboard/routers/{router_id}", delete(delete_router))
+        .route("/api/dashboard/routers/{router_id}/default", post(post_router_default))
+        .route("/api/dashboard/routers/{router_id}/test", post(post_router_test))
+        .route("/api/dashboard/policies", get(get_policies).post(post_policy_upsert))
+        .route("/api/dashboard/policies/{id}/toggle", post(post_policy_toggle))
+        .route("/api/dashboard/policies/{id}", delete(delete_policy))
+        .route("/api/dashboard/settings", get(get_settings).post(post_settings))
+        .route("/api/dashboard/ca", post(post_ca_cert))
         .route("/api/dashboard/audit", get(get_audit))
         .route("/api/dashboard/topology", get(get_topology))
         .route("/api/dashboard/snapshots", get(get_snapshots))
@@ -55,9 +81,10 @@ fn guard_dashboard(
     headers: &HeaderMap,
     require_auth: bool,
 ) -> Result<bool, Response> {
+    let sec = state.security.read().unwrap().clone();
     if let Some(resp) = check_ip_whitelist(
-        &state.dashboard_allowed_ips,
-        &state.trusted_proxies,
+        &sec.dashboard_allowed_ips,
+        &sec.trusted_proxies,
         addr.map(|a| a.ip()),
         method,
         path,
@@ -69,7 +96,7 @@ fn guard_dashboard(
     }
 
     if !require_auth {
-        return Ok(state.global_read_only);
+        return Ok(sec.global_read_only);
     }
 
     let auth = check_bearer_auth(
@@ -79,11 +106,23 @@ fn guard_dashboard(
         false,
     )?;
 
-    let is_ro = state.global_read_only
+    let is_ro = sec.global_read_only
         || state.manager.get_effective_access_mode("admin") == "readonly"
         || (!auth.scopes.iter().any(|s| s == "mikrotik:admin")
             && auth.scopes.iter().any(|s| s == "mikrotik:read"));
     Ok(is_ro)
+}
+
+fn guard_dashboard_admin(
+    state: &GatewayHttpState,
+    addr: Option<SocketAddr>,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    guard_dashboard(state, addr, method, path, headers, false)?;
+    check_bearer_auth(state, headers, &["mikrotik:admin"], false)?;
+    Ok(())
 }
 
 async fn get_dashboard_html(
@@ -172,6 +211,7 @@ async fn get_overview(
             "service": SERVER_NAME,
             "version": server_version(),
             "accessMode": if is_ro { "readonly" } else { "admin" },
+            "canManageSettings": check_bearer_auth(&state, &headers, &["mikrotik:admin"], false).is_ok(),
             "defaultRouter": default_id,
             "routers": routers,
             "watcher": state.manager.fleet_watcher.get_status(),
@@ -964,4 +1004,1435 @@ async fn get_audit_log(
         .take(100)
         .collect();
     (StatusCode::OK, Json(serde_json::json!({ "entries": entries }))).into_response()
+}
+
+fn random_hex_token(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    rand::thread_rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+fn parse_string_list_val(val: Option<&Value>) -> Vec<String> {
+    let Some(v) = val else {
+        return Vec::new();
+    };
+    match v {
+        Value::String(s) => s
+            .split([',', ';', '\n'])
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(ToString::to_string)
+            .collect(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|x| x.as_str())
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(ToString::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn validate_cidr_rules(rules: &[String], field_name: &str) -> AppResult<()> {
+    for raw in rules {
+        let entry = raw.trim();
+        if let Some((ip_part, prefix_str)) = entry.split_once('/') {
+            let parsed = parse_ip(ip_part.trim()).ok_or_else(|| {
+                AppError::validation(format!("Invalid CIDR IP '{entry}' in {field_name}"))
+            })?;
+            let max_bits: u8 = if parsed.version == 4 { 32 } else { 128 };
+            let prefix: u8 = prefix_str.trim().parse().map_err(|_| {
+                AppError::validation(format!("Invalid CIDR prefix '{entry}' in {field_name}"))
+            })?;
+            if prefix > max_bits {
+                return Err(AppError::validation(format!(
+                    "CIDR prefix out of range in {field_name}: '{entry}'"
+                )));
+            }
+        } else if parse_ip(entry).is_none() {
+            return Err(AppError::validation(format!(
+                "Invalid IP/CIDR '{entry}' in {field_name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_ca_pem(pem: &str) -> AppResult<String> {
+    let certs = rustls_pemfile::certs(&mut pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| AppError::validation(format!("Invalid X.509 PEM certificate: {e}")))?;
+    if certs.is_empty() {
+        return Err(AppError::validation("Enter at least one X.509 CA certificate."));
+    }
+
+    let mut roots = rustls::RootCertStore::empty();
+    let mut normalized = String::new();
+    for cert in certs {
+        roots
+            .add(cert.clone())
+            .map_err(|e| AppError::validation(format!("Invalid root CA certificate: {e}")))?;
+        normalized.push_str("-----BEGIN CERTIFICATE-----\n");
+        let encoded = STANDARD.encode(cert.as_ref());
+        for start in (0..encoded.len()).step_by(64) {
+            normalized.push_str(&encoded[start..(start + 64).min(encoded.len())]);
+            normalized.push('\n');
+        }
+        normalized.push_str("-----END CERTIFICATE-----\n");
+    }
+    Ok(normalized)
+}
+
+fn err_response(err: AppError) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": err.to_string() })),
+    )
+        .into_response()
+}
+
+fn sanitize_router_for_ui(p: &RouterProfile, default_id: Option<&str>) -> Value {
+    serde_json::json!({
+        "id": p.id,
+        "isDefault": default_id == Some(p.id.as_str()),
+        "host": p.host,
+        "description": p.description,
+        "tags": p.tags,
+        "transportPreference": p.transport_preference,
+        "username": p.username,
+        "hasPassword": !p.password.is_empty(),
+        "readUsername": p.read_username,
+        "hasReadPassword": p.read_password.as_ref().is_some_and(|s| !s.is_empty()),
+        "rest": {
+            "enabled": p.rest.enabled,
+            "protocol": p.rest.protocol,
+            "port": p.rest.port,
+            "resolvedPort": p.rest.resolved_port(),
+            "basePath": p.rest.base_path,
+            "tlsVerify": p.rest.tls_verify,
+            "caCertPath": p.rest.ca_cert_path,
+            "timeoutMs": p.rest.timeout_ms,
+        },
+        "api": {
+            "enabled": p.api.enabled,
+            "tls": p.api.tls,
+            "port": p.api.port,
+            "resolvedPort": p.api.resolved_port(),
+            "tlsVerify": p.api.tls_verify,
+            "caCertPath": p.api.ca_cert_path,
+            "timeoutMs": p.api.timeout_ms,
+        }
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DashboardRouterPayload {
+    pub id: String,
+    pub host: String,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub transport_preference: Option<String>,
+    pub username: String,
+    pub password: Option<String>,
+    pub read_username: Option<String>,
+    pub read_password: Option<String>,
+    pub clear_read_account: Option<bool>,
+    pub rest_enabled: Option<bool>,
+    pub rest_protocol: Option<String>,
+    pub rest_port: Option<u16>,
+    pub rest_base_path: Option<String>,
+    pub tls_verify: Option<bool>,
+    pub rest_tls_verify: Option<bool>,
+    pub api_tls_verify: Option<bool>,
+    pub rest_timeout_ms: Option<u64>,
+    pub api_timeout_ms: Option<u64>,
+    pub api_enabled: Option<bool>,
+    pub api_tls: Option<bool>,
+    pub api_port: Option<u16>,
+    pub ca_cert_path: Option<String>,
+    pub make_default: Option<bool>,
+}
+
+fn build_profile_from_payload(
+    state: &GatewayHttpState,
+    payload: DashboardRouterPayload,
+) -> AppResult<RouterProfile> {
+    let id = payload.id.trim().to_string();
+    let raw_host = payload.host.trim();
+    let host = if raw_host.eq_ignore_ascii_case("auto") {
+        detect_linux_gateway_ip().ok_or_else(|| {
+            AppError::validation(
+                "Could not auto-detect gateway IP from /proc/net/route; please enter router IP or hostname explicitly.",
+            )
+        })?
+    } else {
+        raw_host.to_string()
+    };
+
+    let existing = state.manager.registry.resolve(Some(&id)).ok();
+    let username = payload.username.trim().to_string();
+    if username.is_empty() {
+        return Err(AppError::validation("Router username is required."));
+    }
+
+    let password = match payload.password.as_deref() {
+        Some(pw) if !pw.is_empty() => pw.to_string(),
+        _ => existing
+            .as_ref()
+            .map(|e| e.password.clone())
+            .unwrap_or_default(),
+    };
+
+    let (read_username, read_password) = if payload.clear_read_account.unwrap_or(false) {
+        (None, None)
+    } else {
+        let ru = payload
+            .read_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| existing.as_ref().and_then(|e| e.read_username.clone()));
+        let rp = if ru.is_some() {
+            match payload.read_password.as_deref() {
+                Some(pw) if !pw.is_empty() => Some(pw.to_string()),
+                _ => existing.as_ref().and_then(|e| e.read_password.clone()),
+            }
+        } else {
+            None
+        };
+        (ru, rp)
+    };
+
+    let specified_ca = payload
+        .ca_cert_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let pref = match payload.transport_preference.as_deref() {
+        Some(s) if !s.trim().is_empty() => TransportPreference::parse_str(s)?,
+        _ => existing
+            .as_ref()
+            .map(|e| e.transport_preference)
+            .unwrap_or(TransportPreference::Auto),
+    };
+
+    let rest_proto = match payload
+        .rest_protocol
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("http") => "http".to_string(),
+        Some("https") => "https".to_string(),
+        _ => existing
+            .as_ref()
+            .map(|e| e.rest.protocol.clone())
+            .unwrap_or_else(|| "https".to_string()),
+    };
+
+    let profile = RouterProfile {
+        id,
+        host,
+        description: payload
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        tags: payload
+            .tags
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+        transport_preference: pref,
+        username,
+        password,
+        read_username,
+        read_password,
+        rest: RestConfig {
+            enabled: payload
+                .rest_enabled
+                .unwrap_or_else(|| existing.as_ref().map(|e| e.rest.enabled).unwrap_or(true)),
+            protocol: rest_proto,
+            port: payload
+                .rest_port
+                .or_else(|| existing.as_ref().and_then(|e| e.rest.port)),
+            base_path: payload
+                .rest_base_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| existing.as_ref().map(|e| e.rest.base_path.clone()))
+                .unwrap_or_else(|| "/rest".to_string()),
+            tls_verify: payload.rest_tls_verify.or(payload.tls_verify)
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.rest.tls_verify)),
+            ca_cert_path: specified_ca.clone()
+                .or_else(|| existing.as_ref().and_then(|e| e.rest.ca_cert_path.clone())),
+            timeout_ms: payload.rest_timeout_ms
+                .or_else(|| existing.as_ref().map(|e| e.rest.timeout_ms))
+                .unwrap_or(30_000),
+        },
+        api: ApiConfig {
+            enabled: payload
+                .api_enabled
+                .unwrap_or_else(|| existing.as_ref().map(|e| e.api.enabled).unwrap_or(true)),
+            tls: payload
+                .api_tls
+                .unwrap_or_else(|| existing.as_ref().map(|e| e.api.tls).unwrap_or(true)),
+            port: payload
+                .api_port
+                .or_else(|| existing.as_ref().and_then(|e| e.api.port)),
+            tls_verify: payload.api_tls_verify.or(payload.tls_verify)
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.api.tls_verify)),
+            ca_cert_path: specified_ca
+                .or_else(|| existing.as_ref().and_then(|e| e.api.ca_cert_path.clone())),
+            timeout_ms: payload.api_timeout_ms
+                .or_else(|| existing.as_ref().map(|e| e.api.timeout_ms))
+                .unwrap_or(15_000),
+        },
+    };
+    profile.validate()?;
+    Ok(profile)
+}
+
+async fn get_setup_status(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = guard_dashboard(
+        &state,
+        Some(addr),
+        &Method::GET,
+        "/api/dashboard/setup/status",
+        &headers,
+        false,
+    ) {
+        return resp;
+    }
+    let setup_required = state
+        .manager
+        .db
+        .as_ref()
+        .is_some_and(|d| d.is_setup_required(state.allow_insecure_no_auth));
+    let req_host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let req_hostname = url::Url::parse(&format!("http://{req_host}"))
+        .ok()
+        .and_then(|u| u.host_str().map(ToString::to_string));
+
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "setupRequired": setup_required,
+            "version": server_version(),
+            "requestHost": req_hostname,
+        })),
+    )
+        .into_response()
+}
+
+fn setup_error(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "error": message })),
+    )
+        .into_response()
+}
+
+fn setup_closed() -> Response {
+    setup_error(
+        StatusCode::CONFLICT,
+        "Initial setup has already been completed. Sign in with an admin Bearer token.",
+    )
+}
+
+fn setup_invalid_code() -> Response {
+    setup_error(
+        StatusCode::FORBIDDEN,
+        "Invalid initial setup code. Open the current setup-code.txt in the gateway data volume.",
+    )
+}
+
+fn authorize_initial_setup(
+    state: &GatewayHttpState,
+    addr: SocketAddr,
+    path: &str,
+    headers: &HeaderMap,
+    body: &Value,
+) -> Result<(Arc<GatewayDatabase>, String), Response> {
+    guard_dashboard(state, Some(addr), &Method::POST, path, headers, false)?;
+    let Some(db) = &state.manager.db else {
+        return Err(setup_error(StatusCode::SERVICE_UNAVAILABLE, "Gateway database is unavailable."));
+    };
+    if !db.is_setup_required(state.allow_insecure_no_auth) {
+        return Err(setup_closed());
+    }
+    let code = body.get("setupCode").and_then(Value::as_str).unwrap_or("").trim();
+    if !db.verify_setup_code(code) {
+        return Err(setup_invalid_code());
+    }
+    Ok((Arc::clone(db), code.to_string()))
+}
+
+fn initial_router(
+    state: &GatewayHttpState,
+    body: &Value,
+) -> AppResult<(RouterProfile, Option<String>)> {
+    let router = body
+        .get("router")
+        .ok_or_else(|| AppError::validation("Enter the MikroTik IP address, login, and password."))?;
+    let payload: DashboardRouterPayload = serde_json::from_value(router.clone())
+        .map_err(|e| AppError::validation(format!("Invalid router settings: {e}")))?;
+    if payload.password.as_deref().is_none_or(str::is_empty) {
+        return Err(AppError::validation("Enter the MikroTik password."));
+    }
+    if payload.ca_cert_path.is_some() {
+        return Err(AppError::validation("Provide the CA certificate as PEM."));
+    }
+
+    let mut profile = build_profile_from_payload(state, payload)?;
+    // Parse a host component only. The transport and port are independent fields.
+    if profile.host.parse::<std::net::IpAddr>().is_err() {
+        let host = url::Host::parse(&profile.host)
+            .map_err(|_| AppError::validation("Enter a valid MikroTik IP address or hostname."))?;
+        profile.host = match host {
+            url::Host::Ipv6(ip) => ip.to_string(),
+            other => other.to_string(),
+        };
+    }
+    let root_ca = body
+        .get("caPem")
+        .and_then(Value::as_str)
+        .filter(|pem| !pem.trim().is_empty())
+        .map(normalize_ca_pem)
+        .transpose()?;
+    Ok((profile, root_ca))
+}
+
+async fn test_initial_router(
+    profile: &RouterProfile,
+    root_ca: Option<&str>,
+) -> AppResult<(&'static str, String)> {
+    let mut attempted = Vec::new();
+    if profile.rest.enabled && profile.transport_preference != TransportPreference::Api {
+        attempted.push("REST");
+        let opts = Some(vec![(".proplist".to_string(), "version".to_string())]);
+        let client = RouterOsRestClient::with_root_ca(profile.clone(), root_ca)?;
+        if let Ok(raw) = client
+            .get("system/resource", opts, Some(profile.rest.timeout_ms.min(8_000)))
+            .await
+        {
+            let items = value_to_ros_maps(raw);
+            if let Some(version) = items.first().and_then(|item| item.opt_str("version")) {
+                return Ok(("rest", version.to_string()));
+            }
+        }
+    }
+    if profile.api.enabled && profile.transport_preference != TransportPreference::Rest {
+        attempted.push("API");
+        let client = RouterOsBinaryClient::with_root_ca(profile.clone(), root_ca.map(str::to_string));
+        let timeout_ms = profile.api.timeout_ms.min(8_000);
+        let result = tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            client.execute(ApiCommandOptions {
+                command: "/system/resource/print".to_string(),
+                proplist: Some("version".to_string()),
+                timeout_ms: Some(timeout_ms),
+                ..Default::default()
+            }),
+        )
+        .await;
+        client.close().await;
+        if let Ok(Ok(result)) = result {
+            if let Some(version) = result.items.first().and_then(|item| item.get("version")) {
+                return Ok(("api", version.clone()));
+            }
+        }
+    }
+    if attempted.is_empty() {
+        return Err(AppError::validation("Enable the selected MikroTik transport."));
+    }
+    Err(AppError::validation(format!(
+        "Could not connect to MikroTik over {}. Check the IP, login, password, service port, and TLS settings.",
+        attempted.join(" or ")
+    )))
+}
+
+async fn post_setup_test(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let (db, code) = match authorize_initial_setup(
+        &state, addr, "/api/dashboard/setup/test", &headers, &body,
+    ) {
+        Ok(authorized) => authorized,
+        Err(resp) => return resp,
+    };
+    let _guard = state.setup_lock.lock().await;
+    if !db.is_setup_required(state.allow_insecure_no_auth) {
+        return setup_closed();
+    }
+    if !db.verify_setup_code(&code) {
+        return setup_invalid_code();
+    }
+    let (profile, root_ca) = match initial_router(&state, &body) {
+        Ok(settings) => settings,
+        Err(e) => return err_response(e),
+    };
+    match test_initial_router(&profile, root_ca.as_deref()).await {
+        Ok((protocol, version)) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "ok": true,
+                "router": sanitize_router_for_ui(&profile, None),
+                "protocol": protocol,
+                "version": version,
+            })),
+        )
+            .into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn post_setup(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let (db, code) = match authorize_initial_setup(
+        &state, addr, "/api/dashboard/setup", &headers, &body,
+    ) {
+        Ok(authorized) => authorized,
+        Err(resp) => return resp,
+    };
+
+    let _guard = state.setup_lock.lock().await;
+    if !db.is_setup_required(state.allow_insecure_no_auth) {
+        return setup_closed();
+    }
+    if !db.verify_setup_code(&code) {
+        return setup_invalid_code();
+    }
+
+    let token_field = |key| {
+        body.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let admin_token = token_field("adminToken").map_or_else(|| random_hex_token(24), str::to_string);
+    let readonly_token = token_field("readonlyToken");
+    let ingest_token = token_field("ingestToken");
+    let mut seen = std::collections::HashSet::from([code.as_str()]);
+    for token in [Some(admin_token.as_str()), readonly_token, ingest_token].into_iter().flatten() {
+        if !(12..=256).contains(&token.len()) || !token.bytes().all(|c| c.is_ascii_graphic()) {
+            return setup_error(StatusCode::BAD_REQUEST, "Bearer tokens must contain 12–256 visible ASCII characters.");
+        }
+        if !seen.insert(token) {
+            return setup_error(StatusCode::BAD_REQUEST, "Use different values for the setup code and each Bearer token.");
+        }
+    }
+
+    let mut allowed_hosts = parse_string_list_val(body.get("allowedHosts"));
+    if let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| url::Url::parse(&format!("http://{v}")).ok())
+        .and_then(|u| u.host_str().map(str::to_string))
+    {
+        if !allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+            allowed_hosts.push(host);
+        }
+    }
+    let test_runtime = GatewayRuntimeConfig {
+        http_host: state.base_http_host.clone(),
+        allowed_hosts: allowed_hosts.clone(),
+        ..Default::default()
+    };
+    if let Err(e) = build_host_validation_policy(&test_runtime) {
+        return err_response(e);
+    }
+
+    let allowed_client_ips = parse_string_list_val(body.get("allowedClientIps"));
+    let dashboard_allowed_ips = parse_string_list_val(body.get("dashboardAllowedIps"));
+    let ingest_allowed_ips = parse_string_list_val(body.get("ingestAllowedIps"));
+    let trusted_proxies = parse_string_list_val(body.get("trustedProxies"));
+    for (list, name) in [
+        (&allowed_client_ips, "allowedClientIps"),
+        (&dashboard_allowed_ips, "dashboardAllowedIps"),
+        (&ingest_allowed_ips, "ingestAllowedIps"),
+        (&trusted_proxies, "trustedProxies"),
+    ] {
+        if let Err(e) = validate_cidr_rules(list, name) {
+            return err_response(e);
+        }
+    }
+    for list in [&allowed_client_ips, &dashboard_allowed_ips] {
+        if check_ip_whitelist(
+            list, &trusted_proxies, Some(addr.ip()), &Method::POST,
+            "/api/dashboard/setup", &headers, "Web Dashboard", "Allowed IPs",
+        ).is_some() {
+            return setup_error(StatusCode::BAD_REQUEST, "Include your current connection in the client and Dashboard IP allowlists.");
+        }
+    }
+
+    let (mut profile, root_ca) = match initial_router(&state, &body) {
+        Ok(settings) => settings,
+        Err(e) => return err_response(e),
+    };
+    match test_initial_router(&profile, root_ca.as_deref()).await {
+        Ok(("api", _)) if profile.transport_preference == TransportPreference::Auto => {
+            profile.transport_preference = TransportPreference::Api;
+        }
+        Ok(_) => {}
+        Err(e) => return err_response(e),
+    }
+
+    let mut settings_patch = Map::new();
+    for (key, values) in [
+        ("allowedHosts", allowed_hosts),
+        ("allowedClientIps", allowed_client_ips),
+        ("dashboardAllowedIps", dashboard_allowed_ips),
+        ("ingestAllowedIps", ingest_allowed_ips),
+        ("trustedProxies", trusted_proxies),
+    ] {
+        settings_patch.insert(key.to_string(), Value::Array(values.into_iter().map(Value::String).collect()));
+    }
+    if let Some(pem) = root_ca {
+        settings_patch.insert("rootCaPem".to_string(), Value::String(pem));
+    }
+    match db.complete_initial_setup(InitialGatewaySetup {
+        router: Some(&profile),
+        settings_patch: &settings_patch,
+        admin_token: &admin_token,
+        readonly_token,
+        ingest_token,
+        setup_code: &code,
+    }) {
+        Ok(InitialSetupResult::Complete) => {}
+        Ok(InitialSetupResult::AlreadyComplete) => return setup_closed(),
+        Ok(InitialSetupResult::InvalidCode) => return setup_invalid_code(),
+        Err(e) => return err_response(e),
+    }
+    db.remove_setup_code_file();
+
+    let router_reload = state.manager.registry.reload_database_profiles();
+    let security_reload = state.reload_security_from_db();
+    let runtime_reload_failed = router_reload.is_err() || security_reload.is_err();
+    state.manager.audit_logger.record(McpAuditEntry {
+        ts: now_iso(),
+        router: Some(profile.id.clone()),
+        protocol: Some("dashboard".to_string()),
+        tool: "dashboard_setup".to_string(),
+        action: "initial_setup".to_string(),
+        target: Some(profile.id.clone()),
+        mutating: true,
+        status: "ok".to_string(),
+        duration_ms: 0,
+        args: None,
+        error: None,
+    });
+
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "ok": true,
+            "adminToken": admin_token,
+            "readonlyToken": readonly_token,
+            "ingestToken": ingest_token,
+            "routerId": profile.id,
+            "restartRequired": runtime_reload_failed,
+        })),
+    )
+        .into_response()
+}
+
+async fn get_routers(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = guard_dashboard(
+        &state,
+        Some(addr),
+        &Method::GET,
+        "/api/dashboard/routers",
+        &headers,
+        true,
+    ) {
+        return resp;
+    }
+    let def_id = state.manager.registry.get_default_router_id();
+    let list: Vec<Value> = state
+        .manager
+        .registry
+        .list()
+        .iter()
+        .map(|p| sanitize_router_for_ui(p, def_id.as_deref()))
+        .collect();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "defaultRouter": def_id,
+            "detectedGatewayIp": detect_linux_gateway_ip(),
+            "routers": list,
+        })),
+    )
+        .into_response()
+}
+
+async fn post_router_upsert(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<DashboardRouterPayload>,
+) -> Response {
+    if let Err(resp) = guard_dashboard_admin(
+        &state,
+        Some(addr),
+        &Method::POST,
+        "/api/dashboard/routers",
+        &headers,
+    ) {
+        return resp;
+    }
+    let make_default = payload.make_default.unwrap_or(false);
+    let profile = match build_profile_from_payload(&state, payload) {
+        Ok(p) => p,
+        Err(e) => return err_response(e),
+    };
+    if let Err(e) = state.manager.registry.upsert(profile.clone(), make_default) {
+        return err_response(e);
+    }
+    state.manager.invalidate_router(&profile.id).await;
+    if let Some(db) = &state.manager.db {
+        let _ = db.set_setup_completed();
+    }
+    state.manager.audit_logger.record(McpAuditEntry {
+        ts: now_iso(),
+        router: Some(profile.id.clone()),
+        protocol: Some("dashboard".to_string()),
+        tool: "dashboard_routers".to_string(),
+        action: "router:upsert".to_string(),
+        target: Some(profile.id.clone()),
+        mutating: true,
+        status: "ok".to_string(),
+        duration_ms: 0,
+        args: None,
+        error: None,
+    });
+    let def_id = state.manager.registry.get_default_router_id();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "router": sanitize_router_for_ui(&profile, def_id.as_deref()),
+        })),
+    )
+        .into_response()
+}
+
+async fn delete_router(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(router_id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = guard_dashboard_admin(
+        &state,
+        Some(addr),
+        &Method::DELETE,
+        &format!("/api/dashboard/routers/{router_id}"),
+        &headers,
+    ) {
+        return resp;
+    }
+    match state.manager.registry.remove(&router_id) {
+        Ok(true) => {
+            state.manager.invalidate_router(&router_id).await;
+                    state.manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: Some(router_id.clone()),
+                protocol: Some("dashboard".to_string()),
+                tool: "dashboard_routers".to_string(),
+                action: "router:delete".to_string(),
+                target: Some(router_id),
+                mutating: true,
+                status: "ok".to_string(),
+                duration_ms: 0,
+                args: None,
+                error: None,
+            });
+            (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Router '{router_id}' not found.") })),
+        )
+            .into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn post_router_default(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(router_id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = guard_dashboard_admin(
+        &state,
+        Some(addr),
+        &Method::POST,
+        &format!("/api/dashboard/routers/{router_id}/default"),
+        &headers,
+    ) {
+        return resp;
+    }
+    match state.manager.registry.set_default_router(Some(&router_id)) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "defaultRouter": router_id })),
+        )
+            .into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn post_router_test(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(router_id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = guard_dashboard_admin(
+        &state,
+        Some(addr),
+        &Method::POST,
+        &format!("/api/dashboard/routers/{router_id}/test"),
+        &headers,
+    ) {
+        return resp;
+    }
+    let profile = match state.manager.registry.resolve(Some(&router_id)) {
+        Ok(p) => p,
+        Err(e) => return err_response(e),
+    };
+    let mut rest_ok = false;
+    let mut rest_err: Option<String> = None;
+    let mut api_ok = false;
+    let mut api_err: Option<String> = None;
+    let mut identity: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut board: Option<String> = None;
+
+    if profile.rest.enabled {
+        match state
+            .manager
+            .query_menu(QueryMenuOptions {
+                router_id: Some(router_id.clone()),
+                menu_path: "system/resource".to_string(),
+                proplist: Some("version,board-name".to_string()),
+                protocol: RequestedProtocol::Rest,
+                timeout_ms: Some(10_000),
+                read_only: Some(true),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(res) => {
+                rest_ok = true;
+                if let Some(row) = res.items.first() {
+                    version = row.opt_str("version").map(ToString::to_string);
+                    board = row.opt_str("board-name").map(ToString::to_string);
+                }
+                if let Ok(id_res) = state
+                    .manager
+                    .query_menu(QueryMenuOptions {
+                        router_id: Some(router_id.clone()),
+                        menu_path: "system/identity".to_string(),
+                        proplist: Some("name".to_string()),
+                        protocol: RequestedProtocol::Rest,
+                        timeout_ms: Some(5_000),
+                        read_only: Some(true),
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    identity = id_res
+                        .items
+                        .first()
+                        .and_then(|r| r.opt_str("name"))
+                        .map(ToString::to_string);
+                }
+            }
+            Err(e) => rest_err = Some(e.to_string()),
+        }
+    }
+
+    if profile.api.enabled {
+        match state
+            .manager
+            .query_menu(QueryMenuOptions {
+                router_id: Some(router_id.clone()),
+                menu_path: "system/resource".to_string(),
+                proplist: Some("version,board-name".to_string()),
+                protocol: RequestedProtocol::Api,
+                timeout_ms: Some(8_000),
+                read_only: Some(true),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(res) => {
+                api_ok = true;
+                if version.is_none() {
+                    if let Some(row) = res.items.first() {
+                        version = row.opt_str("version").map(ToString::to_string);
+                        board = row.opt_str("board-name").map(ToString::to_string);
+                    }
+                }
+            }
+            Err(e) => api_err = Some(e.to_string()),
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": rest_ok || api_ok,
+            "router": router_id,
+            "restEnabled": profile.rest.enabled,
+            "restOk": rest_ok,
+            "restError": rest_err,
+            "apiEnabled": profile.api.enabled,
+            "apiOk": api_ok,
+            "apiError": api_err,
+            "identity": identity,
+            "version": version,
+            "boardName": board,
+        })),
+    )
+        .into_response()
+}
+
+async fn get_policies(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = guard_dashboard_admin(
+        &state,
+        Some(addr),
+        &Method::GET,
+        "/api/dashboard/policies",
+        &headers,
+    ) {
+        return resp;
+    }
+    let Some(db) = &state.manager.db else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Gateway SQLite DB is not available." })),
+        )
+            .into_response();
+    };
+    match db.list_access_policies() {
+        Ok(policies) => (StatusCode::OK, Json(serde_json::json!({ "policies": policies }))).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn post_policy_upsert(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = guard_dashboard_admin(
+        &state,
+        Some(addr),
+        &Method::POST,
+        "/api/dashboard/policies",
+        &headers,
+    ) {
+        return resp;
+    }
+    let Some(db) = &state.manager.db else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Gateway SQLite DB is not available." })),
+        )
+            .into_response();
+    };
+    let Some(obj) = body.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Expected JSON object body." })),
+        )
+            .into_response();
+    };
+
+    let role = obj
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("readonly");
+    if !matches!(role, "admin" | "readonly" | "ingest") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "role must be 'admin', 'readonly', or 'ingest'." })),
+        )
+            .into_response();
+    }
+
+    let raw_id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let id = raw_id
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("{role}-{}", &random_hex_token(4)));
+
+    let label = obj
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_tok = obj
+        .get("token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let existing = db
+        .list_access_policies()
+        .ok()
+        .and_then(|list| list.into_iter().find(|p| p.id == id));
+
+    let effective_tok: Option<String> = match raw_tok {
+        Some(t) if t.len() >= 12 => Some(t.to_string()),
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Token must be at least 12 characters." })),
+            )
+                .into_response()
+        }
+        None if existing.is_none() => Some(random_hex_token(24)),
+        None => None,
+    };
+
+    let deny_power = obj
+        .get("denyPowerActions")
+        .and_then(Value::as_bool)
+        .unwrap_or(role != "admin");
+    let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+
+    if let Some(ref cur) = existing {
+        if cur.role == "admin" && cur.enabled && (role != "admin" || !enabled) {
+            if let Ok(all) = db.list_access_policies() {
+                let enabled_admins = all
+                    .iter()
+                    .filter(|p| p.enabled && p.role == "admin" && p.id != id)
+                    .count();
+                if enabled_admins == 0 {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": "Cannot disable or downgrade the last active admin token."
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
+    match db.upsert_access_policy(
+        &id,
+        label,
+        role,
+        effective_tok.as_deref(),
+        deny_power,
+        Some(enabled),
+    ) {
+        Ok((summary, _)) => {
+            let _ = db.set_setup_completed();
+            let _ = state.reload_security_from_db();
+            state.manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: None,
+                protocol: Some("dashboard".to_string()),
+                tool: "dashboard_policies".to_string(),
+                action: format!("policy:upsert:{role}"),
+                target: Some(id),
+                mutating: true,
+                status: "ok".to_string(),
+                duration_ms: 0,
+                args: None,
+                error: None,
+            });
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(serde_json::json!({
+                    "ok": true,
+                    "policy": summary,
+                    "generatedToken": effective_tok,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => err_response(e),
+    }
+}
+
+async fn post_policy_toggle(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = guard_dashboard_admin(
+        &state,
+        Some(addr),
+        &Method::POST,
+        &format!("/api/dashboard/policies/{id}/toggle"),
+        &headers,
+    ) {
+        return resp;
+    }
+    let Some(db) = &state.manager.db else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Gateway SQLite DB is not available." })),
+        )
+            .into_response();
+    };
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    if !enabled {
+        if let Ok(all) = db.list_access_policies() {
+            if let Some(target) = all.iter().find(|p| p.id == id) {
+                if target.role == "admin" && target.enabled {
+                    let others = all
+                        .iter()
+                        .filter(|p| p.enabled && p.role == "admin" && p.id != id)
+                        .count();
+                    if others == 0 {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": "Cannot disable the last active admin token."
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+        }
+    }
+    match db.set_access_policy_enabled(&id, enabled) {
+        Ok(true) => {
+            let _ = state.reload_security_from_db();
+            (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Token policy not found." })),
+        )
+            .into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn delete_policy(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = guard_dashboard_admin(
+        &state,
+        Some(addr),
+        &Method::DELETE,
+        &format!("/api/dashboard/policies/{id}"),
+        &headers,
+    ) {
+        return resp;
+    }
+    let Some(db) = &state.manager.db else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Gateway SQLite DB is not available." })),
+        )
+            .into_response();
+    };
+    if let Ok(all) = db.list_access_policies() {
+        if let Some(target) = all.iter().find(|p| p.id == id) {
+            if target.role == "admin" && target.enabled {
+                let others = all
+                    .iter()
+                    .filter(|p| p.enabled && p.role == "admin" && p.id != id)
+                    .count();
+                if others == 0 {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": "Cannot delete the last active admin token."
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+    match db.delete_access_policy(&id) {
+        Ok(true) => {
+            let _ = state.reload_security_from_db();
+            (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Token policy not found." })),
+        )
+            .into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn get_settings(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = guard_dashboard_admin(
+        &state,
+        Some(addr),
+        &Method::GET,
+        "/api/dashboard/settings",
+        &headers,
+    ) {
+        return resp;
+    }
+    let settings = state
+        .manager
+        .db
+        .as_ref()
+        .and_then(|d| d.get_persisted_settings())
+        .unwrap_or_default();
+    let ca_present = settings.root_ca_pem.is_some();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "settings": {
+                "readOnlyMode": settings.read_only_mode,
+                "denyPowerActions": settings.deny_power_actions,
+                "allowedHosts": settings.allowed_hosts,
+                "allowedOrigins": settings.allowed_origins,
+                "allowedClientIps": settings.allowed_client_ips,
+                "dashboardAllowedIps": settings.dashboard_allowed_ips,
+                "ingestAllowedIps": settings.ingest_allowed_ips.unwrap_or_default(),
+                "trustedProxies": settings.trusted_proxies,
+                "watchEnabled": settings.watch_enabled,
+                "watchIntervalSec": settings.watch_interval_sec,
+                "routerAuditLog": settings.router_audit_log,
+                "routerLogMarkers": settings.router_log_markers,
+                "idsAutoBanEnabled": settings.ids_auto_ban_enabled.unwrap_or(false),
+                "idsAutoBanRouter": settings.ids_auto_ban_router,
+                "idsAutoBanTimeout": settings.ids_auto_ban_timeout.unwrap_or_else(|| "1d".to_string()),
+                "idsAutoBanCrowdsecOnly": settings.ids_auto_ban_crowdsec_only.unwrap_or(true),
+                "idsAutoBanMinSeverity": settings.ids_auto_ban_min_severity.unwrap_or_else(|| "critical".to_string()),
+            },
+            "detectedGatewayIp": detect_linux_gateway_ip(),
+            "caFilePresent": ca_present,
+        })),
+    )
+        .into_response()
+}
+
+async fn post_settings(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = guard_dashboard_admin(
+        &state,
+        Some(addr),
+        &Method::POST,
+        "/api/dashboard/settings",
+        &headers,
+    ) {
+        return resp;
+    }
+    let Some(db) = &state.manager.db else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Gateway SQLite DB is not available." })),
+        )
+            .into_response();
+    };
+    let Some(obj) = body.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Expected JSON object body." })),
+        )
+            .into_response();
+    };
+
+    let mut patch = Map::new();
+    for list_key in [
+        "allowedHosts",
+        "allowedOrigins",
+        "allowedClientIps",
+        "dashboardAllowedIps",
+        "ingestAllowedIps",
+        "trustedProxies",
+    ] {
+        if let Some(val) = obj.get(list_key) {
+            let items = parse_string_list_val(Some(val));
+            if matches!(
+                list_key,
+                "allowedClientIps" | "dashboardAllowedIps" | "ingestAllowedIps" | "trustedProxies"
+            ) {
+                if let Err(e) = validate_cidr_rules(&items, list_key) {
+                    return err_response(e);
+                }
+            }
+            if list_key == "allowedHosts" {
+                let test_rt = GatewayRuntimeConfig {
+                    http_host: state.base_http_host.clone(),
+                    allowed_hosts: items.clone(),
+                    bearer_tokens: vec!["__check__".to_string()],
+                    ..Default::default()
+                };
+                if let Err(e) = build_host_validation_policy(&test_rt) {
+                    return err_response(e);
+                }
+            }
+            patch.insert(
+                list_key.to_string(),
+                Value::Array(items.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+    for bool_key in [
+        "readOnlyMode",
+        "denyPowerActions",
+        "watchEnabled",
+        "routerAuditLog",
+        "routerLogMarkers",
+        "idsAutoBanEnabled",
+        "idsAutoBanCrowdsecOnly",
+    ] {
+        if let Some(v) = obj.get(bool_key).and_then(Value::as_bool) {
+            patch.insert(bool_key.to_string(), Value::Bool(v));
+        }
+    }
+    if let Some(v) = obj.get("watchIntervalSec").and_then(Value::as_u64) {
+        patch.insert("watchIntervalSec".to_string(), Value::Number(v.max(15).into()));
+    }
+    for str_key in ["idsAutoBanRouter", "idsAutoBanTimeout", "idsAutoBanMinSeverity"] {
+        if let Some(v) = obj.get(str_key) {
+            if v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                patch.insert(str_key.to_string(), Value::Null);
+            } else if let Some(s) = v.as_str() {
+                patch.insert(str_key.to_string(), Value::String(s.trim().to_string()));
+            }
+        }
+    }
+
+    match db.update_persisted_settings_json(&patch) {
+        Ok(_) => {
+            let _ = db.set_setup_completed();
+            if let Err(e) = state.reload_security_from_db() {
+                return err_response(e);
+            }
+            state.manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: None,
+                protocol: Some("dashboard".to_string()),
+                tool: "dashboard_settings".to_string(),
+                action: "settings:update".to_string(),
+                target: None,
+                mutating: true,
+                status: "ok".to_string(),
+                duration_ms: 0,
+                args: None,
+                error: None,
+            });
+            (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+        }
+        Err(e) => err_response(e),
+    }
+}
+
+async fn post_ca_cert(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = guard_dashboard_admin(
+        &state,
+        Some(addr),
+        &Method::POST,
+        "/api/dashboard/ca",
+        &headers,
+    ) {
+        return resp;
+    }
+    let Some(pem) = body.get("pem").and_then(Value::as_str) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Missing 'pem' string field." })),
+        )
+            .into_response();
+    };
+    let bind_all = body
+        .get("applyToRouters")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let Some(db) = &state.manager.db else {
+        return setup_error(StatusCode::SERVICE_UNAVAILABLE, "Gateway database is unavailable.");
+    };
+    let pem = match normalize_ca_pem(pem) {
+        Ok(pem) => pem,
+        Err(e) => return err_response(e),
+    };
+    let patch = Map::from_iter([("rootCaPem".to_string(), Value::String(pem))]);
+    if let Err(e) = db.update_persisted_settings_json(&patch) {
+        return err_response(e);
+    }
+    for mut profile in state.manager.registry.list() {
+        if bind_all && (profile.rest.ca_cert_path.is_some() || profile.api.ca_cert_path.is_some()) {
+            profile.rest.ca_cert_path = None;
+            profile.api.ca_cert_path = None;
+            if let Err(e) = state.manager.registry.upsert(profile.clone(), false) {
+                return err_response(e);
+            }
+        }
+        state.manager.invalidate_router(&profile.id).await;
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
 }

@@ -664,7 +664,7 @@ async fn test_http_gateway_e2e_with_mock_router() {
         .unwrap()
         .to_string();
     let init_body: Value = parse_mcp_json_or_sse(&init_resp.text().await.unwrap());
-    assert_eq!(init_body["result"]["serverInfo"]["version"], "3.0.0");
+    assert_eq!(init_body["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
 
     // notifications/initialized -> 202
     let notif = http
@@ -972,4 +972,307 @@ async fn mcp_rpc(
     assert_eq!(resp.status(), StatusCode::OK, "MCP method {method} HTTP failure");
     let text = resp.text().await.unwrap();
     parse_mcp_json_or_sse(&text)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_first_run_setup_and_settings_panel() {
+    let (mock_port, rest_calls) = spawn_mock_routeros_server().await;
+    let dir = TempDirGuard::new("setup-ui");
+    let db_path = dir.file("gateway.db");
+
+    // Verify 3.0.0 unconfigured .bearer_token DB detection for seamless 3.0.1 wizard
+    {
+        let upgrade_dir = TempDirGuard::new("setup-upgrade");
+        let up_db_path = upgrade_dir.file("gateway.db");
+        fs::write(upgrade_dir.file(".bearer_token"), "abcdef1234567890abcdef1234567890abcdef1234567890").unwrap();
+        let up_db = GatewayDatabase::open(&up_db_path).unwrap();
+        let up_rt = GatewayRuntimeConfig {
+            transport: "http".to_string(),
+            bearer_tokens: vec!["abcdef1234567890abcdef1234567890abcdef1234567890".to_string()],
+            db_path: Some(up_db_path.clone()),
+            ..Default::default()
+        };
+        let _ = up_db
+            .bootstrap_and_load(&up_rt, false, || Ok((vec![], None)))
+            .unwrap();
+        assert!(
+            up_db.is_setup_required(false),
+            "Existing unconfigured DB with 0 routers + .bearer_token must trigger first-run wizard"
+        );
+        fs::write(upgrade_dir.file(".bearer_token"), "unrelated-legacy-token-value").unwrap();
+        assert!(
+            !up_db.is_setup_required(false),
+            "A legacy token file must match the existing admin policy"
+        );
+    }
+
+    let base_rt = GatewayRuntimeConfig {
+        transport: "http".to_string(),
+        http_host: "127.0.0.1".to_string(),
+        http_port: 0,
+        http_path: "/mcp".to_string(),
+        dashboard_enabled: true,
+        db_path: Some(db_path.clone()),
+        incidents_db_path: Some(dir.file("incidents.db")),
+        audit_log_path: Some(dir.file("audit.jsonl")),
+        snapshot_dir: Some(dir.file("snapshots")),
+        ..Default::default()
+    };
+    let start_gateway = || async {
+        let db = Arc::new(GatewayDatabase::open(&db_path).unwrap());
+        let (runtime, profiles, default_id, _) = db
+            .bootstrap_and_load(&base_rt, false, || Ok((vec![], None)))
+            .unwrap();
+        let registry = Arc::new(
+            RouterRegistry::new(
+                profiles,
+                default_id,
+                None,
+                Map::new(),
+                None,
+                Some(Arc::clone(&db)),
+            )
+            .unwrap(),
+        );
+        let manager = RouterManager::new(
+            registry,
+            RouterManagerOptions {
+                db: Some(Arc::clone(&db)),
+                incidents_db_path: runtime.incidents_db_path.clone(),
+                audit: McpAuditLoggerConfig {
+                    audit_log_path: runtime.audit_log_path.clone(),
+                    ..Default::default()
+                },
+                snapshot_dir: runtime.snapshot_dir.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let gateway = start_http_gateway(&runtime, Arc::clone(&manager)).await.unwrap();
+        (db, manager, gateway)
+    };
+
+    let (db, manager, gw) = start_gateway().await;
+    assert!(db.list_router_profiles().unwrap().is_empty());
+    assert!(db.is_setup_required(false));
+    let base_url = format!("http://127.0.0.1:{}", gw.local_addr.port());
+    let http = Client::builder().build().unwrap();
+
+    // 1. /mcp remains strictly locked (401) during initial setup
+    let locked_mcp = http
+        .post(format!("{base_url}/mcp"))
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(locked_mcp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. setup/status reports setupRequired: true
+    let setup_code_path = dir.file("setup-code.txt");
+    let setup_code = fs::read_to_string(&setup_code_path).unwrap();
+    let setup_code = setup_code.trim();
+    assert_eq!(setup_code.len(), 32);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&setup_code_path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert!(db.verify_setup_code(setup_code));
+    let st_resp = http
+        .get(format!("{base_url}/api/dashboard/setup/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(st_resp.status(), StatusCode::OK);
+    let st_text = st_resp.text().await.unwrap();
+    let st_json: Value = serde_json::from_str(&st_text).unwrap();
+    assert_eq!(st_json["setupRequired"], Value::Bool(true));
+    assert_eq!(st_json["version"], env!("CARGO_PKG_VERSION"));
+    assert!(!st_text.contains(setup_code));
+    assert!(st_json.get("detectedGatewayIp").is_none());
+
+    let setup_ro = "setup_ro_token_987654321";
+    let setup_url = format!("{base_url}/api/dashboard/setup");
+    let test_url = format!("{setup_url}/test");
+    let mut payload = serde_json::json!({
+        "readonlyToken": setup_ro,
+        "allowedHosts": "127.0.0.1,localhost",
+        "router": {
+            "id": "first-gw",
+            "host": "127.0.0.1",
+            "username": "mcp",
+            "password": "pw-initial-secret",
+            "transportPreference": "rest",
+            "restProtocol": "http",
+            "restPort": mock_port,
+            "tlsVerify": false
+        }
+    });
+
+    // Both endpoints require the operator's code before contacting the router.
+    for url in [&test_url, &setup_url] {
+        let response = http.post(url).json(&payload).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    payload["setupCode"] = "incorrect-code-0123456789abcdef".into();
+    for url in [&test_url, &setup_url] {
+        let response = http.post(url).json(&payload).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    assert!(rest_calls.lock().unwrap().is_empty());
+
+    let original_settings = serde_json::to_value(db.get_persisted_settings()).unwrap();
+    payload["setupCode"] = setup_code.into();
+    let test_response = http.post(&test_url).json(&payload).send().await.unwrap();
+    assert_eq!(test_response.status(), StatusCode::OK);
+    let test_json: Value = test_response.json().await.unwrap();
+    assert_eq!(test_json["ok"], Value::Bool(true));
+    assert_eq!(test_json["router"]["id"], "first-gw");
+    assert_eq!(test_json["protocol"], "rest");
+    assert!(test_json["version"].as_str().unwrap().starts_with("7.24"));
+    assert!(!test_json.to_string().contains("pw-initial-secret"));
+    {
+        let calls = rest_calls.lock().unwrap();
+        assert!(!calls.is_empty());
+        assert!(calls.iter().all(|call| {
+            call.method == "GET" || (call.method == "POST" && call.path.ends_with("/print"))
+        }));
+    }
+    assert!(db.is_setup_required(false));
+    assert!(db.verify_setup_code(setup_code));
+    assert!(db.list_router_profiles().unwrap().is_empty());
+    assert!(db.list_access_policies().unwrap().is_empty());
+    assert_eq!(serde_json::to_value(db.get_persisted_settings()).unwrap(), original_settings);
+
+    let mut duplicate_token_payload = payload.clone();
+    duplicate_token_payload["adminToken"] = setup_ro.into();
+    let duplicate_token = http
+        .post(&setup_url)
+        .json(&duplicate_token_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate_token.status(), StatusCode::BAD_REQUEST);
+    assert!(db.verify_setup_code(setup_code));
+    assert!(db.list_router_profiles().unwrap().is_empty());
+    assert!(db.list_access_policies().unwrap().is_empty());
+
+    let setup_resp = http
+        .post(&setup_url)
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup_resp.status(), StatusCode::OK);
+    let setup_json: Value = setup_resp.json().await.unwrap();
+    assert_eq!(setup_json["ok"], Value::Bool(true));
+    assert_eq!(setup_json["routerId"], "first-gw");
+    let setup_admin = setup_json["adminToken"].as_str().unwrap();
+    assert!(setup_admin.len() >= 32);
+    assert_ne!(setup_admin, setup_code);
+    assert!(!db.verify_setup_code(setup_code));
+    assert!(!std::path::Path::new(&setup_code_path).exists());
+
+    for url in [&test_url, &setup_url] {
+        let response = http.post(url).json(&payload).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    // 5. Readonly token cannot read policies or modify routers/settings (403)
+    let ro_policies = http
+        .get(format!("{base_url}/api/dashboard/policies"))
+        .bearer_auth(setup_ro)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_policies.status(), StatusCode::FORBIDDEN);
+
+    let ro_routers = http
+        .get(format!("{base_url}/api/dashboard/routers"))
+        .bearer_auth(setup_ro)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_routers.status(), StatusCode::OK);
+    let ro_routers_txt = ro_routers.text().await.unwrap();
+    assert!(!ro_routers_txt.contains("pw-initial-secret"), "plaintext password leaked!");
+
+    // 6. Admin token: test router connection, preserve password on edit, live-reload allowedHosts
+    let test_conn = http
+        .post(format!("{base_url}/api/dashboard/routers/first-gw/test"))
+        .bearer_auth(setup_admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(test_conn.status(), StatusCode::OK);
+    let tc_json: Value = test_conn.json().await.unwrap();
+    assert_eq!(tc_json["ok"], Value::Bool(true));
+    assert_eq!(tc_json["identity"], "mock-gw-core");
+
+    // Live-reload allowedHosts without container restart
+    let bad_host_before = http
+        .get(format!("{base_url}/healthz"))
+        .header("Host", "reloaded-host.local")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host_before.status(), StatusCode::FORBIDDEN);
+
+    let save_set = http
+        .post(format!("{base_url}/api/dashboard/settings"))
+        .bearer_auth(setup_admin)
+        .json(&serde_json::json!({
+            "allowedHosts": "127.0.0.1,localhost,reloaded-host.local"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_set.status(), StatusCode::OK);
+
+    let good_host_after = http
+        .get(format!("{base_url}/healthz"))
+        .header("Host", "reloaded-host.local")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(good_host_after.status(), StatusCode::OK);
+
+    // Prevent disabling last admin token
+    let disable_last_admin = http
+        .post(format!("{base_url}/api/dashboard/policies/admin-1/toggle"))
+        .bearer_auth(setup_admin)
+        .json(&serde_json::json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disable_last_admin.status(), StatusCode::BAD_REQUEST);
+
+    gw.close().await;
+    manager.close_all().await;
+
+    let (reopened_db, restarted_manager, restarted_gateway) = start_gateway().await;
+    let restarted_url = format!("http://127.0.0.1:{}", restarted_gateway.local_addr.port());
+    assert!(!reopened_db.is_setup_required(false));
+    assert!(!reopened_db.verify_setup_code(setup_code));
+    assert!(!std::path::Path::new(&setup_code_path).exists());
+    assert_eq!(reopened_db.get_default_router_id().as_deref(), Some("first-gw"));
+    let replay = http
+        .post(format!("{restarted_url}/api/dashboard/setup"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+    let restarted_routers = http
+        .get(format!("{restarted_url}/api/dashboard/routers"))
+        .bearer_auth(setup_admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restarted_routers.status(), StatusCode::OK);
+    let restarted_routers: Value = restarted_routers.json().await.unwrap();
+    assert_eq!(restarted_routers["routers"][0]["id"], "first-gw");
+
+    restarted_gateway.close().await;
+    restarted_manager.close_all().await;
 }

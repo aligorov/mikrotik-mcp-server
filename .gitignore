@@ -6,6 +6,8 @@ data/
 .env.*
 !.env.example
 .bearer_token
+setup-code.txt
+setup-code.tmp.*
 routers.yaml
 routers.yml
 routers.json

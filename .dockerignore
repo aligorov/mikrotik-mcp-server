@@ -4,6 +4,8 @@
 .env.*
 !.env.example
 .bearer_token
+setup-code.txt
+setup-code.tmp.*
 node_modules
 target
 dist
