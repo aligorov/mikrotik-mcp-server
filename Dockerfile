@@ -1,31 +1,46 @@
-FROM --platform=$BUILDPLATFORM node:22-alpine AS builder
+FROM rust:1-alpine AS builder
 
 ARG APP_VERSION=""
 
+RUN apk add --no-cache musl-dev ca-certificates tzdata binutils
+
 WORKDIR /build
-COPY package.json package-lock.json tsconfig.json ./
-RUN --mount=type=cache,target=/root/.npm \
-    npm ci --ignore-scripts
-COPY src ./src
-RUN PKG_VERSION="$(node -p "require('./package.json').version")" && \
-    if [ -n "$APP_VERSION" ] && [ "$APP_VERSION" != "$PKG_VERSION" ]; then \
-      echo "ERROR: APP_VERSION ($APP_VERSION) != package.json version ($PKG_VERSION)" >&2; \
+COPY Cargo.toml Cargo.lock ./
+COPY rs ./rs
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    CRATE_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)" && \
+    if [ -n "$APP_VERSION" ] && [ "$APP_VERSION" != "$CRATE_VER" ]; then \
+      echo "ERROR: APP_VERSION ($APP_VERSION) != Cargo.toml version ($CRATE_VER)" >&2; \
       exit 1; \
     fi && \
-    npx tsc --noEmit && \
-    ./node_modules/.bin/esbuild src/index.ts \
-      --bundle \
-      --platform=node \
-      --format=cjs \
-      --minify-whitespace \
-      --minify-syntax \
-      --keep-names \
-      --define:process.env.MIKROTIK_MCP_VERSION="\"${PKG_VERSION}\"" \
-      --outfile=/build/index.cjs
+    RUST_TARGET="$(uname -m)-unknown-linux-musl" && \
+    RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target "$RUST_TARGET" --bin mikrotik-mcp-gateway && \
+    BIN_PATH="target/${RUST_TARGET}/release/mikrotik-mcp-gateway" && \
+    if readelf -l "$BIN_PATH" | grep -q 'INTERP'; then \
+      echo "ERROR: Binary has PT_INTERP (dynamically linked); refusing FROM scratch image!" >&2; \
+      readelf -l "$BIN_PATH" >&2; \
+      exit 1; \
+    fi && \
+    ls -lh "$BIN_PATH" && \
+    cp "$BIN_PATH" /tmp/mikrotik-mcp-gateway-bin && \
+    chmod 0555 /tmp/mikrotik-mcp-gateway-bin
 
-FROM alpine:3.24
+RUN mkdir -p /rootfs/app/config /rootfs/app/data/snapshots /rootfs/tmp /rootfs/etc/ssl/certs /rootfs/usr/share && \
+    chown -R 10001:10001 /rootfs/app /rootfs/tmp && \
+    chmod 0750 /rootfs/app /rootfs/app/config && \
+    chmod 0700 /rootfs/app/data /rootfs/app/data/snapshots && \
+    chmod 1777 /rootfs/tmp && \
+    printf 'root:x:0:0:root:/root:/sbin/nologin\nmcp:x:10001:10001:mcp:/tmp:/sbin/nologin\n' > /rootfs/etc/passwd && \
+    printf 'root:x:0:\nmcp:x:10001:\n' > /rootfs/etc/group && \
+    cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt && \
+    cp -a /usr/share/zoneinfo /rootfs/usr/share/zoneinfo && \
+    mv /tmp/mikrotik-mcp-gateway-bin /rootfs/mikrotik-mcp-gateway
 
-ARG APP_VERSION=2.3.1
+FROM scratch
+
+ARG APP_VERSION=3.0.0
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 
@@ -35,10 +50,13 @@ LABEL org.opencontainers.image.title="mikrotik-mcp-gateway" \
       org.opencontainers.image.revision="${VCS_REF}" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.description="Multi-Router MCP Gateway for MikroTik RouterOS 7.24+ (v2.3 Fleet, Security & Auto-Ban IDS Edition)"
+      org.opencontainers.image.description="Ultra-lightweight Rust Multi-Router MCP Gateway for MikroTik RouterOS 7.24+ (v3.0 Static musl Edition)"
+
+COPY --from=builder /rootfs /
 
 WORKDIR /app
-ENV NODE_ENV=production \
+ENV PATH=/ \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     MCP_TRANSPORT=http \
     MCP_HOST=0.0.0.0 \
     MCP_PORT=3000 \
@@ -54,25 +72,12 @@ ENV NODE_ENV=production \
     MCP_HEALTH_STATE_FILE=/tmp/mcp-gateway.health \
     TZ=UTC
 
-RUN apk upgrade --no-cache && \
-    apk add --no-cache nodejs ca-certificates tzdata && \
-    addgroup -S -g 10001 mcp && \
-    adduser -S -D -H -u 10001 -G mcp mcp && \
-    mkdir -p /app/dist /app/config /app/data /app/data/snapshots && \
-    chown -R mcp:mcp /app/config /app/data && \
-    chmod 750 /app/config && \
-    chmod 700 /app/data /app/data/snapshots
-
-COPY --from=builder --chmod=0444 /build/index.cjs /app/dist/index.cjs
-COPY --chmod=0555 docker/entrypoint.sh /entrypoint.sh
-COPY --chmod=0555 docker/healthcheck.sh /usr/local/bin/healthcheck.sh
-
 STOPSIGNAL SIGTERM
 USER 10001:10001
 
 EXPOSE 3000/tcp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["/usr/local/bin/healthcheck.sh"]
+    CMD ["/mikrotik-mcp-gateway", "--healthcheck"]
 
-ENTRYPOINT ["/entrypoint.sh"]
+ENTRYPOINT ["/mikrotik-mcp-gateway", "--entrypoint"]

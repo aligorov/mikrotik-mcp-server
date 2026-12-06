@@ -1,0 +1,569 @@
+use crate::clients::RouterManager;
+use crate::logging::{classify_tool_execution, is_power_action_invocation, McpAuditEntry};
+use crate::ros_val::{now_iso, RosMap, RosMapExt};
+use crate::server::{prompts, resources, schema_validator};
+use crate::tools::helpers::{
+    tool_error_result, CallToolResult, ProgressReporter, ToolExecContext,
+};
+use crate::{server_version, SERVER_NAME};
+use regex::Regex;
+use serde_json::{Map, Value};
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
+use tokio::sync::mpsc;
+
+static READONLY_SECRET_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:password|secret|private[-_]?key|pre[-_]?shared[-_]?key|wpa2?[-_]pre[-_]shared[-_]key|passphrase|export[-_]passphrase|eab[-_]hmac[-_]key|auth[-_]?key|tcp[-_]md5[-_]key|authentication[-_]password|encryption[-_]password|key[-_]passphrase|(?:trap[-_])?community|ipsec[-_]secret|pin)$")
+        .expect("readonly secret re")
+});
+
+static MD_LINE_KV_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^(\s*-\s+\*\*([^*]+)\*\*:\s*`)([^`]+)(`)$").expect("md line kv re")
+});
+
+fn is_readonly_secret_key(key: &str, scrub_name_field: bool) -> bool {
+    let trimmed = key.trim();
+    READONLY_SECRET_FIELD_RE.is_match(trimmed)
+        || (scrub_name_field && trimmed.eq_ignore_ascii_case("name"))
+}
+
+fn scrub_readonly_value(node: &Value, depth: usize, scrub_name_field: bool) -> Value {
+    if depth > 12 {
+        return node.clone();
+    }
+    match node {
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|item| scrub_readonly_value(item, depth + 1, scrub_name_field))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                if let Some(s) = v.as_str() {
+                    if !s.is_empty() && is_readonly_secret_key(k, scrub_name_field) {
+                        out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                        continue;
+                    }
+                }
+                out.insert(
+                    k.clone(),
+                    scrub_readonly_value(v, depth + 1, scrub_name_field),
+                );
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn redact_readonly_tool_result(
+    mut result: CallToolResult,
+    scrub_name_field: bool,
+) -> CallToolResult {
+    if result.is_error == Some(true) {
+        return result;
+    }
+    for block in &mut result.content {
+        if block.block_type != "text" {
+            continue;
+        }
+        let trimmed = block.text.trim_start();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&block.text) {
+                let scrubbed = scrub_readonly_value(&parsed, 0, scrub_name_field);
+                if let Ok(pretty) = serde_json::to_string_pretty(&scrubbed) {
+                    block.text = pretty;
+                    continue;
+                }
+            }
+        }
+        block.text = MD_LINE_KV_RE
+            .replace_all(&block.text, |caps: &regex::Captures| {
+                let key = &caps[2];
+                if is_readonly_secret_key(key, scrub_name_field) {
+                    format!("{}[REDACTED]{}", &caps[1], &caps[4])
+                } else {
+                    caps[0].to_string()
+                }
+            })
+            .into_owned();
+    }
+    if let Some(sc) = result.structured_content.take() {
+        if let Value::Object(scrubbed_map) =
+            scrub_readonly_value(&Value::Object(sc), 0, scrub_name_field)
+        {
+            result.structured_content = Some(scrubbed_map);
+        }
+    }
+    result
+}
+
+fn check_readonly_snapshot_guard(
+    manager: &RouterManager,
+    resolved_router: Option<&str>,
+    args: &RosMap,
+) -> Option<String> {
+    let action = args.opt_str("action").unwrap_or("list");
+    if action != "read" && action != "diff" {
+        return None;
+    }
+    if args.bool_field("show_sensitive") {
+        return Some("Access denied: 'show_sensitive=true' requires admin scope.".to_string());
+    }
+    let router_id = resolved_router.filter(|r| manager.registry.has(r))?;
+    let mut ids_to_check = Vec::new();
+    if action == "read" {
+        ids_to_check.push(args.opt_str("snapshot_id").unwrap_or("latest"));
+    } else {
+        ids_to_check.push(args.opt_str("from_snapshot").unwrap_or("latest"));
+        if let Some(to_snap) = args.opt_str("to_snapshot").filter(|s| *s != "live") {
+            ids_to_check.push(to_snap);
+        }
+    }
+    for snap_id in ids_to_check {
+        if let Ok(meta) = manager.snapshot_store.resolve_snapshot_id(router_id, snap_id) {
+            if meta.show_sensitive {
+                return Some(format!(
+                    "Access denied: snapshot '{}' contains sensitive secrets (showSensitive=true) and requires admin scope.",
+                    meta.id
+                ));
+            }
+        }
+    }
+    None
+}
+
+pub fn build_server_instructions(manager: &RouterManager, access_mode: &str) -> String {
+    let ver = server_version();
+    let mode_banner = if access_mode == "readonly" {
+        " [READ-ONLY SESSION: only inspection, audits, topology, and non-mutating diagnostics are allowed]"
+    } else {
+        ""
+    };
+    let profiles = manager.registry.list();
+    if profiles.is_empty() {
+        return [
+            format!("MikroTik RouterOS 7.24+ MCP Gateway v{ver} is connected, but 0 routers are configured.{mode_banner}"),
+            "Proactively offer the user these connection options:".to_string(),
+            "1. Connect right now in chat: ask for router host/IP, username, password, and whether SSL (www-ssl 443 / api-ssl 8729) or plaintext (www 80 / api 8728) is enabled, then register via `mikrotik_manage_router_profile`.".to_string(),
+            "2. Single or multi-router via MCP config `env`: set MIKROTIK_HOST (e.g. `core=auto[ha],branch=10.10.20.1[branch]`), MIKROTIK_USERNAME, MIKROTIK_PASSWORD.".to_string(),
+            "3. Multi-router inventory via YAML: pass `--config /path/to/routers.yaml`.".to_string(),
+            "Call `mikrotik_list_routers` anytime to show full setup instructions and RouterOS commands.".to_string(),
+        ]
+        .join("\n");
+    }
+
+    let default_id = manager.registry.get_default_router_id();
+    let router_ids = profiles
+        .iter()
+        .map(|p| p.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let def_note = match default_id {
+        Some(d) => format!("; default: {d}"),
+        None => "; no default — pass explicit 'router' parameter".to_string(),
+    };
+    let second_line = if profiles.len() >= 2 {
+        "Multi-router fleet active: use `mikrotik_security_audit`, `mikrotik_topology_map`, `mikrotik_fleet_overview`, `mikrotik_fleet_diff`, `mikrotik_fleet_updates`, `mikrotik_config_snapshots`, `mikrotik_fleet_incidents`, and `mikrotik_fleet_execute` (with canary/templates/pre-snapshots/safe_mode)."
+    } else {
+        "Use `mikrotik_security_audit`, `mikrotik_router_snapshot`, `mikrotik_config_snapshots`, and `mikrotik_discover_routers` before making changes, and validate scripts via `mikrotik_validate_script`."
+    };
+    format!(
+        "MikroTik RouterOS 7.24+ MCP Gateway v{ver} ({} router(s): {router_ids}{def_note}).{mode_banner}\n{second_line}",
+        profiles.len()
+    )
+}
+
+#[derive(Clone)]
+pub struct McpSessionContext {
+    pub access_mode: String,
+    pub deny_power_actions: bool,
+    pub notify_tx: Option<mpsc::UnboundedSender<Value>>,
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn jsonrpc_err(id: Value, code: i64, message: impl Into<String>) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+        }
+    })
+}
+
+pub async fn handle_jsonrpc_payload(
+    manager: &Arc<RouterManager>,
+    session: &McpSessionContext,
+    payload: Value,
+) -> Option<Value> {
+    if let Value::Array(batch) = payload {
+        if batch.is_empty() {
+            return Some(jsonrpc_err(Value::Null, -32600, "Invalid Request: empty batch"));
+        }
+        let mut replies = Vec::with_capacity(batch.len());
+        for item in batch {
+            if let Some(resp) = handle_single_jsonrpc(manager, session, item).await {
+                replies.push(resp);
+            }
+        }
+        if replies.is_empty() {
+            None
+        } else {
+            Some(Value::Array(replies))
+        }
+    } else {
+        handle_single_jsonrpc(manager, session, payload).await
+    }
+}
+
+pub fn is_initialize_request_payload(payload: &Value) -> bool {
+    match payload {
+        Value::Object(m) => m.get("method").and_then(Value::as_str) == Some("initialize"),
+        Value::Array(arr) => arr.iter().any(|item| {
+            item.as_object()
+                .and_then(|m| m.get("method"))
+                .and_then(Value::as_str)
+                == Some("initialize")
+        }),
+        _ => false,
+    }
+}
+
+async fn handle_single_jsonrpc(
+    manager: &Arc<RouterManager>,
+    session: &McpSessionContext,
+    msg: Value,
+) -> Option<Value> {
+    let Some(obj) = msg.as_object() else {
+        return Some(jsonrpc_err(Value::Null, -32600, "Invalid JSON-RPC message"));
+    };
+
+    let has_id = obj.contains_key("id");
+    let id = obj.get("id").cloned().unwrap_or(Value::Null);
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return has_id.then(|| jsonrpc_err(id, -32600, "Missing 'method' in JSON-RPC request"));
+    };
+
+    // JSON-RPC notifications (no id) never produce a response
+    if !has_id {
+        return None;
+    }
+
+    let params = obj.get("params");
+
+    match method {
+        "initialize" => {
+            let client_ver = params
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(Value::as_str)
+                .unwrap_or("2025-03-26");
+            let negotiated = match client_ver {
+                "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25" => client_ver,
+                _ => "2025-03-26",
+            };
+            let eff_mode = manager.get_effective_access_mode(&session.access_mode);
+            Some(jsonrpc_ok(
+                id,
+                serde_json::json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "logging": {},
+                        "prompts": { "listChanged": true },
+                        "resources": { "listChanged": true },
+                        "tools": { "listChanged": true },
+                    },
+                    "serverInfo": {
+                        "name": SERVER_NAME,
+                        "version": server_version(),
+                    },
+                    "instructions": build_server_instructions(manager, eff_mode),
+                }),
+            ))
+        }
+        "ping" | "logging/setLevel" => Some(jsonrpc_ok(id, serde_json::json!({}))),
+        "tools/list" => Some(jsonrpc_ok(
+            id,
+            serde_json::json!({
+                "tools": schema_validator::MANIFEST.manifest.tools,
+            }),
+        )),
+        "tools/call" => {
+            let Some(tool_name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
+                return Some(jsonrpc_err(id, -32602, "Missing 'name' in tools/call params"));
+            };
+            if !schema_validator::MANIFEST.tool_schemas.contains_key(tool_name) {
+                return Some(jsonrpc_err(
+                    id,
+                    -32602,
+                    format!("Tool {tool_name} not found"),
+                ));
+            }
+            let raw_args_val = params.and_then(|p| p.get("arguments"));
+            let progress_token = params
+                .and_then(|p| p.get("_meta"))
+                .and_then(|m| m.get("progressToken"))
+                .cloned();
+            let result = execute_audited_tool_call(
+                manager,
+                session,
+                tool_name,
+                raw_args_val,
+                progress_token,
+            )
+            .await;
+            Some(jsonrpc_ok(
+                id,
+                serde_json::to_value(result).unwrap_or_else(|_| serde_json::json!({})),
+            ))
+        }
+        "resources/list" => Some(jsonrpc_ok(id, resources::list_resources(manager))),
+        "resources/templates/list" => Some(jsonrpc_ok(id, resources::list_resource_templates())),
+        "resources/read" => {
+            let Some(uri) = params.and_then(|p| p.get("uri")).and_then(Value::as_str) else {
+                return Some(jsonrpc_err(id, -32602, "Missing 'uri' in resources/read"));
+            };
+            match resources::read_resource(manager, uri).await {
+                Ok(res) => Some(jsonrpc_ok(id, res)),
+                Err(err) => Some(jsonrpc_err(id, -32602, err.format_for_mcp())),
+            }
+        }
+        "prompts/list" => Some(jsonrpc_ok(id, prompts::list_prompts())),
+        "prompts/get" => {
+            let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
+                return Some(jsonrpc_err(id, -32602, "Missing 'name' in prompts/get"));
+            };
+            let args_map = params
+                .and_then(|p| p.get("arguments"))
+                .and_then(Value::as_object);
+            match prompts::get_prompt(name, args_map) {
+                Ok(res) => Some(jsonrpc_ok(id, res)),
+                Err(err) => Some(jsonrpc_err(id, -32602, err.format_for_mcp())),
+            }
+        }
+        other => Some(jsonrpc_err(id, -32601, format!("Method not found: {other}"))),
+    }
+}
+
+pub async fn execute_audited_tool_call(
+    manager: &Arc<RouterManager>,
+    session: &McpSessionContext,
+    tool_name: &str,
+    raw_args_val: Option<&Value>,
+    progress_token: Option<Value>,
+) -> CallToolResult {
+    let started = Instant::now();
+
+    let validated_args = match schema_validator::prepare_and_validate_tool_args(tool_name, raw_args_val)
+    {
+        Ok(a) => a,
+        Err(val_err) => {
+            let msg = format!("Input validation error: {val_err}");
+            let raw_map = raw_args_val.and_then(Value::as_object).cloned();
+            manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: None,
+                protocol: None,
+                tool: tool_name.to_string(),
+                action: "validation_error".to_string(),
+                target: None,
+                mutating: false,
+                status: "error".to_string(),
+                duration_ms: started.elapsed().as_millis() as u64,
+                args: raw_map,
+                error: Some(msg.clone()),
+            });
+            return tool_error_result(msg);
+        }
+    };
+
+    let cls = classify_tool_execution(tool_name, Some(&validated_args));
+    let resolved_router = cls
+        .router_id
+        .clone()
+        .or_else(|| (!cls.multi_router).then(|| manager.registry.get_default_router_id()).flatten());
+
+    let eff_access = manager.get_effective_access_mode(&session.access_mode);
+    if eff_access == "readonly" {
+        let snap_err = if tool_name == "mikrotik_config_snapshots" {
+            check_readonly_snapshot_guard(manager, resolved_router.as_deref(), &validated_args)
+        } else {
+            None
+        };
+        if cls.mutating || snap_err.is_some() {
+            let deny_msg = snap_err.unwrap_or_else(|| {
+                format!(
+                    "Access denied: this MCP session is read-only (MCP_READONLY_MODE or read-only Bearer token). Tool '{tool_name}' (action='{}') requires admin scope.",
+                    cls.action
+                )
+            });
+            manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: resolved_router,
+                protocol: validated_args.opt_string("protocol"),
+                tool: tool_name.to_string(),
+                action: cls.action,
+                target: cls.target,
+                mutating: true,
+                status: "error".to_string(),
+                duration_ms: started.elapsed().as_millis() as u64,
+                args: Some(validated_args),
+                error: Some(deny_msg.clone()),
+            });
+            return tool_error_result(deny_msg);
+        }
+    }
+
+    let eff_deny_power = manager.get_effective_deny_power_actions(session.deny_power_actions);
+    if eff_deny_power && is_power_action_invocation(tool_name, Some(&validated_args)) {
+        let deny_msg = "Access denied: router reboot/shutdown power actions are blocked by gateway policy (MCP_DENY_POWER_ACTIONS=true).".to_string();
+        manager.audit_logger.record(McpAuditEntry {
+            ts: now_iso(),
+            router: resolved_router,
+            protocol: validated_args.opt_string("protocol"),
+            tool: tool_name.to_string(),
+            action: cls.action,
+            target: cls.target,
+            mutating: true,
+            status: "error".to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            args: Some(validated_args),
+            error: Some(deny_msg.clone()),
+        });
+        return tool_error_result(deny_msg);
+    }
+
+    let should_lock = cls.mutating
+        && !cls.multi_router
+        && !cls.skip_router_lock
+        && resolved_router
+            .as_deref()
+            .is_some_and(|r| manager.registry.has(r));
+
+    let run_inner = || async {
+        if !cls.skip_router_provisioning {
+            if let Some(ref rid) = resolved_router {
+                if manager.registry.has(rid) {
+                    if cls.mutating {
+                        manager
+                            .audit_logger
+                            .ensure_router_audit_logging(manager, Some(rid))
+                            .await;
+                    } else {
+                        let mgr_bg = Arc::clone(manager);
+                        let rid_bg = rid.clone();
+                        tokio::spawn(async move {
+                            mgr_bg
+                                .audit_logger
+                                .ensure_router_audit_logging(&mgr_bg, Some(&rid_bg))
+                                .await;
+                        });
+                    }
+                }
+            }
+        }
+
+        let ctx = ToolExecContext {
+            manager: Arc::clone(manager),
+            access_mode: eff_access.to_string(),
+            deny_power_actions: eff_deny_power,
+            progress: ProgressReporter::new(progress_token, session.notify_tx.clone()),
+        };
+
+        let raw_result = crate::tools::dispatch_tool(tool_name, &validated_args, &ctx).await;
+
+        let is_ro_now = manager.get_effective_access_mode(&session.access_mode) == "readonly";
+        let scrub_name = (tool_name == "mikrotik_manage_telemetry_export"
+            && validated_args.str_field("target") == "snmp_community")
+            || validated_args.str_field("path").contains("snmp/community")
+            || validated_args.str_field("command").contains("snmp/community")
+            || validated_args
+                .str_field("menu_path")
+                .contains("snmp/community");
+        let final_result = if is_ro_now {
+            redact_readonly_tool_result(raw_result, scrub_name)
+        } else {
+            raw_result
+        };
+
+        let (status, error_text) = if final_result.is_error == Some(true) {
+            let err_t = final_result
+                .content
+                .first()
+                .map(|c| c.text.clone())
+                .unwrap_or_else(|| "Tool returned error".to_string());
+            ("error", Some(err_t))
+        } else {
+            ("ok", None)
+        };
+
+        let audit_entry = manager.audit_logger.record(McpAuditEntry {
+            ts: now_iso(),
+            router: resolved_router.clone(),
+            protocol: validated_args.opt_string("protocol"),
+            tool: tool_name.to_string(),
+            action: cls.action.clone(),
+            target: cls.target.clone(),
+            mutating: cls.mutating,
+            status: status.to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            args: Some(validated_args.clone()),
+            error: error_text,
+        });
+
+        if tool_name == "mikrotik_manage_router_profile"
+            && status == "ok"
+            && (cls.action == "add" || cls.action == "update")
+        {
+            if let Some(ref rid) = resolved_router {
+                if manager.registry.has(rid) {
+                    let mgr_bg = Arc::clone(manager);
+                    let rid_bg = rid.clone();
+                    tokio::spawn(async move {
+                        mgr_bg
+                            .audit_logger
+                            .ensure_router_audit_logging(&mgr_bg, Some(&rid_bg))
+                            .await;
+                    });
+                }
+            }
+        }
+
+        if cls.mutating && !cls.skip_router_marker {
+            if let Some(ref rid) = resolved_router {
+                if manager.registry.has(rid) {
+                    manager
+                        .audit_logger
+                        .emit_router_marker(
+                            manager,
+                            Some(rid),
+                            &audit_entry.tool,
+                            &audit_entry.action,
+                            audit_entry.target.as_deref(),
+                            status,
+                            audit_entry.error.as_deref(),
+                        )
+                        .await;
+                }
+            }
+        }
+
+        final_result
+    };
+
+    if should_lock {
+        let lock_id = resolved_router.clone().unwrap();
+        manager.with_router_lock(&lock_id, run_inner).await
+    } else {
+        run_inner().await
+    }
+}

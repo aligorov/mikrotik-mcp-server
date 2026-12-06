@@ -5,6 +5,7 @@
 !.env.example
 .bearer_token
 node_modules
+target
 dist
 tests
 scripts

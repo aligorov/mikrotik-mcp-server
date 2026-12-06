@@ -2,6 +2,13 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [3.0.0] - 2026-12-06
+
+### Changed (Full Rust Rewrite + Ultra-Minimal Static `musl` `FROM scratch` Container)
+- **Complete Rust Port (`rs/`, 100% Protocol, Schema & SQLite Parity)**: Rewrote the entire gateway in native Rust (`tokio`, `axum`, `reqwest` + `rustls`, `rusqlite` bundled SQLite, `serde_json`, `mimalloc` on `musl`) keeping 100% compatibility with existing `gateway.db`, `incidents.db`, `routers.yaml`, CLI flags, Streamable HTTP + `stdio` transports, `/dashboard`, `/api/ingest/alerts`, all 56 MCP tools, 6 static + `2N` dynamic resources, 2 resource templates, and 7 prompts.
+- **`FROM scratch` Static `musl` Container (`Dockerfile`, `docker-compose.yml`)**: Switched from `alpine:3.24` + Node.js (`81.3 MiB` container / `143.0 MiB` idle RAM on RB5009) to a statically linked `+crt-static` `musl` binary on `FROM scratch` with `USER 10001:10001`, built-in `--entrypoint` & `--healthcheck`, `/etc/ssl/certs/ca-certificates.crt`, and `/usr/share/zoneinfo` — shrinking compressed container size to **3.74 MB** (**11.7 MB** unpacked Docker usage) and measured idle container memory to **10.16 MiB** (**39.76 MiB** at 20 concurrent active SSE sessions).
+- **In-Process Security & Lifecycle Parity**: Native `--entrypoint` resolves Docker `*_FILE` secrets, `auto` gateway IP detection via `/proc/net/route`, `MCP_STRIP_ENV=true` secret scrubbing, `Stdio` EOF task draining via `JoinSet`, and `SIGTERM`/`SIGINT` graceful SQLite WAL checkpoints.
+
 ## [2.3.1] - 2026-12-02
 
 ### Fixed (Security & Large Address-List Resilience)

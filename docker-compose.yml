@@ -3,8 +3,8 @@ services:
     build:
       context: .
       args:
-        APP_VERSION: "2.3.1"
-    image: mikrotik-mcp-gateway:2.3.1
+        APP_VERSION: "3.0.0"
+    image: mikrotik-mcp-gateway:3.0.0
     container_name: mikrotik-mcp-gateway
     restart: unless-stopped
     init: true
@@ -61,7 +61,7 @@ services:
       - ./config:/app/config:ro
       - mcp-data:/app/data
     healthcheck:
-      test: ["CMD", "/usr/local/bin/healthcheck.sh"]
+      test: ["CMD", "/mikrotik-mcp-gateway", "--healthcheck"]
       interval: 30s
       timeout: 5s
       start_period: 10s

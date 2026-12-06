@@ -65,12 +65,11 @@ On each target MikroTik router:
 
 ---
 
-## Installation & Verification
+## Build & Verification (`v3.0.0` Rust)
 
 ```bash
-npm install
-npm run build
-npm test
+cargo build --release
+cargo test --test parity
 ```
 
 ---
@@ -140,25 +139,25 @@ Alternatives:
 
 ### Container & Docker Compose Deployment
 
-The multi-arch container image (`alpine:3.24`, Node 24 LTS, `tzdata`) runs as non-root UID/GID `10001:10001` with immutable root-owned application files (`0444`/`0555`), exposes PID 1 `SIGTERM` handling (`SigCgt`) for clean SQLite WAL checkpoints on MikroTik `/container` (`init: true` in `docker-compose.yml`), and supports `read_only: true` root filesystems (`TMPDIR=/tmp`, `SQLITE_TMPDIR=/tmp`):
+The multi-arch container image (`linux/arm64`, `linux/amd64`) is built on **`FROM scratch`** around a statically linked Rust `musl` binary (`+crt-static` + `mimalloc`) with built-in `--entrypoint` and `--healthcheck`, root CA bundle, and `tzdata` (~3.74 MB compressed download / ~11.7 MB unpacked Docker size, ~10.2 MiB idle RAM), runs as non-root UID/GID `10001:10001`, exposes PID 1 `SIGTERM` handling for clean SQLite WAL checkpoints on MikroTik `/container`, and supports `read_only: true` root filesystems (`TMPDIR=/tmp`, `SQLITE_TMPDIR=/tmp`):
 
 ```bash
 docker compose up -d --build
 ```
 
-- `/app/data` must be writable by UID `10001` (SQLite `gateway.db`, `.bearer_token`, snapshots, and JSONL audit log).
+- `/app/data` must be writable by UID `10001` (SQLite `gateway.db`, `incidents.db`, `.bearer_token`, snapshots, and JSONL audit log).
 - `/app/config` can be mounted read-only (`./config:/app/config:ro`) with `routers.yaml` and `ca.pem`; when `/app/config` is read-only, `MIKROTIK_PERSIST_PATH` automatically falls back to `/app/data/routers.yaml` while SQLite (`gateway.db`) remains the primary single source of truth.
-- All secret variables (`MCP_BEARER_TOKEN`, `MCP_READONLY_TOKENS`, `MIKROTIK_PASSWORD`, `MIKROTIK_READ_PASSWORD`, `MCP_ALERT_WEBHOOK_SECRET`) also support `<VAR>_FILE=/run/secrets/...` mounts.
-- Set `MCP_STRIP_ENV=true` (or launch with `--container-import` + `--container-run`) to wipe `/proc/1/environ` via `env -i` after seeding SQLite.
+- All secret variables (`MCP_BEARER_TOKEN`, `MCP_READONLY_TOKENS`, `MCP_INGEST_TOKENS`, `MIKROTIK_PASSWORD`, `MIKROTIK_READ_PASSWORD`, `MCP_ALERT_WEBHOOK_SECRET`) also support `<VAR>_FILE=/run/secrets/...` mounts.
+- Set `MCP_STRIP_ENV=true` (or launch with `--container-import` + `--container-run`) to scrub sensitive `MIKROTIK_*` / `MCP_*` environment variables after seeding SQLite.
 
 ### Start Server
 
 ```bash
-# Streamable HTTP gateway (endpoints: GET /healthz, POST/GET/DELETE /mcp)
-MCP_BEARER_TOKEN="your-long-random-secret" node dist/index.js --config ./routers.yaml
+# Streamable HTTP gateway (endpoints: GET /healthz, POST/GET/DELETE /mcp, /dashboard, POST /api/ingest/alerts)
+MCP_BEARER_TOKEN="your-long-random-secret" ./target/release/mikrotik-mcp-gateway --http --config ./routers.yaml
 
 # Local stdio mode
-node dist/index.js --stdio --config ./routers.yaml
+./target/release/mikrotik-mcp-gateway --stdio --config ./routers.yaml
 ```
 
 ---

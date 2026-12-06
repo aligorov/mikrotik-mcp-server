@@ -1,0 +1,1130 @@
+use crate::config::{GatewayRuntimeConfig, RouterProfile};
+use crate::errors::{AppError, AppResult};
+use crate::ros_val::now_iso;
+use rand::RngCore;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use subtle::ConstantTimeEq;
+
+pub fn sha256_hex(raw: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedGatewaySettings {
+    #[serde(default)]
+    pub read_only_mode: bool,
+    #[serde(default)]
+    pub deny_power_actions: bool,
+    #[serde(default)]
+    pub allow_insecure_no_auth: bool,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+    #[serde(default)]
+    pub allowed_client_ips: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingest_allowed_ips: Option<Vec<String>>,
+    #[serde(default)]
+    pub dashboard_allowed_ips: Vec<String>,
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    #[serde(default)]
+    pub watch_enabled: bool,
+    #[serde(default = "default_watch_interval")]
+    pub watch_interval_sec: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alert_webhook_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alert_webhook_secret: Option<String>,
+    #[serde(default = "default_true")]
+    pub dashboard_enabled: bool,
+    #[serde(default)]
+    pub router_audit_log: bool,
+    #[serde(default)]
+    pub router_log_markers: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_log_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persist_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub json_response: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_private_webhooks: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upgrade_feed_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changelog_cdn_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ids_auto_ban_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ids_auto_ban_router: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ids_auto_ban_timeout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ids_auto_ban_crowdsec_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ids_auto_ban_min_severity: Option<String>,
+}
+
+fn default_watch_interval() -> u64 {
+    60
+}
+fn default_true() -> bool {
+    true
+}
+
+impl PersistedGatewaySettings {
+    pub fn from_runtime(rt: &GatewayRuntimeConfig) -> Self {
+        Self {
+            read_only_mode: rt.read_only_mode,
+            deny_power_actions: rt.deny_power_actions,
+            allow_insecure_no_auth: rt.allow_insecure_no_auth,
+            allowed_hosts: rt.allowed_hosts.clone(),
+            allowed_origins: rt.allowed_origins.clone(),
+            allowed_client_ips: rt.allowed_client_ips.clone(),
+            ingest_allowed_ips: Some(rt.ingest_allowed_ips.clone()),
+            dashboard_allowed_ips: rt.dashboard_allowed_ips.clone(),
+            trusted_proxies: rt.trusted_proxies.clone(),
+            watch_enabled: rt.watch_enabled,
+            watch_interval_sec: rt.watch_interval_sec.max(15),
+            alert_webhook_url: rt.alert_webhook_url.clone(),
+            alert_webhook_secret: rt.alert_webhook_secret.clone(),
+            dashboard_enabled: rt.dashboard_enabled,
+            router_audit_log: rt.router_audit_log,
+            router_log_markers: rt.router_log_markers,
+            transport: Some(rt.transport.clone()),
+            http_host: Some(rt.http_host.clone()),
+            http_port: Some(rt.http_port),
+            http_path: Some(rt.http_path.clone()),
+            audit_log_path: rt.audit_log_path.clone(),
+            snapshot_dir: rt.snapshot_dir.clone(),
+            persist_path: rt.persist_path.clone(),
+            session_mode: rt.session_mode.clone(),
+            json_response: rt.json_response,
+            allow_private_webhooks: rt.allow_private_webhooks,
+            upgrade_feed_url: rt.upgrade_feed_url.clone(),
+            changelog_cdn_url: rt.changelog_cdn_url.clone(),
+            timezone: rt.timezone.clone(),
+            ids_auto_ban_enabled: rt.ids_auto_ban_enabled,
+            ids_auto_ban_router: rt.ids_auto_ban_router.clone(),
+            ids_auto_ban_timeout: rt.ids_auto_ban_timeout.clone(),
+            ids_auto_ban_crowdsec_only: rt.ids_auto_ban_crowdsec_only,
+            ids_auto_ban_min_severity: rt.ids_auto_ban_min_severity.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessPolicySummary {
+    pub id: String,
+    pub label: String,
+    pub role: String,
+    pub deny_power_actions: bool,
+    pub enabled: bool,
+    pub token_hash_prefix: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedAccessPolicy {
+    pub id: String,
+    pub label: String,
+    pub role: String,
+    pub deny_power_actions: bool,
+}
+
+fn harden_db_files(db_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let base = db_path.to_string_lossy();
+        for suffix in ["", "-wal", "-shm"] {
+            let p = format!("{base}{suffix}");
+            if Path::new(&p).exists() {
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = db_path;
+}
+
+pub struct GatewayDatabase {
+    pub db_path: String,
+    conn: Mutex<Option<Connection>>,
+}
+
+impl GatewayDatabase {
+    pub fn open(db_path: &str) -> AppResult<Self> {
+        let conn = if db_path == ":memory:" {
+            Connection::open_in_memory().map_err(|e| AppError::msg(e.to_string()))?
+        } else {
+            let resolved = PathBuf::from(db_path);
+            if let Some(parent) = resolved.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| AppError::msg(e.to_string()))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                    }
+                }
+            }
+            let c = Connection::open(&resolved).map_err(|e| AppError::msg(e.to_string()))?;
+            harden_db_files(&resolved);
+            c
+        };
+
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 15000;
+             PRAGMA foreign_keys = ON;
+             PRAGMA cache_size = -512;
+             PRAGMA temp_store = MEMORY;",
+        )
+        .map_err(|e| AppError::msg(e.to_string()))?;
+
+        if db_path != ":memory:" {
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA journal_size_limit = 524288;
+                 PRAGMA synchronous = NORMAL;",
+            )
+            .map_err(|e| AppError::msg(e.to_string()))?;
+            harden_db_files(Path::new(db_path));
+        }
+
+        let db = Self {
+            db_path: db_path.to_string(),
+            conn: Mutex::new(Some(conn)),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> AppResult<T>) -> AppResult<T> {
+        let guard = self.conn.lock().unwrap();
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| AppError::msg("GatewayDatabase is closed"))?;
+        f(conn)
+    }
+
+    fn init_schema(&self) -> AppResult<()> {
+        self.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS gateway_settings (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS router_profiles (
+                    id TEXT PRIMARY KEY,
+                    profile_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS access_policies (
+                    id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    token_hash TEXT UNIQUE NOT NULL,
+                    role TEXT NOT NULL CHECK(role IN ('admin', 'readonly', 'ingest')),
+                    deny_power_actions INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );",
+            )
+            .map_err(|e| AppError::msg(e.to_string()))?;
+
+            let sql: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'access_policies'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            if let Some(table_sql) = sql {
+                if !table_sql.contains("'ingest'") {
+                    conn.execute_batch(
+                        "BEGIN IMMEDIATE;
+                         CREATE TABLE access_policies_new (
+                           id TEXT PRIMARY KEY,
+                           label TEXT NOT NULL,
+                           token_hash TEXT UNIQUE NOT NULL,
+                           role TEXT NOT NULL CHECK(role IN ('admin', 'readonly', 'ingest')),
+                           deny_power_actions INTEGER NOT NULL DEFAULT 0,
+                           enabled INTEGER NOT NULL DEFAULT 1,
+                           created_at TEXT NOT NULL,
+                           updated_at TEXT NOT NULL
+                         );
+                         INSERT INTO access_policies_new (id, label, token_hash, role, deny_power_actions, enabled, created_at, updated_at)
+                           SELECT id, label, token_hash, role, deny_power_actions, enabled, created_at, updated_at FROM access_policies;
+                         DROP TABLE access_policies;
+                         ALTER TABLE access_policies_new RENAME TO access_policies;
+                         COMMIT;",
+                    )
+                    .map_err(|e| AppError::msg(e.to_string()))?;
+                }
+            }
+
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '2')",
+                [],
+            )
+            .map_err(|e| AppError::msg(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    pub fn close(&self) {
+        let mut guard = self.conn.lock().unwrap();
+        if let Some(conn) = guard.take() {
+            if self.db_path != ":memory:" {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+            drop(conn);
+        }
+    }
+
+    pub fn get_schema_meta(&self, key: &str) -> Option<String> {
+        self.with_conn(|conn| {
+            conn.query_row("SELECT value FROM schema_meta WHERE key = ?1", [key], |r| r.get(0))
+                .optional()
+                .map_err(|e| AppError::msg(e.to_string()))
+        })
+        .ok()
+        .flatten()
+    }
+
+    fn set_schema_meta(&self, key: &str, value: &str) -> AppResult<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO schema_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(|e| AppError::msg(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    pub fn is_bootstrapped(&self) -> bool {
+        self.get_schema_meta("bootstrap_completed").is_some()
+    }
+
+    pub fn get_default_router_id(&self) -> Option<String> {
+        let raw: Option<String> = self
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT value_json FROM gateway_settings WHERE key = 'default_router'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| AppError::msg(e.to_string()))
+            })
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str::<Option<String>>(&s).ok().flatten())
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn set_default_router_id(&self, router_id: Option<&str>) -> AppResult<()> {
+        let now = now_iso();
+        let json_str =
+            serde_json::to_string(&router_id).map_err(|e| AppError::msg(e.to_string()))?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO gateway_settings (key, value_json, updated_at) VALUES ('default_router', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                params![json_str, now],
+            )
+            .map_err(|e| AppError::msg(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    pub fn get_persisted_settings(&self) -> Option<PersistedGatewaySettings> {
+        let raw: Option<String> = self
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT value_json FROM gateway_settings WHERE key = 'runtime_settings'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| AppError::msg(e.to_string()))
+            })
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str::<PersistedGatewaySettings>(&s).ok())
+    }
+
+    pub fn save_persisted_settings(&self, settings: &PersistedGatewaySettings) -> AppResult<()> {
+        let now = now_iso();
+        let json_str = serde_json::to_string(settings).map_err(|e| AppError::msg(e.to_string()))?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO gateway_settings (key, value_json, updated_at) VALUES ('runtime_settings', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                params![json_str, now],
+            )
+            .map_err(|e| AppError::msg(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    pub fn update_persisted_settings_json(
+        &self,
+        patch: &serde_json::Map<String, serde_json::Value>,
+    ) -> AppResult<PersistedGatewaySettings> {
+        let current = self
+            .get_persisted_settings()
+            .unwrap_or_else(|| PersistedGatewaySettings::from_runtime(&GatewayRuntimeConfig::default()));
+        let mut val = serde_json::to_value(&current).map_err(|e| AppError::msg(e.to_string()))?;
+        if let Some(obj) = val.as_object_mut() {
+            for (k, v) in patch {
+                if v.is_null() {
+                    obj.remove(k);
+                } else {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let mut merged: PersistedGatewaySettings =
+            serde_json::from_value(val).map_err(|e| AppError::validation(e.to_string()))?;
+        merged.watch_interval_sec = merged.watch_interval_sec.max(15);
+        self.save_persisted_settings(&merged)?;
+        Ok(merged)
+    }
+
+    pub fn list_router_profiles(&self) -> AppResult<Vec<RouterProfile>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT profile_json FROM router_profiles ORDER BY id ASC")
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row.map_err(|e| AppError::msg(e.to_string()))?;
+                let p: RouterProfile =
+                    serde_json::from_str(&raw).map_err(|e| AppError::msg(e.to_string()))?;
+                p.validate()?;
+                out.push(p);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_router_profile(&self, profile: &RouterProfile) -> AppResult<()> {
+        profile.validate()?;
+        let now = now_iso();
+        let json_str = serde_json::to_string(profile).map_err(|e| AppError::msg(e.to_string()))?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO router_profiles (id, profile_json, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET profile_json = excluded.profile_json, updated_at = excluded.updated_at",
+                params![profile.id, json_str, now],
+            )
+            .map_err(|e| AppError::msg(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_router_profile(&self, router_id: &str) -> AppResult<bool> {
+        let deleted = self.with_conn(|conn| {
+            let ch = conn
+                .execute("DELETE FROM router_profiles WHERE id = ?1", [router_id])
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            Ok(ch > 0)
+        })?;
+        if self.get_default_router_id().as_deref() == Some(router_id) {
+            let rem = self.list_router_profiles()?;
+            let next = (rem.len() == 1).then(|| rem[0].id.as_str());
+            self.set_default_router_id(next)?;
+        }
+        Ok(deleted)
+    }
+
+    pub fn list_access_policies(&self) -> AppResult<Vec<AccessPolicySummary>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, label, token_hash, role, deny_power_actions, enabled, created_at, updated_at
+                     FROM access_policies ORDER BY created_at ASC, id ASC",
+                )
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let hash: String = r.get(2)?;
+                    let prefix = format!("{}...", &hash[..hash.len().min(10)]);
+                    Ok(AccessPolicySummary {
+                        id: r.get(0)?,
+                        label: r.get(1)?,
+                        role: r.get(3)?,
+                        deny_power_actions: r.get::<_, i64>(4)? == 1,
+                        enabled: r.get::<_, i64>(5)? == 1,
+                        token_hash_prefix: prefix,
+                        created_at: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
+                })
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| AppError::msg(e.to_string()))?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_access_policy(
+        &self,
+        id: &str,
+        label: Option<&str>,
+        role: &str,
+        token: Option<&str>,
+        deny_power_actions: bool,
+        enabled: Option<bool>,
+    ) -> AppResult<(AccessPolicySummary, Option<String>)> {
+        if !matches!(role, "admin" | "readonly" | "ingest") {
+            return Err(AppError::validation(format!("Invalid policy role '{role}'")));
+        }
+        let now = now_iso();
+        self.with_conn(|conn| {
+            let existing: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT label, token_hash, created_at FROM access_policies WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| AppError::msg(e.to_string()))?;
+
+            let mut generated_token = None;
+            let raw_tok = token.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+            let final_raw = if existing.is_none() && raw_tok.is_none() {
+                let mut bytes = [0u8; 24];
+                rand::thread_rng().fill_bytes(&mut bytes);
+                let g = hex::encode(bytes);
+                generated_token = Some(g.clone());
+                Some(g)
+            } else {
+                raw_tok
+            };
+
+            let token_hash = match (&final_raw, &existing) {
+                (Some(t), _) => sha256_hex(t),
+                (None, Some((_, old_hash, _))) => old_hash.clone(),
+                (None, None) => unreachable!(),
+            };
+            let eff_label = label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| existing.as_ref().map(|(l, _, _)| l.clone()))
+                .unwrap_or_else(|| id.to_string());
+            let deny_i = i64::from(deny_power_actions);
+            let enabled_i = i64::from(enabled.unwrap_or(true));
+            let created_at = existing
+                .map(|(_, _, c)| c)
+                .unwrap_or_else(|| now.clone());
+
+            conn.execute(
+                "INSERT INTO access_policies (id, label, token_hash, role, deny_power_actions, enabled, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                   label = excluded.label,
+                   token_hash = excluded.token_hash,
+                   role = excluded.role,
+                   deny_power_actions = excluded.deny_power_actions,
+                   enabled = excluded.enabled,
+                   updated_at = excluded.updated_at",
+                params![id, eff_label, token_hash, role, deny_i, enabled_i, created_at, now],
+            )
+            .map_err(|e| AppError::msg(e.to_string()))?;
+
+            let summary = AccessPolicySummary {
+                id: id.to_string(),
+                label: eff_label,
+                role: role.to_string(),
+                deny_power_actions,
+                enabled: enabled_i == 1,
+                token_hash_prefix: format!("{}...", &token_hash[..token_hash.len().min(10)]),
+                created_at,
+                updated_at: now,
+            };
+            Ok((summary, generated_token))
+        })
+    }
+
+    pub fn set_access_policy_enabled(&self, id: &str, enabled: bool) -> AppResult<bool> {
+        let now = now_iso();
+        self.with_conn(|conn| {
+            let ch = conn
+                .execute(
+                    "UPDATE access_policies SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![i64::from(enabled), now, id],
+                )
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            Ok(ch > 0)
+        })
+    }
+
+    pub fn delete_access_policy(&self, id: &str) -> AppResult<bool> {
+        self.with_conn(|conn| {
+            let ch = conn
+                .execute("DELETE FROM access_policies WHERE id = ?1", [id])
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            Ok(ch > 0)
+        })
+    }
+
+    pub fn has_any_access_policy(&self) -> bool {
+        self.with_conn(|conn| {
+            let cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM access_policies WHERE enabled = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            Ok(cnt > 0)
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn verify_bearer_token(&self, candidate_token: &str) -> Option<VerifiedAccessPolicy> {
+        let mut hasher = Sha256::new();
+        hasher.update(candidate_token.as_bytes());
+        let cand_digest = hasher.finalize();
+
+        let rows: Vec<(String, String, String, String, i64)> = self
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, label, token_hash, role, deny_power_actions FROM access_policies WHERE enabled = 1",
+                    )
+                    .map_err(|e| AppError::msg(e.to_string()))?;
+                let iter = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                    .map_err(|e| AppError::msg(e.to_string()))?;
+                let mut v = Vec::new();
+                for item in iter {
+                    v.push(item.map_err(|e| AppError::msg(e.to_string()))?);
+                }
+                Ok(v)
+            })
+            .ok()?;
+
+        let mut matched: Option<VerifiedAccessPolicy> = None;
+        for (id, label, hash_hex, role, deny_i) in rows {
+            if let Ok(digest) = hex::decode(&hash_hex) {
+                if digest.len() == cand_digest.len()
+                    && bool::from(digest.as_slice().ct_eq(cand_digest.as_slice()))
+                    && matched.is_none()
+                {
+                    matched = Some(VerifiedAccessPolicy {
+                        id,
+                        label,
+                        role,
+                        deny_power_actions: deny_i == 1,
+                    });
+                }
+            }
+        }
+        matched
+    }
+
+    pub fn bootstrap_and_load<F>(
+        &self,
+        runtime: &GatewayRuntimeConfig,
+        apply_stored_transport_paths: bool,
+        load_env_and_file: F,
+    ) -> AppResult<(GatewayRuntimeConfig, Vec<RouterProfile>, Option<String>, bool)>
+    where
+        F: FnOnce() -> AppResult<(Vec<RouterProfile>, Option<String>)>,
+    {
+        if !self.is_bootstrapped() {
+            let (seeded_profiles, seeded_default) = load_env_and_file()?;
+            let now = now_iso();
+            let initial_settings = PersistedGatewaySettings::from_runtime(runtime);
+            let effective_default = runtime
+                .default_router
+                .clone()
+                .or(seeded_default)
+                .or_else(|| (seeded_profiles.len() == 1).then(|| seeded_profiles[0].id.clone()));
+
+            for p in &seeded_profiles {
+                self.upsert_router_profile(p)?;
+            }
+            self.set_default_router_id(effective_default.as_deref())?;
+            self.save_persisted_settings(&initial_settings)?;
+
+            let mut seen_hashes = HashSet::new();
+            for (idx, tok) in runtime.bearer_tokens.iter().enumerate() {
+                let h = sha256_hex(tok);
+                if seen_hashes.insert(h) {
+                    self.upsert_access_policy(
+                        &format!("admin-{}", idx + 1),
+                        Some(&format!("Seeded Admin Token #{}", idx + 1)),
+                        "admin",
+                        Some(tok),
+                        runtime.deny_power_actions,
+                        Some(true),
+                    )?;
+                }
+            }
+            for (idx, tok) in runtime.read_only_tokens.iter().enumerate() {
+                let h = sha256_hex(tok);
+                if seen_hashes.insert(h) {
+                    self.upsert_access_policy(
+                        &format!("readonly-{}", idx + 1),
+                        Some(&format!("Seeded Read-Only Token #{}", idx + 1)),
+                        "readonly",
+                        Some(tok),
+                        true,
+                        Some(true),
+                    )?;
+                }
+            }
+            for (idx, tok) in runtime.ingest_tokens.iter().enumerate() {
+                let h = sha256_hex(tok);
+                if seen_hashes.insert(h) {
+                    self.upsert_access_policy(
+                        &format!("ingest-{}", idx + 1),
+                        Some(&format!("Seeded Ingest Token #{}", idx + 1)),
+                        "ingest",
+                        Some(tok),
+                        true,
+                        Some(true),
+                    )?;
+                }
+            }
+
+            let boot_src = runtime
+                .config_path
+                .as_ref()
+                .map(|c| format!("file:{c}"))
+                .unwrap_or_else(|| "env".to_string());
+            self.set_schema_meta("bootstrap_completed", &now)?;
+            self.set_schema_meta("bootstrap_source", &boot_src)?;
+
+            if self.db_path != ":memory:" {
+                harden_db_files(Path::new(&self.db_path));
+            }
+
+            let mut rt_out = runtime.clone();
+            rt_out.default_router = effective_default;
+            rt_out.db_path = Some(self.db_path.clone());
+            return Ok((
+                rt_out,
+                self.list_router_profiles()?,
+                self.get_default_router_id(),
+                true,
+            ));
+        }
+
+        let db_settings = self
+            .get_persisted_settings()
+            .unwrap_or_else(|| PersistedGatewaySettings::from_runtime(runtime));
+        let db_profiles = self.list_router_profiles()?;
+        let db_default = self.get_default_router_id();
+
+        let mut merged = runtime.clone();
+        if apply_stored_transport_paths {
+            if let Some(t) = db_settings.transport {
+                merged.transport = t;
+            }
+            if let Some(h) = db_settings.http_host {
+                merged.http_host = h;
+            }
+            if let Some(p) = db_settings.http_port {
+                merged.http_port = p;
+            }
+            if let Some(hp) = db_settings.http_path {
+                merged.http_path = hp;
+            }
+            if db_settings.audit_log_path.is_some() {
+                merged.audit_log_path = db_settings.audit_log_path;
+            }
+            if db_settings.snapshot_dir.is_some() {
+                merged.snapshot_dir = db_settings.snapshot_dir;
+            }
+            if db_settings.persist_path.is_some() {
+                merged.persist_path = db_settings.persist_path;
+            }
+        }
+        merged.read_only_mode = db_settings.read_only_mode;
+        merged.deny_power_actions = db_settings.deny_power_actions;
+        merged.allow_insecure_no_auth = db_settings.allow_insecure_no_auth;
+        merged.allowed_hosts = db_settings.allowed_hosts;
+        merged.allowed_origins = db_settings.allowed_origins;
+        merged.allowed_client_ips = db_settings.allowed_client_ips;
+        if let Some(ing_ips) = db_settings.ingest_allowed_ips {
+            merged.ingest_allowed_ips = ing_ips;
+        }
+        merged.dashboard_allowed_ips = db_settings.dashboard_allowed_ips;
+        merged.trusted_proxies = db_settings.trusted_proxies;
+        merged.watch_enabled = db_settings.watch_enabled;
+        merged.watch_interval_sec = db_settings.watch_interval_sec.max(15);
+        merged.alert_webhook_url = db_settings.alert_webhook_url;
+        merged.alert_webhook_secret = db_settings.alert_webhook_secret;
+        merged.dashboard_enabled = db_settings.dashboard_enabled;
+        merged.router_audit_log = db_settings.router_audit_log;
+        merged.router_log_markers = db_settings.router_log_markers;
+        if db_settings.session_mode.is_some() {
+            merged.session_mode = db_settings.session_mode;
+        }
+        if db_settings.json_response.is_some() {
+            merged.json_response = db_settings.json_response;
+        }
+        if db_settings.allow_private_webhooks.is_some() {
+            merged.allow_private_webhooks = db_settings.allow_private_webhooks;
+        }
+        if db_settings.upgrade_feed_url.is_some() {
+            merged.upgrade_feed_url = db_settings.upgrade_feed_url;
+        }
+        if db_settings.changelog_cdn_url.is_some() {
+            merged.changelog_cdn_url = db_settings.changelog_cdn_url;
+        }
+        if db_settings.timezone.is_some() {
+            merged.timezone = db_settings.timezone;
+        }
+        if db_settings.ids_auto_ban_enabled.is_some() {
+            merged.ids_auto_ban_enabled = db_settings.ids_auto_ban_enabled;
+        }
+        if db_settings.ids_auto_ban_router.is_some() {
+            merged.ids_auto_ban_router = db_settings.ids_auto_ban_router;
+        }
+        if db_settings.ids_auto_ban_timeout.is_some() {
+            merged.ids_auto_ban_timeout = db_settings.ids_auto_ban_timeout;
+        }
+        if db_settings.ids_auto_ban_crowdsec_only.is_some() {
+            merged.ids_auto_ban_crowdsec_only = db_settings.ids_auto_ban_crowdsec_only;
+        }
+        if db_settings.ids_auto_ban_min_severity.is_some() {
+            merged.ids_auto_ban_min_severity = db_settings.ids_auto_ban_min_severity;
+        }
+        merged.default_router = db_default.clone();
+        merged.db_path = Some(self.db_path.clone());
+
+        Ok((merged, db_profiles, db_default, false))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncidentCard {
+    pub id: String,
+    pub dedup_key: String,
+    pub ts: String,
+    pub last_seen: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+    pub router: String,
+    pub severity: String,
+    pub category: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensor_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sid: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub src_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dst_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dst_port: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proto: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ja4: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ban_list: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ban_expires_at: Option<String>,
+    pub title: String,
+    pub details: String,
+    pub status: String,
+    pub occurrences: u64,
+}
+
+pub fn resolve_incidents_db_path(gateway_db_path: Option<&str>, explicit_path: Option<&str>) -> String {
+    if let Some(exp) = explicit_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return exp.to_string();
+    }
+    let Some(gw) = gateway_db_path.filter(|s| *s != ":memory:") else {
+        return ":memory:".to_string();
+    };
+    let parent = Path::new(gw).parent().unwrap_or_else(|| Path::new("."));
+    parent.join("incidents.db").to_string_lossy().into_owned()
+}
+
+pub struct IncidentsDatabase {
+    pub db_path: String,
+    max_incidents: usize,
+    conn: Mutex<Option<Connection>>,
+}
+
+impl IncidentsDatabase {
+    pub fn open(db_path: &str, max_incidents: usize) -> AppResult<Self> {
+        let max_inc = max_incidents.clamp(1, 100_000);
+        let conn = if db_path == ":memory:" {
+            Connection::open_in_memory().map_err(|e| AppError::msg(e.to_string()))?
+        } else {
+            let resolved = PathBuf::from(db_path);
+            if let Some(parent) = resolved.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| AppError::msg(e.to_string()))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                    }
+                }
+            }
+            let c = Connection::open(&resolved).map_err(|e| AppError::msg(e.to_string()))?;
+            harden_db_files(&resolved);
+            c
+        };
+
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 15000;
+             PRAGMA cache_size = -512;
+             PRAGMA temp_store = MEMORY;",
+        )
+        .map_err(|e| AppError::msg(e.to_string()))?;
+
+        if db_path != ":memory:" {
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA journal_size_limit = 524288;
+                 PRAGMA synchronous = NORMAL;",
+            )
+            .map_err(|e| AppError::msg(e.to_string()))?;
+            harden_db_files(Path::new(db_path));
+        }
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS incidents (
+                id TEXT PRIMARY KEY,
+                dedup_key TEXT NOT NULL,
+                ts TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                resolved_at TEXT,
+                router TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                category TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'watcher',
+                sensor_id TEXT,
+                sid INTEGER,
+                flow_id TEXT,
+                src_ip TEXT,
+                dst_ip TEXT,
+                dst_port INTEGER,
+                proto TEXT,
+                ja4 TEXT,
+                direction TEXT,
+                remediation_state TEXT NOT NULL DEFAULT 'none',
+                ban_list TEXT,
+                ban_expires_at TEXT,
+                title TEXT NOT NULL,
+                details TEXT NOT NULL,
+                status TEXT NOT NULL,
+                occurrences INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE INDEX IF NOT EXISTS idx_incidents_status_last_seen ON incidents (status, last_seen DESC);
+            CREATE INDEX IF NOT EXISTS idx_incidents_dedup_status ON incidents (dedup_key, status);
+            CREATE INDEX IF NOT EXISTS idx_incidents_src_ip ON incidents (src_ip);",
+        )
+        .map_err(|e| AppError::msg(e.to_string()))?;
+
+        Ok(Self {
+            db_path: db_path.to_string(),
+            max_incidents: max_inc,
+            conn: Mutex::new(Some(conn)),
+        })
+    }
+
+    pub fn close(&self) {
+        let mut guard = self.conn.lock().unwrap();
+        if let Some(conn) = guard.take() {
+            if self.db_path != ":memory:" {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+            drop(conn);
+        }
+    }
+
+    pub fn load_all(&self, limit: usize) -> Vec<IncidentCard> {
+        let guard = self.conn.lock().unwrap();
+        let Some(conn) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let eff_limit = limit.min(self.max_incidents) as i64;
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, dedup_key, ts, last_seen, resolved_at, router, severity, category,
+                    source, sensor_id, sid, flow_id, src_ip, dst_ip, dst_port, proto, ja4,
+                    direction, remediation_state, ban_list, ban_expires_at, title, details,
+                    status, occurrences
+             FROM incidents ORDER BY last_seen DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([eff_limit], |r| {
+            Ok(IncidentCard {
+                id: r.get(0)?,
+                dedup_key: r.get(1)?,
+                ts: r.get(2)?,
+                last_seen: r.get(3)?,
+                resolved_at: r.get(4)?,
+                router: r.get(5)?,
+                severity: r.get(6)?,
+                category: r.get(7)?,
+                source: Some(r.get::<_, Option<String>>(8)?.unwrap_or_else(|| "watcher".to_string())),
+                sensor_id: r.get(9)?,
+                sid: r.get(10)?,
+                flow_id: r.get(11)?,
+                src_ip: r.get(12)?,
+                dst_ip: r.get(13)?,
+                dst_port: r.get(14)?,
+                proto: r.get(15)?,
+                ja4: r.get(16)?,
+                direction: r.get(17)?,
+                remediation_state: Some(
+                    r.get::<_, Option<String>>(18)?
+                        .unwrap_or_else(|| "none".to_string()),
+                ),
+                ban_list: r.get(19)?,
+                ban_expires_at: r.get(20)?,
+                title: r.get(21)?,
+                details: r.get(22)?,
+                status: r.get(23)?,
+                occurrences: r.get::<_, i64>(24).unwrap_or(1).max(1) as u64,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn upsert(&self, card: &IncidentCard) {
+        let guard = self.conn.lock().unwrap();
+        let Some(conn) = guard.as_ref() else {
+            return;
+        };
+        let _ = conn.execute(
+            "INSERT INTO incidents (
+                id, dedup_key, ts, last_seen, resolved_at, router, severity, category,
+                source, sensor_id, sid, flow_id, src_ip, dst_ip, dst_port, proto, ja4,
+                direction, remediation_state, ban_list, ban_expires_at, title, details,
+                status, occurrences
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+            ON CONFLICT(id) DO UPDATE SET
+                last_seen = excluded.last_seen,
+                resolved_at = excluded.resolved_at,
+                severity = excluded.severity,
+                remediation_state = excluded.remediation_state,
+                ban_list = excluded.ban_list,
+                ban_expires_at = excluded.ban_expires_at,
+                title = excluded.title,
+                details = excluded.details,
+                status = excluded.status,
+                occurrences = excluded.occurrences",
+            params![
+                card.id,
+                card.dedup_key,
+                card.ts,
+                card.last_seen,
+                card.resolved_at,
+                card.router,
+                card.severity,
+                card.category,
+                card.source.as_deref().unwrap_or("watcher"),
+                card.sensor_id,
+                card.sid,
+                card.flow_id,
+                card.src_ip,
+                card.dst_ip,
+                card.dst_port,
+                card.proto,
+                card.ja4,
+                card.direction,
+                card.remediation_state.as_deref().unwrap_or("none"),
+                card.ban_list,
+                card.ban_expires_at,
+                card.title,
+                card.details,
+                card.status,
+                card.occurrences as i64,
+            ],
+        );
+
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM incidents", [], |r| r.get(0))
+            .unwrap_or(0);
+        if total as usize > self.max_incidents {
+            let excess = (total as usize - self.max_incidents) as i64;
+            let _ = conn.execute(
+                "DELETE FROM incidents WHERE id IN (
+                    SELECT id FROM incidents
+                    ORDER BY CASE WHEN status = 'resolved' THEN 0 ELSE 1 END ASC, last_seen ASC
+                    LIMIT ?1
+                )",
+                [excess],
+            );
+        }
+    }
+
+    pub fn delete_cleared(&self, only_resolved: bool) -> usize {
+        let guard = self.conn.lock().unwrap();
+        let Some(conn) = guard.as_ref() else {
+            return 0;
+        };
+        let res = if only_resolved {
+            conn.execute("DELETE FROM incidents WHERE status = 'resolved'", [])
+        } else {
+            conn.execute("DELETE FROM incidents", [])
+        };
+        res.unwrap_or(0)
+    }
+}

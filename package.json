@@ -1,6 +1,6 @@
 {
   "name": "mikrotik-mcp-gateway",
-  "version": "2.3.1",
+  "version": "3.0.0",
   "description": "Full-featured Multi-Router MCP Gateway for MikroTik RouterOS 7.24+ (REST API & Binary API over Streamable HTTP and stdio)",
   "type": "module",
   "main": "dist/index.js",
@@ -16,12 +16,13 @@
     "CHANGELOG.md"
   ],
   "scripts": {
-    "build": "tsc",
-    "prepack": "npm run build",
-    "start": "node dist/index.js",
-    "dev": "tsx watch src/index.ts",
-    "test": "tsc -p tsconfig.test.json && tsx --test tests/*.test.ts",
-    "clean": "rm -rf dist"
+    "build": "cargo build --release",
+    "clippy": "cargo clippy --all-targets",
+    "test": "cargo test --test parity",
+    "start": "./target/release/mikrotik-mcp-gateway",
+    "build:node": "tsc",
+    "test:node": "tsc -p tsconfig.test.json && tsx --test tests/*.test.ts",
+    "clean": "cargo clean && rm -rf dist"
   },
   "engines": {
     "node": ">=22.12.0"

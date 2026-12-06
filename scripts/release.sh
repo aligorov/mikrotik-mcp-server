@@ -6,11 +6,11 @@ cd "$ROOT_DIR"
 
 IMAGE="${GHCR_IMAGE:-ghcr.io/aligorov/routeros-aligorov/mikrotik-mcp-server}"
 BUILDER="${BUILDX_BUILDER:-multiarch}"
-PLATFORMS="${DOCKER_PLATFORMS:-linux/arm64,linux/amd64,linux/386,linux/arm/v7}"
+PLATFORMS="${DOCKER_PLATFORMS:-linux/arm64,linux/amd64}"
 
-VERSION="$(node -p "require('./package.json').version")"
+VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
 if [[ ! "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-  echo "ERROR: Invalid semver in package.json: '$VERSION'" >&2
+  echo "ERROR: Invalid semver in Cargo.toml: '$VERSION'" >&2
   exit 1
 fi
 MAJOR="${BASH_REMATCH[1]}"
@@ -19,8 +19,8 @@ VCS_REF="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 BUILD_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
 echo "==> Version: $VERSION (tags: :$VERSION, :$MINOR, :$MAJOR, commit: $VCS_REF)"
-npm run build
-npm test
+cargo clippy --all-targets
+cargo test --test parity
 
 if [[ "${1:-}" == "--dry-run" ]]; then
   echo "==> Dry-run: building local image ($IMAGE:$VERSION) for host architecture..."
@@ -30,15 +30,11 @@ if [[ "${1:-}" == "--dry-run" ]]; then
     --build-arg "BUILD_DATE=$BUILD_DATE" \
     -t "$IMAGE:$VERSION" \
     "$ROOT_DIR"
-  if command -v docker >/dev/null 2>&1 && docker scout version >/dev/null 2>&1; then
-    echo "==> Running Docker Scout quickview on $IMAGE:$VERSION..."
-    docker scout quickview "$IMAGE:$VERSION" || true
-  fi
   echo "==> Dry-run complete: $IMAGE:$VERSION"
   exit 0
 fi
 
-echo "==> Building & pushing multiarch Docker image ($PLATFORMS) with provenance & SBOM..."
+echo "==> Building & pushing multiarch Docker image ($PLATFORMS)..."
 docker buildx build \
   --builder "$BUILDER" \
   --platform "$PLATFORMS" \
