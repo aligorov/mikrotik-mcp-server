@@ -70,6 +70,7 @@ ENV PATH=/ \
     TMPDIR=/tmp \
     SQLITE_TMPDIR=/tmp \
     MCP_HEALTH_STATE_FILE=/tmp/mcp-gateway.health \
+    MCP_CONTAINER_MODE=true \
     TZ=UTC
 
 STOPSIGNAL SIGTERM
@@ -80,4 +81,4 @@ EXPOSE 3000/tcp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/mikrotik-mcp-gateway", "--healthcheck"]
 
-ENTRYPOINT ["/mikrotik-mcp-gateway", "--entrypoint"]
+ENTRYPOINT ["/mikrotik-mcp-gateway"]
