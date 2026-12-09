@@ -1,0 +1,17 @@
+# Existing architectural debt suppressed by `deslop-please --allow`.
+# Fixing an entry here never fails CI; new issues not listed here fail.
+module-cycle mikrotik_mcp_gateway::clients,mikrotik_mcp_gateway::logging,mikrotik_mcp_gateway::monitoring,mikrotik_mcp_gateway::server,mikrotik_mcp_gateway::tools
+module-cycle mikrotik_mcp_gateway::config,mikrotik_mcp_gateway::storage
+module-cycle mikrotik_mcp_gateway::server::dashboard,mikrotik_mcp_gateway::server::http_gateway
+tangle mikrotik_mcp_gateway::clients::RouterManager,mikrotik_mcp_gateway::logging::McpAuditLogger,mikrotik_mcp_gateway::monitoring::AlertIngestor,mikrotik_mcp_gateway::monitoring::FleetWatcher,mikrotik_mcp_gateway::monitoring::IdsAutoRemediator,mikrotik_mcp_gateway::tools::ids_remediation_tools::evaluate_ids_guardrails,mikrotik_mcp_gateway::tools::ids_remediation_tools::query_address_list_targeted,mikrotik_mcp_gateway::tools::ids_remediation_tools::query_optional_menu,mikrotik_mcp_gateway::tools::ids_remediation_tools::query_strict
+field-leak mikrotik_mcp_gateway::clients::RouterManager::audit_logger
+field-leak mikrotik_mcp_gateway::clients::RouterManager::db
+field-leak mikrotik_mcp_gateway::clients::RouterManager::fleet_watcher
+field-leak mikrotik_mcp_gateway::clients::RouterManager::registry
+field-leak mikrotik_mcp_gateway::clients::RouterManager::snapshot_store
+field-leak mikrotik_mcp_gateway::config::RouterRegistry::config_path
+field-leak mikrotik_mcp_gateway::config::RouterRegistry::persist_path
+wide-directory rs/tools/
+long-file rs/monitoring.rs
+long-file rs/server/dashboard.rs
+long-file rs/tools/architect_tools.rs

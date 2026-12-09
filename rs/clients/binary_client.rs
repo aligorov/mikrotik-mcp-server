@@ -753,6 +753,18 @@ impl RouterOsBinaryClient {
             conn.logged_in.store(false, Ordering::Release);
             conn.alive.store(false, Ordering::Release);
             let _ = conn.send_bytes(encode_sentence(&["/quit".to_string()]));
+            let close_err = MikroTikError::new(
+                "Binary API client closed",
+                MikroTikProtocol::Api,
+            )
+            .with_router(&self.profile.id);
+            let mut mux = conn.mux.lock().unwrap();
+            for (_, tx) in mux.pending_by_tag.drain() {
+                let _ = tx.send(Err(close_err.clone()));
+            }
+            for tx in mux.untagged_queue.drain(..) {
+                let _ = tx.send(Err(close_err.clone()));
+            }
         }
     }
 }

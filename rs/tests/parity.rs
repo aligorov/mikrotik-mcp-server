@@ -1,6 +1,6 @@
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::routing::any;
 use axum::{Json, Router};
@@ -15,7 +15,10 @@ use mikrotik_mcp_gateway::config::{
     TransportPreference,
 };
 use mikrotik_mcp_gateway::logging::{is_power_action_invocation, McpAuditLoggerConfig};
-use mikrotik_mcp_gateway::monitoring::validate_webhook_url;
+use mikrotik_mcp_gateway::monitoring::{
+    normalize_ids_auto_ban_min_severity, validate_webhook_url, IdsAutoBanDefaults,
+    NormalizedNsmAlert,
+};
 use mikrotik_mcp_gateway::server::http_gateway::start_http_gateway;
 use mikrotik_mcp_gateway::server::ip_filter::{extract_client_ip_details, is_ip_allowed};
 use mikrotik_mcp_gateway::server::schema_validator::{prepare_and_validate_tool_args, MANIFEST};
@@ -71,6 +74,7 @@ impl Drop for TempDirGuard {
 struct RecordedRestCall {
     method: String,
     path: String,
+    raw_uri: String,
     raw_body: String,
 }
 
@@ -84,12 +88,15 @@ async fn spawn_mock_routeros_server() -> (u16, Arc<Mutex<Vec<RecordedRestCall>>>
             any(
                 |State(log): State<Arc<Mutex<Vec<RecordedRestCall>>>>,
                  method: Method,
+                 uri: Uri,
                  AxumPath(path): AxumPath<String>,
                  body: Bytes| async move {
                     let raw_body = String::from_utf8_lossy(&body).into_owned();
+                    let raw_uri = uri.path().to_string();
                     log.lock().unwrap().push(RecordedRestCall {
                         method: method.to_string(),
                         path: path.clone(),
+                        raw_uri: raw_uri.clone(),
                         raw_body: raw_body.clone(),
                     });
 
@@ -100,6 +107,18 @@ async fn spawn_mock_routeros_server() -> (u16, Arc<Mutex<Vec<RecordedRestCall>>>
                         let mut out = parsed.as_object().cloned().unwrap_or_default();
                         out.insert(".id".to_string(), Value::String("*99".to_string()));
                         return (StatusCode::CREATED, Json(Value::Object(out))).into_response();
+                    }
+                    if method == Method::PATCH && raw_uri == "/rest/ip/firewall/address-list/*1A" {
+                        let parsed: Value =
+                            serde_json::from_str(&raw_body).unwrap_or_else(|_| Value::Object(Map::new()));
+                        let mut out = parsed.as_object().cloned().unwrap_or_default();
+                        out.insert(".id".to_string(), Value::String("*1A".to_string()));
+                        out.insert("list".to_string(), Value::String("Suricata_Drop".to_string()));
+                        out.insert("address".to_string(), Value::String("198.51.100.88".to_string()));
+                        return (StatusCode::OK, Json(Value::Object(out))).into_response();
+                    }
+                    if method == Method::DELETE && raw_uri == "/rest/ip/firewall/address-list/*1A" {
+                        return (StatusCode::OK, Json(serde_json::json!({}))).into_response();
                     }
 
                     match clean {
@@ -178,6 +197,18 @@ async fn spawn_mock_routeros_server() -> (u16, Arc<Mutex<Vec<RecordedRestCall>>>
                                 "connection-state": "established,related",
                                 "disabled": "false",
                                 "comment": "defconf"
+                            }])),
+                        )
+                            .into_response(),
+                        "ip/firewall/address-list/print" | "ip/firewall/address-list" => (
+                            StatusCode::OK,
+                            Json(serde_json::json!([{
+                                ".id": "*1A",
+                                "list": "Suricata_Drop",
+                                "address": "198.51.100.88",
+                                "timeout": "1h",
+                                "disabled": "false",
+                                "comment": "[MCP-IDS] seed"
                             }])),
                         )
                             .into_response(),
@@ -355,6 +386,14 @@ fn test_rest_key_order_and_path_traversal() {
     assert_eq!(
         build_rest_path("/rest", "/rest/ip/firewall/filter").unwrap(),
         "/rest/ip/firewall/filter"
+    );
+    assert_eq!(
+        build_rest_path("/rest", "ip/firewall/address-list/*3ABC7D").unwrap(),
+        "/rest/ip/firewall/address-list/*3ABC7D"
+    );
+    assert_eq!(
+        build_rest_path("/rest", "ip/firewall/address-list/my rule").unwrap(),
+        "/rest/ip/firewall/address-list/my%20rule"
     );
 }
 
@@ -1275,4 +1314,374 @@ async fn test_first_run_setup_and_settings_panel() {
 
     restarted_gateway.close().await;
     restarted_manager.close_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ids_settings_alias_severity_and_rest_id_patch() {
+    let (mock_port, rest_calls) = spawn_mock_routeros_server().await;
+    let dir = TempDirGuard::new("ids-rest-id");
+
+    let profile = RouterProfile {
+        id: "mock-gw".to_string(),
+        host: "127.0.0.1".to_string(),
+        description: Some("Mock IDS Router".to_string()),
+        tags: vec!["edge".to_string()],
+        transport_preference: TransportPreference::Rest,
+        username: "mcp-write".to_string(),
+        password: "secret-write-password".to_string(),
+        read_username: Some("mcp-read".to_string()),
+        read_password: Some("secret-read-password".to_string()),
+        rest: RestConfig {
+            enabled: true,
+            protocol: "http".to_string(),
+            port: Some(mock_port),
+            base_path: "/rest".to_string(),
+            tls_verify: false,
+            ca_cert_path: None,
+            timeout_ms: 10_000,
+        },
+        api: ApiConfig::default(),
+    };
+
+    let admin_token = "adm_ids_test_token_123";
+    let db = Arc::new(GatewayDatabase::open(&dir.file("gateway.db")).unwrap());
+    let registry = Arc::new(
+        RouterRegistry::new(
+            vec![profile],
+            Some("mock-gw".to_string()),
+            None,
+            Map::new(),
+            Some(dir.file("routers.yaml")),
+            Some(Arc::clone(&db)),
+        )
+        .unwrap(),
+    );
+
+    let runtime = GatewayRuntimeConfig {
+        transport: "http".to_string(),
+        http_host: "127.0.0.1".to_string(),
+        http_port: 0,
+        http_path: "/mcp".to_string(),
+        bearer_tokens: vec![admin_token.to_string()],
+        dashboard_enabled: true,
+        db_path: Some(dir.file("gateway.db")),
+        incidents_db_path: Some(dir.file("incidents.db")),
+        audit_log_path: Some(dir.file("audit.jsonl")),
+        snapshot_dir: Some(dir.file("snapshots")),
+        ..Default::default()
+    };
+
+    let manager = RouterManager::new(
+        Arc::clone(&registry),
+        RouterManagerOptions {
+            db: Some(Arc::clone(&db)),
+            incidents_db_path: runtime.incidents_db_path.clone(),
+            audit: McpAuditLoggerConfig {
+                audit_log_path: runtime.audit_log_path.clone(),
+                ..Default::default()
+            },
+            snapshot_dir: runtime.snapshot_dir.clone(),
+            auto_ban: IdsAutoBanDefaults {
+                enabled: Some(true),
+                router_id: Some("mock-gw".to_string()),
+                timeout: Some("1d".to_string()),
+                crowdsec_only: Some(true),
+                min_severity: Some("high".to_string()),
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Severity normalization ("high" -> "critical", "medium" -> "warning")
+    assert_eq!(normalize_ids_auto_ban_min_severity("high"), "critical");
+    assert_eq!(normalize_ids_auto_ban_min_severity("medium"), "warning");
+    assert_eq!(manager.ids_auto_remediator.resolve_config().min_severity, "critical");
+
+    let mut med_patch = Map::new();
+    med_patch.insert("idsAutoBanMinSeverity".to_string(), Value::String("medium".to_string()));
+    db.update_persisted_settings_json(&med_patch).unwrap();
+    assert_eq!(manager.ids_auto_remediator.resolve_config().min_severity, "warning");
+
+    // 2. GatewayDatabase accepts capital-S "idsAutoBanCrowdSecOnly" even when lowercase-s key is already persisted
+    let mut cs_init = Map::new();
+    cs_init.insert("idsAutoBanCrowdsecOnly".to_string(), Value::Bool(true));
+    db.update_persisted_settings_json(&cs_init).unwrap();
+    assert!(manager.ids_auto_remediator.resolve_config().crowd_sec_only);
+
+    let mut cs_alias = Map::new();
+    cs_alias.insert("idsAutoBanCrowdSecOnly".to_string(), Value::Bool(false));
+    db.update_persisted_settings_json(&cs_alias).unwrap();
+    assert!(!manager.ids_auto_remediator.resolve_config().crowd_sec_only);
+    assert_eq!(
+        db.get_persisted_settings().unwrap().ids_auto_ban_crowdsec_only,
+        Some(false)
+    );
+
+    // 3. IdsAutoRemediator updates existing *1A entry over REST with literal `*` (never %2A or %252A)
+    let alert = NormalizedNsmAlert {
+        source: "suricata".to_string(),
+        router: "mock-gw".to_string(),
+        sensor_id: "sensor-1".to_string(),
+        sid: Some(2009582),
+        scenario: Some("ET SCAN Nmap".to_string()),
+        flow_id: Some("9001".to_string()),
+        src_ip: Some("198.51.100.88".to_string()),
+        dst_ip: Some("192.0.2.1".to_string()),
+        dst_port: Some(443),
+        proto: Some("TCP".to_string()),
+        ja4: None,
+        direction: Some("inbound".to_string()),
+        severity: "warning".to_string(),
+        title: "Suricata warning alert".to_string(),
+        details: "test auto-ban REST PATCH".to_string(),
+        suggested_action: true,
+    };
+    assert!(manager.ids_auto_remediator.enqueue(&alert, "inc-test-patch"));
+
+    let attempts = manager.ids_auto_remediator.flush_pending().await;
+    assert_eq!(attempts.len(), 1, "expected 1 auto-ban attempt: {attempts:?}");
+    assert_eq!(attempts[0].action, "banned", "expected auto-ban to succeed: {attempts:?}");
+    {
+        let calls = rest_calls.lock().unwrap();
+        assert!(
+            calls.iter().any(|c| c.method == "PATCH"),
+            "expected IdsAutoRemediator to send PATCH request"
+        );
+    }
+
+    {
+        let calls = rest_calls.lock().unwrap();
+        let patch_call = calls.iter().find(|c| c.method == "PATCH").unwrap();
+        assert_eq!(
+            patch_call.raw_uri, "/rest/ip/firewall/address-list/*1A",
+            "wire REST URI must keep literal '*' without %2A/%252A: {}",
+            patch_call.raw_uri
+        );
+    }
+
+    // 4. Dashboard HTML/API settings + MCP DELETE unban also keep literal '*'
+    let gw = start_http_gateway(&runtime, Arc::clone(&manager)).await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", gw.local_addr.port());
+    let http = Client::builder().build().unwrap();
+
+    let html = http.get(format!("{base_url}/dashboard")).send().await.unwrap().text().await.unwrap();
+    assert!(html.contains("sIdsAutoBanCrowdsecOnly"));
+    assert!(html.contains("<option value=\"warning\">warning</option>"));
+
+    let post_set = http
+        .post(format!("{base_url}/api/dashboard/settings"))
+        .bearer_auth(admin_token)
+        .json(&serde_json::json!({
+            "idsAutoBanCrowdSecOnly": false,
+            "idsAutoBanMinSeverity": "medium"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_set.status(), StatusCode::OK);
+    let post_json: Value = post_set.json().await.unwrap();
+    assert_eq!(post_json["ok"], Value::Bool(true));
+
+    let get_set = http
+        .get(format!("{base_url}/api/dashboard/settings"))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_set.status(), StatusCode::OK);
+    let set_json: Value = get_set.json().await.unwrap();
+    assert_eq!(set_json["settings"]["idsAutoBanCrowdsecOnly"], Value::Bool(false));
+    assert_eq!(set_json["settings"]["idsAutoBanMinSeverity"], Value::String("warning".to_string()));
+
+    let init_resp = http
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(admin_token)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let sid = init_resp.headers().get("mcp-session-id").unwrap().to_str().unwrap().to_string();
+
+    let policy_call = mcp_rpc(
+        &http,
+        &base_url,
+        admin_token,
+        &sid,
+        2,
+        "tools/call",
+        serde_json::json!({
+            "name": "mikrotik_manage_gateway_policy",
+            "arguments": {
+                "action": "update_settings",
+                "settings": { "idsAutoBanCrowdSecOnly": true }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(policy_call["result"]["isError"], Value::Bool(true), "{policy_call}");
+    assert_eq!(
+        db.get_persisted_settings().unwrap().ids_auto_ban_crowdsec_only,
+        Some(true)
+    );
+
+    let unban_call = mcp_rpc(
+        &http,
+        &base_url,
+        admin_token,
+        &sid,
+        3,
+        "tools/call",
+        serde_json::json!({
+            "name": "mikrotik_ids_remediate",
+            "arguments": {
+                "router": "mock-gw",
+                "action": "unban",
+                "target_ip": "198.51.100.88",
+                "protocol": "rest",
+                "reason": "test cleanup"
+            }
+        }),
+    )
+    .await;
+    assert_ne!(unban_call["result"]["isError"], Value::Bool(true), "{unban_call}");
+    {
+        let calls = rest_calls.lock().unwrap();
+        let del_call = calls.iter().find(|c| c.method == "DELETE").expect("DELETE must run");
+        assert_eq!(
+            del_call.raw_uri, "/rest/ip/firewall/address-list/*1A",
+            "DELETE wire URI must keep literal '*': {}",
+            del_call.raw_uri
+        );
+    }
+
+    // 5. MCP update_settings reloads live GatewayHttpState security immediately
+    let ro_enable = mcp_rpc(
+        &http,
+        &base_url,
+        admin_token,
+        &sid,
+        4,
+        "tools/call",
+        serde_json::json!({
+            "name": "mikrotik_manage_gateway_policy",
+            "arguments": {
+                "action": "update_settings",
+                "settings": { "readOnlyMode": true }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(ro_enable["result"]["isError"], Value::Bool(true), "{ro_enable}");
+    let blocked_sweep = http
+        .post(format!("{base_url}/api/dashboard/incidents/sweep"))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked_sweep.status(),
+        StatusCode::FORBIDDEN,
+        "Live HTTP gateway must enforce readOnlyMode immediately after MCP update_settings"
+    );
+
+    gw.close().await;
+    manager.close_all().await;
+}
+
+#[tokio::test]
+async fn test_binary_client_close_drains_inflight_commands() {
+    use mikrotik_mcp_gateway::clients::binary_client::{ApiCommandOptions, RouterOsBinaryClient};
+    use mikrotik_mcp_gateway::clients::binary_protocol::{encode_sentence, SentenceStreamParser};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (cmd_seen_tx, cmd_seen_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut parser = SentenceStreamParser::new();
+        let mut buf = [0u8; 4096];
+        let mut notified = false;
+        let mut cmd_seen_tx = Some(cmd_seen_tx);
+        loop {
+            let n = match socket.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let sentences = parser.push(&buf[..n]).unwrap();
+            for s in sentences {
+                if s.words.first().map(String::as_str) == Some("/login") {
+                    let _ = socket.write_all(&encode_sentence(&["!done".to_string()])).await;
+                } else if s.words.first().map(String::as_str) == Some("/system/resource/print")
+                    && !notified
+                {
+                    notified = true;
+                    if let Some(tx) = cmd_seen_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    // Intentionally hold open without replying to simulate a half-open/stalled peer
+                }
+            }
+        }
+    });
+
+    let profile = RouterProfile {
+        id: "bin-close-test".to_string(),
+        host: "127.0.0.1".to_string(),
+        description: None,
+        tags: Vec::new(),
+        transport_preference: TransportPreference::Api,
+        username: "admin".to_string(),
+        password: String::new(),
+        read_username: None,
+        read_password: None,
+        rest: RestConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        api: ApiConfig {
+            enabled: true,
+            tls: false,
+            port: Some(port),
+            tls_verify: false,
+            ca_cert_path: None,
+            timeout_ms: 10_000,
+        },
+    };
+
+    let client = Arc::new(RouterOsBinaryClient::new(profile));
+    let client_exec = Arc::clone(&client);
+    let exec_handle = tokio::spawn(async move {
+        client_exec
+            .execute(ApiCommandOptions {
+                command: "/system/resource/print".to_string(),
+                timeout_ms: Some(10_000),
+                ..Default::default()
+            })
+            .await
+    });
+
+    cmd_seen_rx.await.unwrap();
+    client.close().await;
+
+    let res = tokio::time::timeout(std::time::Duration::from_secs(2), exec_handle)
+        .await
+        .expect("execute() must return immediately after close() instead of waiting for 10s timeout")
+        .unwrap();
+    let err = res.expect_err("execute() must fail when client is closed");
+    assert!(
+        err.to_string().contains("closed"),
+        "unexpected error message: {err}"
+    );
+
+    server_task.abort();
 }

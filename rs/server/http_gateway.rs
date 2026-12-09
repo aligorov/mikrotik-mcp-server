@@ -805,14 +805,17 @@ async fn post_mcp(
             )
                 .into_response();
         };
-        let eff_mode = if global_ro {
+        let eff_mode = if global_ro
+            || (!auth.scopes.iter().any(|s| s == "mikrotik:admin")
+                && auth.scopes.iter().any(|s| s == "mikrotik:read"))
+        {
             "readonly".to_string()
         } else {
             sess_mode
         };
-        let eff_deny = state
-            .manager
-            .get_effective_deny_power_actions(global_dp || sess_deny_power);
+        let eff_deny = state.manager.get_effective_deny_power_actions(
+            global_dp || sess_deny_power || auth.deny_power_actions,
+        );
 
         return dispatch_mcp_response(
             Arc::clone(&state.manager),
@@ -1199,6 +1202,17 @@ pub async fn start_http_gateway(
         sessions: Mutex::new(HashMap::new()),
         active_stateless: AtomicUsize::new(0),
     });
+
+    {
+        let weak_state = Arc::downgrade(&state);
+        state.manager.set_security_reload_hook(Arc::new(move || {
+            if let Some(st) = weak_state.upgrade() {
+                st.reload_security_from_db()
+            } else {
+                Ok(())
+            }
+        }));
+    }
 
     let mut app = Router::new()
         .route("/healthz", get(get_healthz))

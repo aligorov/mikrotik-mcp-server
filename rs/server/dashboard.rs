@@ -2261,7 +2261,11 @@ async fn get_settings(
                 "idsAutoBanRouter": settings.ids_auto_ban_router,
                 "idsAutoBanTimeout": settings.ids_auto_ban_timeout.unwrap_or_else(|| "1d".to_string()),
                 "idsAutoBanCrowdsecOnly": settings.ids_auto_ban_crowdsec_only.unwrap_or(true),
-                "idsAutoBanMinSeverity": settings.ids_auto_ban_min_severity.unwrap_or_else(|| "critical".to_string()),
+                "idsAutoBanMinSeverity": settings
+                    .ids_auto_ban_min_severity
+                    .as_deref()
+                    .map(crate::monitoring::normalize_ids_auto_ban_min_severity)
+                    .unwrap_or("critical"),
             },
             "detectedGatewayIp": detect_linux_gateway_ip(),
             "caFilePresent": ca_present,
@@ -2349,6 +2353,11 @@ async fn post_settings(
             patch.insert(bool_key.to_string(), Value::Bool(v));
         }
     }
+    if let Some(v) = obj.get("idsAutoBanCrowdSecOnly").and_then(Value::as_bool) {
+        patch
+            .entry("idsAutoBanCrowdsecOnly".to_string())
+            .or_insert_with(|| Value::Bool(v));
+    }
     if let Some(v) = obj.get("watchIntervalSec").and_then(Value::as_u64) {
         patch.insert("watchIntervalSec".to_string(), Value::Number(v.max(15).into()));
     }
@@ -2357,7 +2366,12 @@ async fn post_settings(
             if v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()) {
                 patch.insert(str_key.to_string(), Value::Null);
             } else if let Some(s) = v.as_str() {
-                patch.insert(str_key.to_string(), Value::String(s.trim().to_string()));
+                let normalized = if str_key == "idsAutoBanMinSeverity" {
+                    crate::monitoring::normalize_ids_auto_ban_min_severity(s).to_string()
+                } else {
+                    s.trim().to_string()
+                };
+                patch.insert(str_key.to_string(), Value::String(normalized));
             }
         }
     }

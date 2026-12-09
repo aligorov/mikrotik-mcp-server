@@ -118,3 +118,12 @@ Client config:
   }
 }
 ```
+
+## 7. Option F — RouterOS `/app` or Docker First-Run Setup (`/dashboard`)
+
+For a fresh RouterOS `/app` or Docker Compose installation (v3.0.1+):
+
+1. Open `/dashboard` in your browser.
+2. Read the one-time setup code from `setup-code.txt` in the gateway data volume (in **WinBox → Files** under the app's `mcp-data` folder, or `docker compose cp mikrotik-mcp-gateway:/app/data/setup-code.txt ./setup-code.txt`).
+3. Enter the router management IP (`auto` uses the detected default gateway IP) and RouterOS API credentials, click **Test connection**, then **Save setup**, and copy the generated Admin Bearer token.
+4. Use **Settings & Routers** in the dashboard to manage router profiles, Bearer token roles (`admin`, `readonly`, `ingest`), IP allowlists, and custom CA certificates.

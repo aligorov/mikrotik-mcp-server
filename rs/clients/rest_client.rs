@@ -51,7 +51,7 @@ pub fn build_rest_path(base_path: &str, raw_path: &str) -> Result<String, MikroT
                 MikroTikProtocol::Rest,
             ));
         }
-        encoded_segments.push(urlencoding::encode(seg).into_owned());
+        encoded_segments.push(encode_rest_segment(seg));
     }
 
     if encoded_segments.is_empty() {
@@ -59,6 +59,15 @@ pub fn build_rest_path(base_path: &str, raw_path: &str) -> Result<String, MikroT
     } else {
         Ok(format!("{clean_base}/{}", encoded_segments.join("/")))
     }
+}
+
+/// Percent-encodes a single RouterOS REST path segment while keeping literal `*`
+/// unencoded so RouterOS `.id` values like `*3ABC7D` remain valid resource IDs.
+fn encode_rest_segment(seg: &str) -> String {
+    seg.split('*')
+        .map(|part| urlencoding::encode(part).into_owned())
+        .collect::<Vec<_>>()
+        .join("*")
 }
 
 /// RouterOS REST PUT/PATCH parses keys sequentially, so discriminator attributes

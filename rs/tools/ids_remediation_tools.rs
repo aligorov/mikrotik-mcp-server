@@ -320,7 +320,7 @@ async fn crud_set_by_id(
             .await
     } else {
         let mut p = params;
-        p.insert(".id".to_string(), Value::String(id.to_string()));
+        p.insert("numbers".to_string(), Value::String(id.to_string()));
         Ok(manager
             .run_command(RunCommandOptions {
                 router_id: Some(router_id.to_string()),
@@ -346,7 +346,7 @@ async fn crud_remove_by_id(
         client.delete(&build_url_path_with_id(menu_path, id)?).await
     } else {
         let mut p = Map::new();
-        p.insert(".id".to_string(), Value::String(id.to_string()));
+        p.insert("numbers".to_string(), Value::String(id.to_string()));
         Ok(manager
             .run_command(RunCommandOptions {
                 router_id: Some(router_id.to_string()),

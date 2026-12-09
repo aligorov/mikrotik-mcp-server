@@ -1,6 +1,6 @@
 [package]
 name = "mikrotik-mcp-gateway"
-version = "3.0.1"
+version = "3.0.2"
 edition = "2021"
 description = "Ultra-lightweight Multi-Router MCP Gateway for MikroTik RouterOS 7.24+ (Rust v3.0 Edition)"
 license = "MIT"

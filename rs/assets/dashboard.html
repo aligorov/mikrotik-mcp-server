@@ -454,12 +454,13 @@
         <label><input type="checkbox" id="sRouterMarkers" /> Emit [MCP] Log Markers</label>
         <label><input type="checkbox" id="sWatchEnabled" /> Fleet Watcher Enabled</label>
         <label><input type="checkbox" id="sIdsAutoBan" /> IDS Auto-Ban Enabled</label>
+        <label><input type="checkbox" id="sIdsAutoBanCrowdsecOnly" /> IDS Auto-Ban CrowdSec Only</label>
       </div>
       <div class="form-grid" style="margin-bottom:10px">
         <div class="field"><label>Watch Interval (sec &gt;=15)</label><input id="sWatchInterval" type="text" value="60" /></div>
         <div class="field"><label>IDS Auto-Ban Target Router ID</label><input id="sAutoBanRouter" type="text" placeholder="optional router id" /></div>
         <div class="field"><label>IDS Ban Timeout</label><input id="sAutoBanTimeout" type="text" value="1d" /></div>
-        <div class="field"><label>IDS Min Severity</label><select id="sAutoBanSev"><option value="critical">critical</option><option value="high">high</option><option value="medium">medium</option></select></div>
+        <div class="field"><label>IDS Min Severity</label><select id="sAutoBanSev"><option value="critical">critical</option><option value="warning">warning</option></select></div>
       </div>
       <div style="margin-bottom:14px">
         <button id="saveSettingsBtn" class="ok">Save gateway settings</button>
@@ -1031,10 +1032,12 @@
     $("sRouterMarkers").checked = !!st.routerLogMarkers;
     $("sWatchEnabled").checked = !!st.watchEnabled;
     $("sIdsAutoBan").checked = !!st.idsAutoBanEnabled;
+    $("sIdsAutoBanCrowdsecOnly").checked = st.idsAutoBanCrowdsecOnly !== false;
     $("sWatchInterval").value = st.watchIntervalSec || 60;
     $("sAutoBanRouter").value = st.idsAutoBanRouter || "";
     $("sAutoBanTimeout").value = st.idsAutoBanTimeout || "1d";
-    $("sAutoBanSev").value = st.idsAutoBanMinSeverity || "critical";
+    const rawSev = String(st.idsAutoBanMinSeverity || "critical").trim().toLowerCase();
+    $("sAutoBanSev").value = (rawSev === "warning" || rawSev === "medium") ? "warning" : "critical";
     $("caStatusBadge").textContent = sData.caFilePresent ? "CA certificate stored" : "No custom CA certificate";
   }
 
@@ -1405,6 +1408,7 @@
         watchEnabled: $("sWatchEnabled").checked,
         watchIntervalSec: parseInt($("sWatchInterval").value, 10) || 60,
         idsAutoBanEnabled: $("sIdsAutoBan").checked,
+        idsAutoBanCrowdsecOnly: $("sIdsAutoBanCrowdsecOnly").checked,
         idsAutoBanRouter: $("sAutoBanRouter").value.trim() || null,
         idsAutoBanTimeout: $("sAutoBanTimeout").value.trim() || "1d",
         idsAutoBanMinSeverity: $("sAutoBanSev").value

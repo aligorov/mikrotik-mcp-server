@@ -134,6 +134,7 @@ async fn probe_candidate(
     seed: &RouterProfile,
     username: &str,
     password: &str,
+    root_ca_pem: Option<&str>,
 ) -> ProbeOutcome {
     let started = Instant::now();
     let mut rest = seed.rest.clone();
@@ -156,7 +157,7 @@ async fn probe_candidate(
     };
 
     if temp_profile.rest.enabled {
-        match RouterOsRestClient::new(temp_profile.clone()) {
+        match RouterOsRestClient::with_root_ca(temp_profile.clone(), root_ca_pem) {
             Ok(client) => {
                 let (id_res, res_res) = tokio::join!(
                     client.get("system/identity", None, None),
@@ -221,7 +222,10 @@ async fn probe_candidate(
     }
 
     if temp_profile.api.enabled {
-        let bin = RouterOsBinaryClient::new(temp_profile);
+        let bin = RouterOsBinaryClient::with_root_ca(
+            temp_profile,
+            root_ca_pem.map(str::to_string),
+        );
         let (id_res, res_res) = tokio::join!(
             bin.execute(ApiCommandOptions {
                 command: "/system/identity/print".to_string(),
@@ -615,6 +619,7 @@ pub async fn call(name: &str, args: &RosMap, ctx: &ToolExecContext) -> Option<Ca
                     )
                     .await;
 
+                let default_root_ca = ctx.manager.default_root_ca();
                 let probe_futures = probe_indices.iter().map(|&idx| {
                     let c = &candidate_list[idx];
                     let seed_profile = c
@@ -631,7 +636,20 @@ pub async fn call(name: &str, args: &RosMap, ctx: &ToolExecContext) -> Option<Ca
                         .unwrap_or(&seed_profile.password)
                         .to_string();
                     let ip = c.ip.clone();
-                    async move { (idx, probe_candidate(&ip, &seed_profile, &cand_user, &cand_pass).await) }
+                    let root_ca = default_root_ca.clone();
+                    async move {
+                        (
+                            idx,
+                            probe_candidate(
+                                &ip,
+                                &seed_profile,
+                                &cand_user,
+                                &cand_pass,
+                                root_ca.as_deref(),
+                            )
+                            .await,
+                        )
+                    }
                 });
 
                 for (idx, outcome) in join_all(probe_futures).await {

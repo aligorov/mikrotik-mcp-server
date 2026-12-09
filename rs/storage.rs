@@ -87,6 +87,7 @@ pub struct PersistedGatewaySettings {
     pub ids_auto_ban_router: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ids_auto_ban_timeout: Option<String>,
+    #[serde(alias = "idsAutoBanCrowdSecOnly")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ids_auto_ban_crowdsec_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -619,10 +620,17 @@ impl GatewayDatabase {
         let mut val = serde_json::to_value(&current).map_err(|e| AppError::msg(e.to_string()))?;
         if let Some(obj) = val.as_object_mut() {
             for (k, v) in patch {
+                let canonical_key = match k.as_str() {
+                    "idsAutoBanCrowdSecOnly" => "idsAutoBanCrowdsecOnly",
+                    other => other,
+                };
+                if canonical_key == "idsAutoBanCrowdsecOnly" {
+                    obj.remove("idsAutoBanCrowdSecOnly");
+                }
                 if v.is_null() {
-                    obj.remove(k);
+                    obj.remove(canonical_key);
                 } else {
-                    obj.insert(k.clone(), v.clone());
+                    obj.insert(canonical_key.to_string(), v.clone());
                 }
             }
         }

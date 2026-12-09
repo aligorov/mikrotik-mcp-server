@@ -1343,12 +1343,9 @@ impl McpAuditLogger {
                     if proto == "rest" {
                         let (_, client) =
                             manager.get_rest_client(Some(router_id), RouterAccountRole::Write)?;
-                        client
-                            .patch(
-                                &format!("system/logging/{}", urlencoding::encode(id)),
-                                patch,
-                            )
-                            .await?;
+                        let patch_path =
+                            crate::tools::helpers::build_url_path_with_id("system/logging", id)?;
+                        client.patch(&patch_path, patch).await?;
                     } else {
                         patch.insert("numbers".to_string(), Value::String(id.to_string()));
                         manager

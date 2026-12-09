@@ -2,6 +2,17 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [3.0.2] - 2026-12-09
+
+### Fixed
+- **Literal `*` in RouterOS REST `.id` Segments (`rs/clients/rest_client.rs`, `rs/logging.rs`, `rs/monitoring.rs`)**: Preserve literal `*` when encoding REST path segments so RouterOS `.id` values (e.g. `*1A`) are not double-encoded into `%2A` during `PATCH`/`DELETE`.
+- **IDS Auto-Ban Settings Normalization & NAT Conntrack Resilience (`rs/monitoring.rs`, `rs/storage.rs`, `rs/server/dashboard.rs`)**: Normalize `idsAutoBanMinSeverity` legacy aliases (`high`/`medium` -> `critical`/`warning`), canonicalize `idsAutoBanCrowdSecOnly` / `idsAutoBanCrowdsecOnly`, match NAT `reply-src-address`/`reply-dst-address` in `IdsAutoRemediator`, chunk conntrack removals in batches of 50, and treat conntrack cleanup as best-effort after address-list upsert.
+- **RouterOS Binary API `numbers` Parameter in IDS Remediation (`rs/tools/ids_remediation_tools.rs`, `rs/monitoring.rs`)**: Send `numbers` instead of `.id` on Binary API `.../set` and `.../remove` commands.
+- **Immediate Drain on `RouterOsBinaryClient::close()` (`rs/clients/binary_client.rs`)**: Drain `pending_by_tag` and `untagged_queue` on close so in-flight commands fail immediately instead of hanging until timeout.
+- **Live HTTP Security Reload & Active Session Policy Tightening (`rs/clients/mod.rs`, `rs/server/http_gateway.rs`, `rs/tools/gateway_tools.rs`)**: Trigger `GatewayHttpState::reload_security_from_db()` immediately after `mikrotik_manage_gateway_policy(action="update_settings")` and apply tightened `denyPowerActions` / `readonly` policy to active HTTP sessions.
+- **SQLite Root CA Propagation in Discovery Probing (`rs/tools/discovery_tools.rs`)**: Pass `manager.default_root_ca()` into `RouterOsRestClient::with_root_ca` and `RouterOsBinaryClient::with_root_ca` during `mikrotik_discover_routers(probe=true)`.
+- **Deterministic Parity Tests & Agent Guardrails (`rs/tests/parity.rs`, `AGENTS.md`, `.deslop-please.allow`)**: Replace `tokio::time::sleep` polling loop with `ids_auto_remediator.flush_pending().await`, add regression tests for live security reload and Binary API `close()` draining, and add `deslop-please` baseline gate.
+
 ## [3.0.1] - 2026-12-06
 
 ### Added

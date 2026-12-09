@@ -128,6 +128,8 @@ pub struct RouterManagerOptions {
     pub auto_ban: IdsAutoBanDefaults,
 }
 
+pub type SecurityReloadHook = Arc<dyn Fn() -> AppResult<()> + Send + Sync>;
+
 pub struct RouterManager {
     pub registry: Arc<RouterRegistry>,
     pub audit_logger: Arc<McpAuditLogger>,
@@ -140,6 +142,7 @@ pub struct RouterManager {
     rest_clients: Mutex<HashMap<String, Arc<RouterOsRestClient>>>,
     binary_clients: Mutex<HashMap<String, Arc<RouterOsBinaryClient>>>,
     mutation_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    security_reload_hook: Mutex<Option<SecurityReloadHook>>,
 }
 
 impl RouterManager {
@@ -190,6 +193,7 @@ impl RouterManager {
             rest_clients: Mutex::new(HashMap::new()),
             binary_clients: Mutex::new(HashMap::new()),
             mutation_locks: Mutex::new(HashMap::new()),
+            security_reload_hook: Mutex::new(None),
         });
 
         fleet_watcher.bind_manager(&mgr);
@@ -197,6 +201,18 @@ impl RouterManager {
         alert_ingestor.start_background_flush();
 
         Ok(mgr)
+    }
+
+    pub fn set_security_reload_hook(&self, hook: SecurityReloadHook) {
+        *self.security_reload_hook.lock().unwrap() = Some(hook);
+    }
+
+    pub fn reload_http_security(&self) -> AppResult<()> {
+        let hook = self.security_reload_hook.lock().unwrap().clone();
+        if let Some(f) = hook {
+            f()?;
+        }
+        Ok(())
     }
 
     /// Serialize mutating operations targeting the same router (FIFO via Tokio's fair Mutex)

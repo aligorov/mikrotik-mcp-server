@@ -1991,6 +1991,16 @@ pub fn normalize_list_address_host(addr: Option<&str>) -> Option<String> {
     parse_ip(host).map(|_| host.to_string())
 }
 
+/// Normalizes configured IDS auto-ban severity strings (including legacy UI aliases
+/// `"high"` and `"medium"`) to `"critical"` or `"warning"`.
+pub fn normalize_ids_auto_ban_min_severity(value: &str) -> &'static str {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "warning" | "medium" => "warning",
+        "critical" | "high" => "critical",
+        _ => "critical",
+    }
+}
+
 pub struct IdsAutoRemediator {
     manager_ref: Mutex<Weak<RouterManager>>,
     defaults: IdsAutoBanDefaults,
@@ -2046,10 +2056,11 @@ impl IdsAutoRemediator {
             .unwrap_or(true);
         let min_severity = db_settings
             .as_ref()
-            .and_then(|s| s.ids_auto_ban_min_severity.clone())
-            .or_else(|| self.defaults.min_severity.clone())
-            .filter(|s| s == "critical" || s == "warning")
-            .unwrap_or_else(|| "critical".to_string());
+            .and_then(|s| s.ids_auto_ban_min_severity.as_deref())
+            .or(self.defaults.min_severity.as_deref())
+            .map(normalize_ids_auto_ban_min_severity)
+            .unwrap_or("critical")
+            .to_string();
 
         EffectiveIdsAutoBanConfig {
             enabled,
@@ -2284,14 +2295,11 @@ impl IdsAutoRemediator {
                     if proto_str == "rest" {
                         let (_, client) =
                             manager.get_rest_client(Some(&router_id), RouterAccountRole::Write)?;
-                        client
-                            .patch(
-                                &format!("{addr_menu}/{}", urlencoding::encode(&id_str)),
-                                patch,
-                            )
-                            .await?;
+                        let patch_path =
+                            crate::tools::helpers::build_url_path_with_id(&addr_menu, &id_str)?;
+                        client.patch(&patch_path, patch).await?;
                     } else {
-                        patch.insert(".id".to_string(), Value::String(id_str));
+                        patch.insert("numbers".to_string(), Value::String(id_str));
                         manager
                             .run_command(RunCommandOptions {
                                 router_id: Some(router_id.clone()),
@@ -2329,66 +2337,74 @@ impl IdsAutoRemediator {
                     }
                 }
 
-                // 2. Kill active/FastTrack conntrack flows strictly SECOND
+                // 2. Kill active/FastTrack conntrack flows strictly SECOND (best-effort after address-list upsert)
                 let mut connections_killed = 0_usize;
-                let active_conns = manager
+                if let Ok(active_conns) = manager
                     .query_menu(QueryMenuOptions {
                         router_id: Some(router_id.clone()),
                         menu_path: conn_menu.clone(),
-                        proplist: Some(".id,src-address,dst-address".to_string()),
+                        proplist: Some(
+                            ".id,src-address,dst-address,reply-src-address,reply-dst-address"
+                                .to_string(),
+                        ),
                         protocol: proto,
                         ..Default::default()
                     })
-                    .await?;
-
-                let matched_ids: Vec<String> = active_conns
-                    .items
-                    .iter()
-                    .filter_map(|conn| {
-                        let cid = conn.opt_str(".id")?;
-                        let sh = extract_endpoint_host_ip(conn.opt_str("src-address"));
-                        let dh = extract_endpoint_host_ip(conn.opt_str("dst-address"));
-                        if sh.as_deref() == Some(eval_res.target_ip.as_str())
-                            || dh.as_deref() == Some(eval_res.target_ip.as_str())
-                        {
-                            Some(cid.to_string())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-
-                if !matched_ids.is_empty() {
-                    let mut batch_p = Map::new();
-                    batch_p.insert("numbers".to_string(), Value::String(matched_ids.join(",")));
-                    if manager
-                        .run_command(RunCommandOptions {
-                            router_id: Some(router_id.clone()),
-                            command_path: format!("{conn_menu}/remove"),
-                            params: Some(batch_p),
-                            protocol: proto,
-                            ..Default::default()
-                        })
-                        .await
-                        .is_ok()
-                    {
-                        connections_killed = matched_ids.len();
-                    } else {
-                        for cid in matched_ids {
-                            let mut single_p = Map::new();
-                            single_p.insert("numbers".to_string(), Value::String(cid));
-                            if manager
-                                .run_command(RunCommandOptions {
-                                    router_id: Some(router_id.clone()),
-                                    command_path: format!("{conn_menu}/remove"),
-                                    params: Some(single_p),
-                                    protocol: proto,
-                                    ..Default::default()
-                                })
-                                .await
-                                .is_ok()
+                    .await
+                {
+                    let matched_ids: Vec<String> = active_conns
+                        .items
+                        .iter()
+                        .filter_map(|conn| {
+                            let cid = conn.opt_str(".id")?;
+                            let sh = extract_endpoint_host_ip(conn.opt_str("src-address"));
+                            let dh = extract_endpoint_host_ip(conn.opt_str("dst-address"));
+                            let rsh = extract_endpoint_host_ip(conn.opt_str("reply-src-address"));
+                            let rdh = extract_endpoint_host_ip(conn.opt_str("reply-dst-address"));
+                            if sh.as_deref() == Some(eval_res.target_ip.as_str())
+                                || dh.as_deref() == Some(eval_res.target_ip.as_str())
+                                || rsh.as_deref() == Some(eval_res.target_ip.as_str())
+                                || rdh.as_deref() == Some(eval_res.target_ip.as_str())
                             {
-                                connections_killed += 1;
+                                Some(cid.to_string())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+
+                    for chunk in matched_ids.chunks(50) {
+                        let mut batch_p = Map::new();
+                        batch_p.insert("numbers".to_string(), Value::String(chunk.join(",")));
+                        if manager
+                            .run_command(RunCommandOptions {
+                                router_id: Some(router_id.clone()),
+                                command_path: format!("{conn_menu}/remove"),
+                                params: Some(batch_p),
+                                protocol: proto,
+                                ..Default::default()
+                            })
+                            .await
+                            .is_ok()
+                        {
+                            connections_killed += chunk.len();
+                        } else {
+                            for cid in chunk {
+                                let mut single_p = Map::new();
+                                single_p.insert("numbers".to_string(), Value::String(cid.clone()));
+                                if manager
+                                    .run_command(RunCommandOptions {
+                                        router_id: Some(router_id.clone()),
+                                        command_path: format!("{conn_menu}/remove"),
+                                        params: Some(single_p),
+                                        protocol: proto,
+                                        ..Default::default()
+                                    })
+                                    .await
+                                    .is_ok()
+                                {
+                                    connections_killed += 1;
+                                }
                             }
                         }
                     }

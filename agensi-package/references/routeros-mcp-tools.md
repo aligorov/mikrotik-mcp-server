@@ -1,6 +1,6 @@
 # MikroTik MCP Tools Reference
 
-The `mikrotik-mcp-gateway` (v2.1.1) exposes 55 tools across network management, security, PKI/ACME, AAA/RADIUS, L2 VLAN diagnostics, packet capture, telemetry export, Dual-Stack IPv6, fleet orchestration, changelog analysis, SQLite policy management, and diagnostics:
+The `mikrotik-mcp-gateway` (v3.0.1) exposes 56 tools across network management, security, IDS remediation, PKI/ACME, AAA/RADIUS, L2 VLAN diagnostics, packet capture, telemetry export, Dual-Stack IPv6, fleet orchestration, changelog analysis, SQLite policy management, and diagnostics:
 
 ## Security, PKI, AAA & Hardening
 - `mikrotik_security_audit`: Automated security audit scoring (0–100) across 10+ critical vectors with copy-paste remediation commands.
@@ -9,6 +9,7 @@ The `mikrotik-mcp-gateway` (v2.1.1) exposes 55 tools across network management, 
 - `mikrotik_safe_mode`: RouterOS 7.18+ native Safe Mode controller (`status`, `take`, `release`, `unroll`).
 - `mikrotik_manage_services_and_users`: Enable/disable services, manage admin users and groups.
 - `mikrotik_manage_firewall`: Full CRUD on filter, NAT, mangle, raw, address-lists, connection tracking.
+- `mikrotik_ids_remediate`: Guarded Safe-Mode Suricata 8 / CrowdSec IDS remediation (`provision_rules`, `ban_external`, `block_ioc`, `quarantine_internal`, `unban`) with fail-closed Topology Guardrails (`My_IP`, `BF_Allowlist`, router IPs, WireGuard/BGP/OSPF peers, DNS/DoH, stateless UDP anti-spoof, L3HW check) and RAM-only TTL'd address-lists.
 
 ## Fleet Orchestration, Firmware Changelog & Configuration Time-Machine
 - `mikrotik_config_snapshots`: Local `.rsc` snapshots time-machine with partial-export detection (`truncated`, `#error exporting`), banner-stripped unified diffing, and instant rollback.

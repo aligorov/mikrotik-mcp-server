@@ -793,6 +793,7 @@ async fn manage_gateway_policy(
             AppError::msg("'settings' object is required for action='update_settings'.")
         })?;
         let updated = db.update_persisted_settings_json(settings_patch)?;
+        ctx.manager.reload_http_security()?;
         return Ok(build_single_result(
             "Updated SQLite Gateway Settings",
             "gateway",
