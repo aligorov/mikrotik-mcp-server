@@ -240,7 +240,11 @@ pub async fn read_resource(manager: &RouterManager, uri: &str) -> AppResult<Valu
                         .map(|c| c.into_owned())
                         .unwrap_or_else(|_| raw_id.to_string());
                     manager.registry.resolve(Some(&router_id))?;
-                    let snapshots = manager.snapshot_store.list_snapshots(Some(&router_id))?;
+                    let ss = std::sync::Arc::clone(&manager.snapshot_store);
+                    let rid = router_id.clone();
+                    let snapshots = tokio::task::spawn_blocking(move || ss.list_snapshots(Some(&rid)))
+                        .await
+                        .map_err(|e| AppError::msg(e.to_string()))??;
                     let text = serde_json::to_string_pretty(&serde_json::json!({
                         "router": router_id,
                         "count": snapshots.len(),

@@ -84,6 +84,13 @@ struct EnrichedCert {
     used_by: Vec<String>,
 }
 
+#[derive(Default)]
+pub struct CertAnalysisOptions {
+    pub days_threshold: Option<f64>,
+    pub include_ca_store: bool,
+    pub max_certificates: Option<usize>,
+}
+
 pub fn analyze_router_certificates(
     certificates: &[RosMap],
     services: &[RosMap],
@@ -91,10 +98,13 @@ pub fn analyze_router_certificates(
     sstp: Option<&RosMap>,
     ovpn: Option<&RosMap>,
     ipsec_identities: &[RosMap],
-    days_threshold: Option<f64>,
-    include_ca_store: bool,
-    max_certificates: Option<usize>,
+    opts: CertAnalysisOptions,
 ) -> Value {
+    let CertAnalysisOptions {
+        days_threshold,
+        include_ca_store,
+        max_certificates,
+    } = opts;
     let threshold = days_threshold.unwrap_or(30.0);
     let now_ms = Utc::now().timestamp_millis();
 
@@ -454,9 +464,11 @@ async fn handle_certificates(args: &RosMap, ctx: &ToolExecContext) -> AppResult<
             sstp_rows.first(),
             ovpn_rows.first(),
             &ipsec_ids,
-            days_threshold,
-            include_ca_store,
-            None,
+            CertAnalysisOptions {
+                days_threshold,
+                include_ca_store,
+                max_certificates: None,
+            },
         );
 
         return Ok(build_single_result(

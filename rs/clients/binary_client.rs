@@ -6,11 +6,10 @@ use crate::config::RouterProfile;
 use crate::errors::{describe_trap_category, AppResult, MikroTikError, MikroTikProtocol};
 use md5::{Digest as Md5Digest, Md5};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs::File;
-use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -91,7 +90,7 @@ fn build_tls_connector(
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let trimmed_root_ca = root_ca_pem.map(str::trim).filter(|s| !s.is_empty());
         if trimmed_root_ca.is_some() || profile.api.ca_cert_path.is_some() {
-            let mut reader: Box<dyn std::io::BufRead> = if let Some(ca_path) = &profile.api.ca_cert_path {
+            let pem_bytes: Vec<u8> = if let Some(ca_path) = &profile.api.ca_cert_path {
                 let meta = std::fs::symlink_metadata(ca_path).map_err(|_| {
                     MikroTikError::new(
                         "Unable to read configured Binary API CA certificate.",
@@ -104,22 +103,20 @@ fn build_tls_connector(
                         "Configured Binary API CA certificate path must be a regular file <= 1 MiB.",
                         MikroTikProtocol::Api,
                     )
-                    .with_router(&profile.id)
-                    .into());
+                    .with_router(&profile.id));
                 }
-                let file = File::open(ca_path).map_err(|_| {
+                std::fs::read(ca_path).map_err(|_| {
                     MikroTikError::new(
                         "Unable to read configured Binary API CA certificate.",
                         MikroTikProtocol::Api,
                     )
                     .with_router(&profile.id)
                     .with_hint("Check api.caCertPath points to a readable CA certificate file.")
-                })?;
-                Box::new(BufReader::new(file))
+                })?
             } else {
-                Box::new(trimmed_root_ca.unwrap_or_default().as_bytes())
+                trimmed_root_ca.unwrap_or_default().as_bytes().to_vec()
             };
-            let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem_bytes)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| {
                     MikroTikError::new(

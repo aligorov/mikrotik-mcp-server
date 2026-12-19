@@ -2,6 +2,18 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [3.0.4] - 2026-12-19
+
+### Changed
+- **YAML Parser Migration (`serde-saphyr`)**: Replaced deprecated `serde_yaml` / `unsafe-libyaml` (`RUSTSEC-2024-0449`) with pure-Rust `serde-saphyr` v3.1.0; malformed or duplicate-key YAML config files are now rejected strictly.
+- **Dependency Upgrades & Hygiene**: Upgraded `rusqlite` to `0.44.0` (`libsqlite3-sys` `v0.41.0`, SQLite >= 3.54, mitigating `RUSTSEC-2026-0459` / `CVE-2026-119375`), replaced `rustls-pemfile` (`RUSTSEC-2025-0134`) with `rustls-pki-types` (`PemObject`), added a bounded regex cache (256 entries) in `schema_validator.rs`, and cleared all remaining `clippy` warnings.
+- **OpenSpec Spec-Driven Workflow**: Added `openspec/` configuration, synced 4 capability specifications (`gateway-security-controls`, `async-storage-resilience`, `ids-defense-hardening`, `dependency-supply-chain`), and archived `2026-12-19-harden-audit-followups`.
+
+### Security & Hardening
+- **Gateway Controls**: Centralized settings mutation in `RouterManager::apply_settings_patch` (full validation parity between dashboard and MCP `update_settings`), added HTTP header-read and request timeouts (exempting active SSE streams), bounded per-IP rate limiting for failed auth and `/api/dashboard/setup*` (`429`), enforced `readOnlyMode` on dashboard admin mutations (allowing `{"readOnlyMode": false}` unlock), redacted `username`/`caCertPath`/`detectedGatewayIp` on `GET /api/dashboard/routers` for `mikrotik:read`, and added missing audit records for CA, policy, default-router, setup-test, snapshot view/download, and `resources/read` actions.
+- **Async Storage & File Safety**: Added symlink-safe `0600` file creation and scoped `0700` directory creation (never chmodding pre-existing parent dirs), tail-based audit log reading with a bounded background writer, single-transaction `IncidentsDatabase::upsert_batch`, fail-closed non-container DB bootstrap/settings reads, poison-safe DB mutex handling, and `tokio::task::spawn_blocking` offloading across dashboard, snapshot tools, and resources.
+- **IDS Hardening**: Capped `AlertIngestor.burst_seen_at_ms` at 10,000 entries, isolated NSM alert eviction from open watcher incidents, required explicit `"crowdsec_verified": true` alongside a `"ban"` decision (rather than trusting `source="crowdsec"` alone) to bypass stateless-UDP anti-spoofing guardrails, sanitized control chars/quotes in scenarios and RouterOS login-failure logs, switched `provision_static_guard_rules` to strict queries, re-checked `resolve_config()` inside `with_router_lock`, ensured `FleetWatcher::new` initializes the rustls crypto provider, and added per-item `.id` fallback with `failed_connection_removals` reporting.
+
 ## [3.0.3] - 2026-12-19
 
 ### Changed

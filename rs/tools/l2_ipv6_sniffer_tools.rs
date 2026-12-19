@@ -82,17 +82,28 @@ struct HwInactiveEntry {
     hw_offload_active: bool,
 }
 
+#[derive(Default)]
+pub struct BridgeVlanFilter<'a> {
+    pub vlan_id: Option<u16>,
+    pub mac: Option<&'a str>,
+    pub interface: Option<&'a str>,
+    pub fdb_limit: Option<usize>,
+}
+
 pub fn analyze_bridge_vlan_topology(
     bridges: &[RosMap],
     ports: &[RosMap],
     bridge_vlans: &[RosMap],
     vlan_interfaces: &[RosMap],
     fdb_hosts: &[RosMap],
-    filter_vlan_id: Option<u16>,
-    filter_mac: Option<&str>,
-    filter_interface: Option<&str>,
-    fdb_limit: Option<usize>,
+    filter: BridgeVlanFilter<'_>,
 ) -> Value {
+    let BridgeVlanFilter {
+        vlan_id: filter_vlan_id,
+        mac: filter_mac,
+        interface: filter_interface,
+        fdb_limit,
+    } = filter;
     let mut findings: Vec<BridgeVlanFinding> = Vec::new();
     let mut bridge_order = Vec::new();
     let mut bridge_map: HashMap<String, &RosMap> = HashMap::new();
@@ -245,10 +256,12 @@ pub fn analyze_bridge_vlan_topology(
         let parent = svi.str_field("interface");
         let vid = svi.opt_string("vlan-id").and_then(|s| s.parse::<u16>().ok());
         let svi_name = svi.str_field("name");
-        if bridge_map.contains_key(parent) && vid.is_some() && !svi_name.is_empty() {
-            get_cell(&mut cells, parent, vid.unwrap())
-                .svi_interfaces
-                .insert(svi_name.to_string());
+        if let Some(vid_num) = vid {
+            if bridge_map.contains_key(parent) && !svi_name.is_empty() {
+                get_cell(&mut cells, parent, vid_num)
+                    .svi_interfaces
+                    .insert(svi_name.to_string());
+            }
         }
     }
 
@@ -603,10 +616,12 @@ async fn handle_diagnose_bridge_vlan(
         &vlans_res?.items,
         &svis_res?.items,
         &fdb_items,
-        vlan_id,
-        mac_address,
-        iface_filter,
-        fdb_limit,
+        BridgeVlanFilter {
+            vlan_id,
+            mac: mac_address,
+            interface: iface_filter,
+            fdb_limit,
+        },
     );
 
     Ok(build_single_result(

@@ -965,7 +965,7 @@ async fn handle_analyze_logs(
                 }
 
                 let mut patterns: Vec<PatEntry> = pattern_counts.into_values().collect();
-                patterns.sort_by(|a, b| b.count.cmp(&a.count));
+                patterns.sort_by_key(|p| std::cmp::Reverse(p.count));
                 let top_patterns: Vec<Value> = patterns
                     .into_iter()
                     .take(15)
@@ -1920,12 +1920,14 @@ async fn handle_fleet_execute(
                 mgr.audit_logger
                     .emit_router_marker(
                         &mgr,
-                        Some(&pid),
-                        &entry.tool,
-                        &entry.action,
-                        entry.target.as_deref(),
-                        status_str,
-                        entry.error.as_deref(),
+                        crate::logging::RouterLogMarker {
+                            router_id: Some(&pid),
+                            tool: &entry.tool,
+                            action: &entry.action,
+                            target: entry.target.as_deref(),
+                            status: status_str,
+                            error: entry.error.as_deref(),
+                        },
                     )
                     .await;
 

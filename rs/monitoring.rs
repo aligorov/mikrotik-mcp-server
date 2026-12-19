@@ -180,6 +180,7 @@ impl FleetWatcher {
         incidents_db: Option<Arc<IncidentsDatabase>>,
         db: Option<Arc<GatewayDatabase>>,
     ) -> AppResult<Arc<Self>> {
+        crate::ensure_rustls_crypto_provider();
         let interval_sec = cfg.interval_sec.max(15);
         let max_inc = cfg
             .max_incidents
@@ -279,7 +280,7 @@ impl FleetWatcher {
             return;
         };
         let to_flush: Vec<IncidentCard> = {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.dirty_incident_ids.is_empty() {
                 return;
             }
@@ -291,8 +292,9 @@ impl FleetWatcher {
                 .cloned()
                 .collect()
         };
-        for card in to_flush {
-            idb.upsert(&card);
+        // Lock ordering: watcher.state is dropped before acquiring incidents_db.conn inside upsert_batch.
+        if let Err(err) = idb.upsert_batch(&to_flush) {
+            eprintln!("[mikrotik-mcp-gateway] Warning: batched incident flush failed: {err}");
         }
     }
 
@@ -592,7 +594,25 @@ impl FleetWatcher {
                 };
                 guard.incidents.insert(0, card.clone());
                 if guard.incidents.len() > self.max_incidents {
-                    guard.incidents.truncate(self.max_incidents);
+                    let evict_idx = guard
+                        .incidents
+                        .iter()
+                        .rposition(|i| {
+                            i.source.as_deref().unwrap_or("watcher") != "watcher"
+                                && i.status == "resolved"
+                        })
+                        .or_else(|| {
+                            guard
+                                .incidents
+                                .iter()
+                                .rposition(|i| i.source.as_deref().unwrap_or("watcher") != "watcher")
+                        })
+                        .or_else(|| {
+                            guard.incidents.iter().rposition(|i| i.status == "resolved")
+                        })
+                        .unwrap_or(guard.incidents.len() - 1);
+                    let evicted = guard.incidents.remove(evict_idx);
+                    guard.dirty_incident_ids.remove(&evicted.id);
                 }
                 if input.defer_persist {
                     guard.dirty_incident_ids.insert(id);
@@ -1172,8 +1192,8 @@ impl FleetWatcher {
             if failures.len() >= 5 {
                 let latest_msg = failures
                     .last()
-                    .map(|l| l.str_field("message"))
-                    .unwrap_or("");
+                    .map(|l| crate::net_safety::sanitize_single_line_text(l.str_field("message"), 300))
+                    .unwrap_or_default();
                 let (card, is_new) = self.record_incident(RecordIncidentInput {
                     dedup_key: bf_key,
                     router: profile.id.clone(),
@@ -1231,6 +1251,7 @@ pub struct NormalizedNsmAlert {
     pub title: String,
     pub details: String,
     pub suggested_action: bool,
+    pub crowdsec_verified: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1372,7 +1393,10 @@ fn normalize_crowdsec_item(
     registry: &RouterRegistry,
     header_router: Option<&str>,
 ) -> NormalizedNsmAlert {
-    let scenario = to_opt_str(obj.get("scenario"), 160).unwrap_or_else(|| "crowdsec/alert".to_string());
+    let scenario = to_opt_str(obj.get("scenario"), 160)
+        .map(|s| crate::net_safety::sanitize_single_line_text(&s, 160))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "crowdsec/alert".to_string());
     let src_rec = obj.obj_field("source");
     let first_evt = obj
         .arr_field("events")
@@ -1455,7 +1479,10 @@ fn normalize_crowdsec_item(
         String::new()
     };
 
-    let message = to_opt_str(obj.get("message"), 500).unwrap_or_else(|| scenario.clone());
+    let message = to_opt_str(obj.get("message"), 500)
+        .map(|s| crate::net_safety::sanitize_single_line_text(&s, 500))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| scenario.clone());
     let cn = src_rec.and_then(|r| to_opt_str(r.get("cn"), 16));
     let asn = src_rec.and_then(|r| to_opt_str(r.get("as_name"), 96));
 
@@ -1511,6 +1538,8 @@ fn normalize_crowdsec_item(
         ja4,
         direction: None,
         suggested_action: has_ban_decision || severity == "critical",
+        crowdsec_verified: has_ban_decision
+            && obj.get("crowdsec_verified").and_then(Value::as_bool) == Some(true),
         severity,
         title: format!(
             "[CrowdSec] {scenario}{}",
@@ -1542,6 +1571,8 @@ fn normalize_suricata_item(
             .or_else(|| obj.get("title")),
         300,
     )
+    .map(|s| crate::net_safety::sanitize_single_line_text(&s, 300))
+    .filter(|s| !s.is_empty())
     .unwrap_or_else(|| match sid {
         Some(s) => format!("Suricata SID {s}"),
         None => "Suricata Alert".to_string(),
@@ -1655,6 +1686,7 @@ fn normalize_suricata_item(
         ja4,
         direction,
         suggested_action: severity == "critical",
+        crowdsec_verified: false,
         severity,
         title: format!(
             "[Suricata] {signature}{}",
@@ -1785,7 +1817,11 @@ impl AlertIngestor {
                 let Some(ing) = weak.upgrade() else {
                     break;
                 };
-                ing.watcher.flush_persisted_incidents();
+                let ing_bg = Arc::clone(&ing);
+                let _ = tokio::task::spawn_blocking(move || {
+                    ing_bg.watcher.flush_persisted_incidents();
+                })
+                .await;
                 ing.prune_burst_cache(epoch_ms());
             }
         }));
@@ -1799,8 +1835,16 @@ impl AlertIngestor {
         self.watcher.flush_persisted_incidents();
     }
 
+    pub fn burst_cache_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .burst_seen_at_ms
+            .len()
+    }
+
     fn prune_burst_cache(&self, now_ms: u64) {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let win = self.dedup_window_ms;
         guard
             .burst_seen_at_ms
@@ -1861,8 +1905,27 @@ impl AlertIngestor {
                 a.src_ip.as_deref().unwrap_or("none"),
                 a.dst_ip.as_deref().unwrap_or("none")
             );
+            const MAX_BURST_CACHE_ENTRIES: usize = 10_000;
             let in_burst = {
-                let mut guard = self.state.lock().unwrap();
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.burst_seen_at_ms.contains_key(&dedup_key)
+                    && guard.burst_seen_at_ms.len() >= MAX_BURST_CACHE_ENTRIES
+                {
+                    let win = self.dedup_window_ms;
+                    guard
+                        .burst_seen_at_ms
+                        .retain(|_, ts| now_ms.saturating_sub(*ts) <= win);
+                    if guard.burst_seen_at_ms.len() >= MAX_BURST_CACHE_ENTRIES {
+                        if let Some(oldest_key) = guard
+                            .burst_seen_at_ms
+                            .iter()
+                            .min_by_key(|(_, ts)| **ts)
+                            .map(|(k, _)| k.clone())
+                        {
+                            guard.burst_seen_at_ms.remove(&oldest_key);
+                        }
+                    }
+                }
                 let prev = guard.burst_seen_at_ms.insert(dedup_key.clone(), now_ms);
                 prev.is_some_and(|p| now_ms.saturating_sub(p) < self.dedup_window_ms)
             };
@@ -2188,7 +2251,7 @@ impl IdsAutoRemediator {
         incident_id: String,
         router_id: String,
         target_ip: String,
-        cfg: EffectiveIdsAutoBanConfig,
+        _cfg: EffectiveIdsAutoBanConfig,
     ) -> AutoBanAttempt {
         let started = Instant::now();
         let mgr_inner = Arc::clone(&manager);
@@ -2203,6 +2266,7 @@ impl IdsAutoRemediator {
                 let target_ip = tip_inner;
                 let incident_id = inc_inner;
                 async move {
+                let cfg = manager.ids_auto_remediator.resolve_config();
                 if manager.get_effective_access_mode("admin") == "readonly" {
                     return Ok(AutoBanAttempt {
                         incident_id: incident_id.clone(),
@@ -2210,6 +2274,24 @@ impl IdsAutoRemediator {
                         target_ip: target_ip.clone(),
                         action: "skipped".to_string(),
                         reason: Some("Gateway switched to readOnlyMode.".to_string()),
+                        list: None,
+                        connections_killed: None,
+                    });
+                }
+                if !cfg.enabled
+                    || cfg.router_id.as_deref().unwrap_or(&alert.router) != router_id
+                    || (cfg.crowd_sec_only && (alert.source != "crowdsec" || !alert.suggested_action))
+                    || (cfg.min_severity == "critical" && alert.severity != "critical")
+                    || (cfg.min_severity == "warning"
+                        && alert.severity != "critical"
+                        && alert.severity != "warning")
+                {
+                    return Ok(AutoBanAttempt {
+                        incident_id: incident_id.clone(),
+                        router_id: router_id.clone(),
+                        target_ip: target_ip.clone(),
+                        action: "skipped".to_string(),
+                        reason: Some("IDS auto-ban configuration changed while queued.".to_string()),
                         list: None,
                         connections_killed: None,
                     });
@@ -2228,7 +2310,7 @@ impl IdsAutoRemediator {
                         protocol: proto,
                         proto_hint: alert.proto.clone(),
                         flow_established: alert.flow_id.is_some(),
-                        crowdsec_verified: alert.source == "crowdsec",
+                        crowdsec_verified: alert.crowdsec_verified,
                         allow_stateless_udp: false,
                     },
                 )
@@ -2286,12 +2368,16 @@ impl IdsAutoRemediator {
                 let list_name = "Suricata_Drop";
                 let addr_menu = format!("{family}/firewall/address-list");
                 let conn_menu = format!("{family}/firewall/connection");
-                let tag = alert
-                    .scenario
-                    .clone()
-                    .or_else(|| alert.sid.map(|s| format!("sid:{s}")))
-                    .unwrap_or_else(|| "alert".to_string());
-                let comment = format!("[MCP-IDS] Auto-ban ({}/{tag}) inc={incident_id}", alert.source);
+                let tag = crate::net_safety::sanitize_single_line_text(
+                    &alert
+                        .scenario
+                        .clone()
+                        .or_else(|| alert.sid.map(|s| format!("sid:{s}")))
+                        .unwrap_or_else(|| "alert".to_string()),
+                    96,
+                );
+                let src_tag = crate::net_safety::sanitize_single_line_text(&alert.source, 32);
+                let comment = format!("[MCP-IDS] Auto-ban ({src_tag}/{tag}) inc={incident_id}");
 
                 // 1. Upsert RAM-only address-list rule FIRST
                 let existing_list = manager

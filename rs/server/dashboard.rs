@@ -6,12 +6,13 @@ use crate::config::{
     TransportPreference,
 };
 use crate::errors::{AppError, AppResult};
-use crate::logging::McpAuditEntry;
+use crate::logging::{McpAuditEntry, RouterLogMarker};
+use crate::net_safety::{parse_string_list_val, validate_cidr_rules};
 use crate::ros_val::{now_iso, RosMapExt};
 use crate::server::http_gateway::{
     build_host_validation_policy, check_bearer_auth, check_ip_whitelist, GatewayHttpState,
+    IpWhitelistCheck,
 };
-use crate::server::ip_filter::parse_ip;
 use crate::snapshots::{compute_unified_diff, SaveSnapshotInput};
 use crate::storage::{GatewayDatabase, InitialGatewaySetup, InitialSetupResult};
 use crate::tools::helpers::{export_full_router_config, ExportRouterConfigOptions};
@@ -82,16 +83,16 @@ fn guard_dashboard(
     require_auth: bool,
 ) -> Result<bool, Response> {
     let sec = state.security.read().unwrap().clone();
-    if let Some(resp) = check_ip_whitelist(
-        &sec.dashboard_allowed_ips,
-        &sec.trusted_proxies,
-        addr.map(|a| a.ip()),
+    if let Some(resp) = check_ip_whitelist(IpWhitelistCheck {
+        allowed_rules: &sec.dashboard_allowed_ips,
+        trusted_proxies: &sec.trusted_proxies,
+        socket_ip: addr.map(|a| a.ip()),
         method,
         path,
         headers,
-        "Web Dashboard",
-        "MCP_DASHBOARD_ALLOWED_IPS",
-    ) {
+        context_name: "Web Dashboard",
+        env_var_name: "MCP_DASHBOARD_ALLOWED_IPS",
+    }) {
         return Err(resp);
     }
 
@@ -113,6 +114,34 @@ fn guard_dashboard(
     Ok(is_ro)
 }
 
+fn guard_dashboard_auth(
+    state: &GatewayHttpState,
+    addr: Option<SocketAddr>,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Result<crate::server::http_gateway::AuthContext, Response> {
+    let sec = state.security.read().unwrap().clone();
+    if let Some(resp) = check_ip_whitelist(IpWhitelistCheck {
+        allowed_rules: &sec.dashboard_allowed_ips,
+        trusted_proxies: &sec.trusted_proxies,
+        socket_ip: addr.map(|a| a.ip()),
+        method,
+        path,
+        headers,
+        context_name: "Web Dashboard",
+        env_var_name: "MCP_DASHBOARD_ALLOWED_IPS",
+    }) {
+        return Err(resp);
+    }
+    check_bearer_auth(
+        state,
+        headers,
+        &["mikrotik:admin", "mikrotik:read"],
+        false,
+    )
+}
+
 fn guard_dashboard_admin(
     state: &GatewayHttpState,
     addr: Option<SocketAddr>,
@@ -120,9 +149,31 @@ fn guard_dashboard_admin(
     path: &str,
     headers: &HeaderMap,
 ) -> Result<(), Response> {
-    guard_dashboard(state, addr, method, path, headers, false)?;
+    let is_ro = guard_dashboard(state, addr, method, path, headers, false)?;
     check_bearer_auth(state, headers, &["mikrotik:admin"], false)?;
+    let is_mutation = *method != Method::GET && !path.ends_with("/test");
+    if is_mutation && (is_ro || state.manager.get_effective_access_mode("admin") == "readonly") {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Gateway is in readOnlyMode. Disable readOnlyMode via POST /api/dashboard/settings first."
+            })),
+        )
+            .into_response());
+    }
     Ok(())
+}
+
+fn guard_dashboard_admin_allow_readonly(
+    state: &GatewayHttpState,
+    addr: Option<SocketAddr>,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Result<bool, Response> {
+    let is_ro = guard_dashboard(state, addr, method, path, headers, false)?;
+    check_bearer_auth(state, headers, &["mikrotik:admin"], false)?;
+    Ok(is_ro || state.manager.get_effective_access_mode("admin") == "readonly")
 }
 
 fn dashboard_csp_header() -> &'static str {
@@ -221,12 +272,15 @@ async fn get_overview(
         })
         .collect();
 
-    let snap_count = state
-        .manager
-        .snapshot_store
-        .list_snapshots(None)
-        .map(|s| s.len())
-        .unwrap_or(0);
+    let snap_store = Arc::clone(&state.manager.snapshot_store);
+    let snap_count = tokio::task::spawn_blocking(move || {
+        snap_store
+            .list_snapshots(None)
+            .map(|s| s.len())
+            .unwrap_or(0)
+    })
+    .await
+    .unwrap_or(0);
 
     (
         StatusCode::OK,
@@ -331,11 +385,12 @@ async fn get_snapshots(
         Ok(ro) => ro,
         Err(resp) => return resp,
     };
-    let snapshots = state
-        .manager
-        .snapshot_store
-        .list_snapshots(None)
-        .unwrap_or_default();
+    let snap_store = Arc::clone(&state.manager.snapshot_store);
+    let snapshots = tokio::task::spawn_blocking(move || {
+        snap_store.list_snapshots(None).unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
     let storage_dir = if is_ro {
         "(local-snapshot-store)".to_string()
     } else {
@@ -449,7 +504,8 @@ async fn post_capture_snapshot(
                 }
             }
 
-            mgr.snapshot_store.save_snapshot(SaveSnapshotInput {
+            let snap_store = Arc::clone(&mgr.snapshot_store);
+            let input = SaveSnapshotInput {
                 router_id: rid.clone(),
                 rsc: exported.rsc,
                 label: lbl_clone,
@@ -461,7 +517,10 @@ async fn post_capture_snapshot(
                 truncated: exported.truncated,
                 incomplete: exported.incomplete,
                 menu_errors: exported.menu_errors,
-            })
+            };
+            tokio::task::spawn_blocking(move || snap_store.save_snapshot(input))
+                .await
+                .map_err(|e| AppError::msg(e.to_string()))?
         })
         .await;
 
@@ -492,12 +551,14 @@ async fn post_capture_snapshot(
                 .audit_logger
                 .emit_router_marker(
                     &state.manager,
-                    Some(&router_id),
-                    &entry.tool,
-                    &entry.action,
-                    entry.target.as_deref(),
-                    "ok",
-                    None,
+                    RouterLogMarker {
+                        router_id: Some(&router_id),
+                        tool: &entry.tool,
+                        action: &entry.action,
+                        target: entry.target.as_deref(),
+                        status: "ok",
+                        error: None,
+                    },
                 )
                 .await;
             (
@@ -526,12 +587,14 @@ async fn post_capture_snapshot(
                 .audit_logger
                 .emit_router_marker(
                     &state.manager,
-                    Some(&router_id),
-                    &entry.tool,
-                    &entry.action,
-                    entry.target.as_deref(),
-                    "error",
-                    entry.error.as_deref(),
+                    RouterLogMarker {
+                        router_id: Some(&router_id),
+                        tool: &entry.tool,
+                        action: &entry.action,
+                        target: entry.target.as_deref(),
+                        status: "error",
+                        error: entry.error.as_deref(),
+                    },
                 )
                 .await;
             (
@@ -561,13 +624,29 @@ async fn get_snapshot_view(
         Err(resp) => return resp,
     };
 
-    match state
-        .manager
-        .snapshot_store
-        .read_snapshot_full(&router_id, &snapshot_id)
-    {
+    let snap_store = Arc::clone(&state.manager.snapshot_store);
+    let rid_view = router_id.clone();
+    let sid_view = snapshot_id.clone();
+    let read_res = tokio::task::spawn_blocking(move || snap_store.read_snapshot_full(&rid_view, &sid_view))
+        .await
+        .map_err(|e| AppError::msg(e.to_string()))
+        .and_then(|r| r);
+    match read_res {
         Ok((meta, rsc)) => {
             if is_ro && meta.show_sensitive {
+                state.manager.audit_logger.record(McpAuditEntry {
+                    ts: now_iso(),
+                    router: Some(router_id.clone()),
+                    protocol: Some("dashboard".to_string()),
+                    tool: "dashboard_snapshots".to_string(),
+                    action: "snapshot:view".to_string(),
+                    target: Some(snapshot_id.clone()),
+                    mutating: false,
+                    status: "denied".to_string(),
+                    duration_ms: 0,
+                    args: None,
+                    error: Some("Read-only token denied showSensitive snapshot".to_string()),
+                });
                 return (
                     StatusCode::FORBIDDEN,
                     Json(serde_json::json!({
@@ -576,13 +655,41 @@ async fn get_snapshot_view(
                 )
                     .into_response();
             }
+            state.manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: Some(router_id),
+                protocol: Some("dashboard".to_string()),
+                tool: "dashboard_snapshots".to_string(),
+                action: "snapshot:view".to_string(),
+                target: Some(snapshot_id),
+                mutating: false,
+                status: "ok".to_string(),
+                duration_ms: 0,
+                args: None,
+                error: None,
+            });
             (StatusCode::OK, Json(serde_json::json!({ "meta": meta, "rsc": rsc }))).into_response()
         }
-        Err(err) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => {
+            state.manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: Some(router_id),
+                protocol: Some("dashboard".to_string()),
+                tool: "dashboard_snapshots".to_string(),
+                action: "snapshot:view".to_string(),
+                target: Some(snapshot_id),
+                mutating: false,
+                status: "error".to_string(),
+                duration_ms: 0,
+                args: None,
+                error: Some(err.to_string()),
+            });
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -604,19 +711,48 @@ async fn get_snapshot_download(
         Err(resp) => return resp,
     };
 
-    match state
-        .manager
-        .snapshot_store
-        .read_snapshot_full(&router_id, &snapshot_id)
-    {
+    let snap_store = Arc::clone(&state.manager.snapshot_store);
+    let rid_dl = router_id.clone();
+    let sid_dl = snapshot_id.clone();
+    let dl_res = tokio::task::spawn_blocking(move || snap_store.read_snapshot_full(&rid_dl, &sid_dl))
+        .await
+        .map_err(|e| AppError::msg(e.to_string()))
+        .and_then(|r| r);
+    match dl_res {
         Ok((meta, rsc)) => {
             if is_ro && meta.show_sensitive {
+                state.manager.audit_logger.record(McpAuditEntry {
+                    ts: now_iso(),
+                    router: Some(router_id.clone()),
+                    protocol: Some("dashboard".to_string()),
+                    tool: "dashboard_snapshots".to_string(),
+                    action: "snapshot:download".to_string(),
+                    target: Some(snapshot_id.clone()),
+                    mutating: false,
+                    status: "denied".to_string(),
+                    duration_ms: 0,
+                    args: None,
+                    error: Some("Read-only token denied showSensitive snapshot".to_string()),
+                });
                 return (
                     StatusCode::FORBIDDEN,
                     "Read-only token cannot download snapshots captured with showSensitive=true.",
                 )
                     .into_response();
             }
+            state.manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: Some(router_id),
+                protocol: Some("dashboard".to_string()),
+                tool: "dashboard_snapshots".to_string(),
+                action: "snapshot:download".to_string(),
+                target: Some(snapshot_id),
+                mutating: false,
+                status: "ok".to_string(),
+                duration_ms: 0,
+                args: None,
+                error: None,
+            });
             let disp = format!("attachment; filename=\"{}.rsc\"", meta.id);
             (
                 StatusCode::OK,
@@ -628,7 +764,22 @@ async fn get_snapshot_download(
             )
                 .into_response()
         }
-        Err(err) => (StatusCode::NOT_FOUND, err.to_string()).into_response(),
+        Err(err) => {
+            state.manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: Some(router_id),
+                protocol: Some("dashboard".to_string()),
+                tool: "dashboard_snapshots".to_string(),
+                action: "snapshot:download".to_string(),
+                target: Some(snapshot_id),
+                mutating: false,
+                status: "error".to_string(),
+                duration_ms: 0,
+                args: None,
+                error: Some(err.to_string()),
+            });
+            (StatusCode::NOT_FOUND, err.to_string()).into_response()
+        }
     }
 }
 
@@ -663,11 +814,14 @@ async fn get_snapshot_diff(
             .into_response();
     }
 
-    let (from_meta, from_rsc) = match state
-        .manager
-        .snapshot_store
-        .read_snapshot_full(&router_id, &snapshot_id)
-    {
+    let snap_store = Arc::clone(&state.manager.snapshot_store);
+    let rid_from = router_id.clone();
+    let sid_from = snapshot_id.clone();
+    let from_res = tokio::task::spawn_blocking(move || snap_store.read_snapshot_full(&rid_from, &sid_from))
+        .await
+        .map_err(|e| AppError::msg(e.to_string()))
+        .and_then(|r| r);
+    let (from_meta, from_rsc) = match from_res {
         Ok(x) => x,
         Err(err) => {
             return (
@@ -757,7 +911,14 @@ async fn get_snapshot_diff(
             }
         }
     } else {
-        match state.manager.snapshot_store.read_snapshot_full(&router_id, to) {
+        let snap_store = Arc::clone(&state.manager.snapshot_store);
+        let rid_to = router_id.clone();
+        let to_id = to.to_string();
+        let to_res = tokio::task::spawn_blocking(move || snap_store.read_snapshot_full(&rid_to, &to_id))
+            .await
+            .map_err(|e| AppError::msg(e.to_string()))
+            .and_then(|r| r);
+        match to_res {
             Ok((tm, tr)) => {
                 if is_ro && tm.show_sensitive {
                     return (
@@ -856,11 +1017,22 @@ async fn delete_snapshot(
     let sid = snapshot_id.clone();
     let del_res = if mgr.registry.has(&rid) {
         mgr.with_router_lock(&rid, || async {
-            mgr.snapshot_store.delete_snapshot(&rid, &sid)
+            let ss = Arc::clone(&mgr.snapshot_store);
+            let r = rid.clone();
+            let s = sid.clone();
+            tokio::task::spawn_blocking(move || ss.delete_snapshot(&r, &s))
+                .await
+                .map_err(|e| AppError::msg(e.to_string()))?
         })
         .await
     } else {
-        mgr.snapshot_store.delete_snapshot(&rid, &sid)
+        let ss = Arc::clone(&mgr.snapshot_store);
+        let r = rid.clone();
+        let s = sid.clone();
+        tokio::task::spawn_blocking(move || ss.delete_snapshot(&r, &s))
+            .await
+            .map_err(|e| AppError::msg(e.to_string()))
+            .and_then(|x| x)
     };
 
     let mut args_m = Map::new();
@@ -1019,13 +1191,16 @@ async fn get_audit_log(
     ) {
         return resp;
     }
-    let entries: Vec<_> = state
-        .manager
-        .audit_logger
-        .query(None, false, None, None, true)
-        .into_iter()
-        .take(100)
-        .collect();
+    let logger = Arc::clone(&state.manager.audit_logger);
+    let entries: Vec<_> = tokio::task::spawn_blocking(move || {
+        logger
+            .query(None, false, None, None, true)
+            .into_iter()
+            .take(100)
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
     (StatusCode::OK, Json(serde_json::json!({ "entries": entries }))).into_response()
 }
 
@@ -1035,55 +1210,10 @@ fn random_hex_token(num_bytes: usize) -> String {
     hex::encode(buf)
 }
 
-fn parse_string_list_val(val: Option<&Value>) -> Vec<String> {
-    let Some(v) = val else {
-        return Vec::new();
-    };
-    match v {
-        Value::String(s) => s
-            .split([',', ';', '\n'])
-            .map(str::trim)
-            .filter(|x| !x.is_empty())
-            .map(ToString::to_string)
-            .collect(),
-        Value::Array(arr) => arr
-            .iter()
-            .filter_map(|x| x.as_str())
-            .map(str::trim)
-            .filter(|x| !x.is_empty())
-            .map(ToString::to_string)
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn validate_cidr_rules(rules: &[String], field_name: &str) -> AppResult<()> {
-    for raw in rules {
-        let entry = raw.trim();
-        if let Some((ip_part, prefix_str)) = entry.split_once('/') {
-            let parsed = parse_ip(ip_part.trim()).ok_or_else(|| {
-                AppError::validation(format!("Invalid CIDR IP '{entry}' in {field_name}"))
-            })?;
-            let max_bits: u8 = if parsed.version == 4 { 32 } else { 128 };
-            let prefix: u8 = prefix_str.trim().parse().map_err(|_| {
-                AppError::validation(format!("Invalid CIDR prefix '{entry}' in {field_name}"))
-            })?;
-            if prefix > max_bits {
-                return Err(AppError::validation(format!(
-                    "CIDR prefix out of range in {field_name}: '{entry}'"
-                )));
-            }
-        } else if parse_ip(entry).is_none() {
-            return Err(AppError::validation(format!(
-                "Invalid IP/CIDR '{entry}' in {field_name}"
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn normalize_ca_pem(pem: &str) -> AppResult<String> {
-    let certs = rustls_pemfile::certs(&mut pem.as_bytes())
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
+    let certs = CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| AppError::validation(format!("Invalid X.509 PEM certificate: {e}")))?;
     if certs.is_empty() {
@@ -1113,6 +1243,26 @@ fn err_response(err: AppError) -> Response {
         Json(serde_json::json!({ "error": err.to_string() })),
     )
         .into_response()
+}
+
+fn sanitize_router_for_ui_scoped(
+    p: &RouterProfile,
+    default_id: Option<&str>,
+    redact_for_readonly: bool,
+) -> Value {
+    let mut v = sanitize_router_for_ui(p, default_id);
+    if redact_for_readonly {
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("username".to_string(), Value::Null);
+            if let Some(rest) = obj.get_mut("rest").and_then(Value::as_object_mut) {
+                rest.insert("caCertPath".to_string(), Value::Null);
+            }
+            if let Some(api) = obj.get_mut("api").and_then(Value::as_object_mut) {
+                api.insert("caCertPath".to_string(), Value::Null);
+            }
+        }
+    }
+    v
 }
 
 fn sanitize_router_for_ui(p: &RouterProfile, default_id: Option<&str>) -> Value {
@@ -1540,18 +1690,49 @@ async fn post_setup_test(
         Ok(settings) => settings,
         Err(e) => return err_response(e),
     };
+    let started = Instant::now();
     match test_initial_router(&profile, root_ca.as_deref()).await {
-        Ok((protocol, version)) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({
-                "ok": true,
-                "router": sanitize_router_for_ui(&profile, None),
-                "protocol": protocol,
-                "version": version,
-            })),
-        )
-            .into_response(),
-        Err(e) => err_response(e),
+        Ok((protocol, version)) => {
+            state.manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: Some(profile.id.clone()),
+                protocol: Some(protocol.to_string()),
+                tool: "dashboard_setup".to_string(),
+                action: "setup:test".to_string(),
+                target: Some(profile.id.clone()),
+                mutating: false,
+                status: "ok".to_string(),
+                duration_ms: started.elapsed().as_millis() as u64,
+                args: None,
+                error: None,
+            });
+            (
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(serde_json::json!({
+                    "ok": true,
+                    "router": sanitize_router_for_ui(&profile, None),
+                    "protocol": protocol,
+                    "version": version,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            state.manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: Some(profile.id.clone()),
+                protocol: Some("dashboard".to_string()),
+                tool: "dashboard_setup".to_string(),
+                action: "setup:test".to_string(),
+                target: Some(profile.id.clone()),
+                mutating: false,
+                status: "error".to_string(),
+                duration_ms: started.elapsed().as_millis() as u64,
+                args: None,
+                error: Some(e.to_string()),
+            });
+            err_response(e)
+        }
     }
 }
 
@@ -1630,10 +1811,18 @@ async fn post_setup(
         }
     }
     for list in [&allowed_client_ips, &dashboard_allowed_ips] {
-        if check_ip_whitelist(
-            list, &trusted_proxies, Some(addr.ip()), &Method::POST,
-            "/api/dashboard/setup", &headers, "Web Dashboard", "Allowed IPs",
-        ).is_some() {
+        if check_ip_whitelist(IpWhitelistCheck {
+            allowed_rules: list,
+            trusted_proxies: &trusted_proxies,
+            socket_ip: Some(addr.ip()),
+            method: &Method::POST,
+            path: "/api/dashboard/setup",
+            headers: &headers,
+            context_name: "Web Dashboard",
+            env_var_name: "Allowed IPs",
+        })
+        .is_some()
+        {
             return setup_error(StatusCode::BAD_REQUEST, "Include your current connection in the client and Dashboard IP allowlists.");
         }
     }
@@ -1714,29 +1903,38 @@ async fn get_routers(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = guard_dashboard(
+    let auth = match guard_dashboard_auth(
         &state,
         Some(addr),
         &Method::GET,
         "/api/dashboard/routers",
         &headers,
-        true,
     ) {
-        return resp;
-    }
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let is_ro_scope = !auth.scopes.iter().any(|s| s == "mikrotik:admin");
     let def_id = state.manager.registry.get_default_router_id();
     let list: Vec<Value> = state
         .manager
         .registry
         .list()
         .iter()
-        .map(|p| sanitize_router_for_ui(p, def_id.as_deref()))
+        .map(|p| sanitize_router_for_ui_scoped(p, def_id.as_deref(), is_ro_scope))
         .collect();
+    let detected_gw = if is_ro_scope {
+        None
+    } else {
+        tokio::task::spawn_blocking(detect_linux_gateway_ip)
+            .await
+            .ok()
+            .flatten()
+    };
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "defaultRouter": def_id,
-            "detectedGatewayIp": detect_linux_gateway_ip(),
+            "detectedGatewayIp": detected_gw,
             "routers": list,
         })),
     )
@@ -1852,12 +2050,42 @@ async fn post_router_default(
         return resp;
     }
     match state.manager.registry.set_default_router(Some(&router_id)) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "defaultRouter": router_id })),
-        )
-            .into_response(),
-        Err(e) => err_response(e),
+        Ok(()) => {
+            state.manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: Some(router_id.clone()),
+                protocol: Some("dashboard".to_string()),
+                tool: "dashboard_routers".to_string(),
+                action: "router:set_default".to_string(),
+                target: Some(router_id.clone()),
+                mutating: true,
+                status: "ok".to_string(),
+                duration_ms: 0,
+                args: None,
+                error: None,
+            });
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "defaultRouter": router_id })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            state.manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: Some(router_id.clone()),
+                protocol: Some("dashboard".to_string()),
+                tool: "dashboard_routers".to_string(),
+                action: "router:set_default".to_string(),
+                target: Some(router_id),
+                mutating: true,
+                status: "error".to_string(),
+                duration_ms: 0,
+                args: None,
+                error: Some(e.to_string()),
+            });
+            err_response(e)
+        }
     }
 }
 
@@ -2055,7 +2283,7 @@ async fn post_policy_upsert(
         .filter(|s| !s.is_empty());
     let id = raw_id
         .map(ToString::to_string)
-        .unwrap_or_else(|| format!("{role}-{}", &random_hex_token(4)));
+        .unwrap_or_else(|| format!("{role}-{}", random_hex_token(4)));
 
     let label = obj
         .get("label")
@@ -2174,6 +2402,24 @@ async fn post_policy_toggle(
             if let Err(e) = state.reload_security_from_db() {
                 return err_response(e);
             }
+            state.manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: None,
+                protocol: Some("dashboard".to_string()),
+                tool: "dashboard_policies".to_string(),
+                action: if enabled {
+                    "policy:enable"
+                } else {
+                    "policy:disable"
+                }
+                .to_string(),
+                target: Some(id),
+                mutating: true,
+                status: "ok".to_string(),
+                duration_ms: 0,
+                args: None,
+                error: None,
+            });
             (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
         }
         Ok(false) => (
@@ -2212,6 +2458,19 @@ async fn delete_policy(
             if let Err(e) = state.reload_security_from_db() {
                 return err_response(e);
             }
+            state.manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: None,
+                protocol: Some("dashboard".to_string()),
+                tool: "dashboard_policies".to_string(),
+                action: "policy:delete".to_string(),
+                target: Some(id),
+                mutating: true,
+                status: "ok".to_string(),
+                duration_ms: 0,
+                args: None,
+                error: None,
+            });
             (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
         }
         Ok(false) => (
@@ -2237,12 +2496,16 @@ async fn get_settings(
     ) {
         return resp;
     }
-    let settings = state
-        .manager
-        .db
-        .as_ref()
-        .and_then(|d| d.get_persisted_settings())
-        .unwrap_or_default();
+    let db_opt = state.manager.db.clone();
+    let (settings, detected_gw) = tokio::task::spawn_blocking(move || {
+        let s = db_opt
+            .and_then(|d| d.get_persisted_settings())
+            .unwrap_or_default();
+        let gw = detect_linux_gateway_ip();
+        (s, gw)
+    })
+    .await
+    .unwrap_or_default();
     let ca_present = settings.root_ca_pem.is_some();
     (
         StatusCode::OK,
@@ -2270,7 +2533,7 @@ async fn get_settings(
                     .map(crate::monitoring::normalize_ids_auto_ban_min_severity)
                     .unwrap_or("critical"),
             },
-            "detectedGatewayIp": detect_linux_gateway_ip(),
+            "detectedGatewayIp": detected_gw,
             "caFilePresent": ca_present,
         })),
     )
@@ -2283,22 +2546,23 @@ async fn post_settings(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = guard_dashboard_admin(
+    let is_ro = match guard_dashboard_admin_allow_readonly(
         &state,
         Some(addr),
         &Method::POST,
         "/api/dashboard/settings",
         &headers,
     ) {
-        return resp;
-    }
-    let Some(db) = &state.manager.db else {
+        Ok(ro) => ro,
+        Err(resp) => return resp,
+    };
+    if state.manager.db.is_none() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "Gateway SQLite DB is not available." })),
         )
             .into_response();
-    };
+    }
     let Some(obj) = body.as_object() else {
         return (
             StatusCode::BAD_REQUEST,
@@ -2306,150 +2570,22 @@ async fn post_settings(
         )
             .into_response();
     };
-
-    let mut patch = Map::new();
-    for list_key in [
-        "allowedHosts",
-        "allowedOrigins",
-        "allowedClientIps",
-        "dashboardAllowedIps",
-        "ingestAllowedIps",
-        "trustedProxies",
-    ] {
-        if let Some(val) = obj.get(list_key) {
-            if !val.is_string() && !val.is_array() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "error": format!("'{list_key}' must be a string or array of strings.")
-                    })),
-                )
-                    .into_response();
-            }
-            if let Some(arr) = val.as_array() {
-                if arr.iter().any(|x| !x.is_string()) {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "error": format!("All entries in '{list_key}' must be strings.")
-                        })),
-                    )
-                        .into_response();
-                }
-            }
-            let items = parse_string_list_val(Some(val));
-            if matches!(
-                list_key,
-                "allowedClientIps" | "dashboardAllowedIps" | "ingestAllowedIps" | "trustedProxies"
-            ) {
-                if let Err(e) = validate_cidr_rules(&items, list_key) {
-                    return err_response(e);
-                }
-            }
-            if list_key == "allowedHosts" {
-                let mut test_rt = GatewayRuntimeConfig {
-                    http_host: state.base_http_host.clone(),
-                    allow_insecure_no_auth: state.allow_insecure_no_auth,
-                    allowed_hosts: items.clone(),
-                    ..Default::default()
-                };
-                if !state.admin_digests.is_empty() {
-                    test_rt.bearer_tokens.push("__configured__".to_string());
-                }
-                if let Err(e) = build_host_validation_policy(&test_rt) {
-                    return err_response(e);
-                }
-            }
-            patch.insert(
-                list_key.to_string(),
-                Value::Array(items.into_iter().map(Value::String).collect()),
-            );
-        }
-    }
-    for bool_key in [
-        "readOnlyMode",
-        "denyPowerActions",
-        "watchEnabled",
-        "routerAuditLog",
-        "routerLogMarkers",
-        "idsAutoBanEnabled",
-        "idsAutoBanCrowdsecOnly",
-    ] {
-        if let Some(val) = obj.get(bool_key) {
-            let Some(v) = val.as_bool() else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": format!("'{bool_key}' must be a boolean.") })),
-                )
-                    .into_response();
-            };
-            patch.insert(bool_key.to_string(), Value::Bool(v));
-        }
-    }
-    if let Some(val) = obj.get("idsAutoBanCrowdSecOnly") {
-        let Some(v) = val.as_bool() else {
+    if is_ro {
+        let unlocking = obj.get("readOnlyMode").and_then(Value::as_bool) == Some(false)
+            && obj.len() == 1;
+        if !unlocking {
             return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "'idsAutoBanCrowdSecOnly' must be a boolean." })),
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "Gateway is in readOnlyMode. Submit only {\"readOnlyMode\": false} to disable read-only mode first."
+                })),
             )
                 .into_response();
-        };
-        patch
-            .entry("idsAutoBanCrowdsecOnly".to_string())
-            .or_insert_with(|| Value::Bool(v));
-    }
-    if let Some(val) = obj.get("watchIntervalSec") {
-        let Some(v) = val.as_u64() else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "'watchIntervalSec' must be an integer between 15 and 3600." })),
-            )
-                .into_response();
-        };
-        if !(15..=3600).contains(&v) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "'watchIntervalSec' must be between 15 and 3600." })),
-            )
-                .into_response();
-        }
-        patch.insert("watchIntervalSec".to_string(), Value::Number(v.into()));
-    }
-    for str_key in ["idsAutoBanRouter", "idsAutoBanTimeout", "idsAutoBanMinSeverity"] {
-        if let Some(v) = obj.get(str_key) {
-            if v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()) {
-                patch.insert(str_key.to_string(), Value::Null);
-            } else if let Some(s) = v.as_str() {
-                let normalized = if str_key == "idsAutoBanMinSeverity" {
-                    let lower = s.trim().to_ascii_lowercase();
-                    if !matches!(lower.as_str(), "critical" | "warning" | "medium" | "high") {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(serde_json::json!({ "error": "Invalid 'idsAutoBanMinSeverity': expected 'critical' or 'warning'." })),
-                        )
-                            .into_response();
-                    }
-                    crate::monitoring::normalize_ids_auto_ban_min_severity(&lower).to_string()
-                } else {
-                    s.trim().to_string()
-                };
-                patch.insert(str_key.to_string(), Value::String(normalized));
-            } else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": format!("'{str_key}' must be a string or null.") })),
-                )
-                    .into_response();
-            }
         }
     }
 
-    match db.update_persisted_settings_json(&patch) {
+    match state.manager.apply_settings_patch(obj, true) {
         Ok(_) => {
-            let _ = db.set_setup_completed();
-            if let Err(e) = state.reload_security_from_db() {
-                return err_response(e);
-            }
             state.manager.audit_logger.record(McpAuditEntry {
                 ts: now_iso(),
                 router: None,
@@ -2506,6 +2642,7 @@ async fn post_ca_cert(
     if let Err(e) = db.update_persisted_settings_json(&patch) {
         return err_response(e);
     }
+    let mut cleared_routers = 0usize;
     for mut profile in state.manager.registry.list() {
         if bind_all && (profile.rest.ca_cert_path.is_some() || profile.api.ca_cert_path.is_some()) {
             profile.rest.ca_cert_path = None;
@@ -2513,8 +2650,26 @@ async fn post_ca_cert(
             if let Err(e) = state.manager.registry.upsert(profile.clone(), false) {
                 return err_response(e);
             }
+            cleared_routers += 1;
         }
         state.manager.invalidate_router(&profile.id).await;
     }
+    state.manager.audit_logger.record(McpAuditEntry {
+        ts: now_iso(),
+        router: None,
+        protocol: Some("dashboard".to_string()),
+        tool: "dashboard_ca".to_string(),
+        action: "ca:update".to_string(),
+        target: Some(if bind_all {
+            format!("applyToRouters:{cleared_routers}")
+        } else {
+            "global".to_string()
+        }),
+        mutating: true,
+        status: "ok".to_string(),
+        duration_ms: 0,
+        args: None,
+        error: None,
+    });
     (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
 }

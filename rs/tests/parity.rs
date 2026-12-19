@@ -1436,6 +1436,7 @@ async fn test_ids_settings_alias_severity_and_rest_id_patch() {
         title: "Suricata warning alert".to_string(),
         details: "test auto-ban REST PATCH".to_string(),
         suggested_action: true,
+        crowdsec_verified: false,
     };
     assert!(manager.ids_auto_remediator.enqueue(&alert, "inc-test-patch"));
 

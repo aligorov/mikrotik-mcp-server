@@ -5,7 +5,7 @@ pub mod rest_client;
 use crate::clients::binary_client::{ApiCommandOptions, ApiStreamOptions, RouterOsBinaryClient};
 use crate::clients::rest_client::{value_to_ros_maps, RestPrintOptions, RouterOsRestClient};
 use crate::config::{RouterProfile, RouterRegistry, TransportPreference};
-use crate::errors::{AppResult, MikroTikError, MikroTikProtocol};
+use crate::errors::{AppError, AppResult, MikroTikError, MikroTikProtocol};
 use crate::logging::{McpAuditLogger, McpAuditLoggerConfig};
 use crate::monitoring::{
     AlertIngestor, AlertIngestorOptions, FleetWatcher, FleetWatcherConfig, IdsAutoBanDefaults,
@@ -13,7 +13,9 @@ use crate::monitoring::{
 };
 use crate::ros_val::{sort_items_by_order_by, val_to_str, RosMap};
 use crate::snapshots::ConfigSnapshotStore;
-use crate::storage::{resolve_incidents_db_path, GatewayDatabase, IncidentsDatabase};
+use crate::storage::{
+    resolve_incidents_db_path, GatewayDatabase, IncidentsDatabase, PersistedGatewaySettings,
+};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -130,6 +132,23 @@ pub struct RouterManagerOptions {
 
 pub type SecurityReloadHook = Arc<dyn Fn() -> AppResult<()> + Send + Sync>;
 
+#[derive(Debug, Clone)]
+struct RuntimeSecurityContext {
+    base_http_host: String,
+    allow_insecure_no_auth: bool,
+    has_auth_tokens: bool,
+}
+
+impl Default for RuntimeSecurityContext {
+    fn default() -> Self {
+        Self {
+            base_http_host: "127.0.0.1".to_string(),
+            allow_insecure_no_auth: false,
+            has_auth_tokens: false,
+        }
+    }
+}
+
 pub struct RouterManager {
     pub registry: Arc<RouterRegistry>,
     pub audit_logger: Arc<McpAuditLogger>,
@@ -143,6 +162,7 @@ pub struct RouterManager {
     binary_clients: Mutex<HashMap<String, Arc<RouterOsBinaryClient>>>,
     mutation_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     security_reload_hook: Mutex<Option<SecurityReloadHook>>,
+    runtime_security_ctx: Mutex<RuntimeSecurityContext>,
 }
 
 impl RouterManager {
@@ -194,6 +214,7 @@ impl RouterManager {
             binary_clients: Mutex::new(HashMap::new()),
             mutation_locks: Mutex::new(HashMap::new()),
             security_reload_hook: Mutex::new(None),
+            runtime_security_ctx: Mutex::new(RuntimeSecurityContext::default()),
         });
 
         fleet_watcher.bind_manager(&mgr);
@@ -204,15 +225,75 @@ impl RouterManager {
     }
 
     pub fn set_security_reload_hook(&self, hook: SecurityReloadHook) {
-        *self.security_reload_hook.lock().unwrap() = Some(hook);
+        *self
+            .security_reload_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    pub fn set_runtime_security_context(
+        &self,
+        base_http_host: &str,
+        allow_insecure_no_auth: bool,
+        has_auth_tokens: bool,
+    ) {
+        let mut ctx = self
+            .runtime_security_ctx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *ctx = RuntimeSecurityContext {
+            base_http_host: base_http_host.to_string(),
+            allow_insecure_no_auth,
+            has_auth_tokens,
+        };
     }
 
     pub fn reload_http_security(&self) -> AppResult<()> {
-        let hook = self.security_reload_hook.lock().unwrap().clone();
+        let hook = self
+            .security_reload_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(f) = hook {
             f()?;
         }
         Ok(())
+    }
+
+    /// Single owning mutation path for persisted gateway settings (validation -> DB commit -> runtime refresh).
+    pub fn apply_settings_patch(
+        &self,
+        raw_patch: &Map<String, Value>,
+        mark_setup_completed: bool,
+    ) -> AppResult<PersistedGatewaySettings> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| AppError::msg("Gateway SQLite DB is not available."))?;
+        let ctx = self
+            .runtime_security_ctx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let normalized = crate::net_safety::validate_and_normalize_settings_patch(
+            raw_patch,
+            &ctx.base_http_host,
+            ctx.allow_insecure_no_auth,
+            ctx.has_auth_tokens,
+        )?;
+        let updated = db.update_persisted_settings_json(&normalized)?;
+        if mark_setup_completed {
+            let _ = db.set_setup_completed();
+        }
+        self.audit_logger.refresh_router_logging_from_db(db);
+        let _ = self.fleet_watcher.configure(
+            Some(updated.watch_enabled),
+            Some(updated.watch_interval_sec.clamp(15, 3600)),
+            None,
+            None,
+        );
+        self.reload_http_security()?;
+        Ok(updated)
     }
 
     /// Serialize mutating operations targeting the same router (FIFO via Tokio's fair Mutex)
@@ -656,6 +737,7 @@ impl RouterManager {
         if let Some(db) = &self.db {
             db.close();
         }
+        self.audit_logger.flush();
     }
 }
 

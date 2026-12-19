@@ -1,6 +1,7 @@
 use crate::clients::RouterManager;
 use crate::config::GatewayRuntimeConfig;
 use crate::errors::{AppError, AppResult};
+use crate::net_safety;
 use crate::server::dashboard::dashboard_router;
 use crate::server::ip_filter::{
     extract_client_ip_details, is_ip_allowed, render_forbidden_ip_html,
@@ -19,130 +20,269 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use rand::RngCore;
-use regex::Regex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fs;
+use std::future::Future;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Sleep;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use url::Url;
+
+pub use crate::net_safety::HostValidationPolicy;
 
 const SESSION_IDLE: Duration = Duration::from_secs(30 * 60);
 const SESSION_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_SESSIONS: usize = 1000;
 const MAX_STATELESS_REQUESTS: usize = 100;
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_RATE_LIMIT_IPS: usize = 4_096;
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_AUTH_FAILURES_PER_IP: usize = 20;
+const SETUP_WINDOW: Duration = Duration::from_secs(60);
+const MAX_SETUP_ATTEMPTS_PER_IP: usize = 15;
 
-static UNEXPANDED_PLACEHOLDER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\[[A-Za-z_][A-Za-z0-9_-]*\]$").expect("placeholder re"));
-
-#[derive(Debug, Clone)]
-pub struct HostValidationPolicy {
-    pub allow_any: bool,
-    pub exact_hosts: HashSet<String>,
-    pub wildcard_suffixes: Vec<String>,
+#[derive(Debug, Clone, Copy)]
+pub struct HttpTimeoutConfig {
+    pub header_read_timeout: Duration,
+    pub request_timeout: Duration,
 }
 
-fn normalize_host_entry(raw: &str) -> AppResult<String> {
-    let host = raw.trim();
-    let candidate = if matches!(host.parse::<IpAddr>(), Ok(IpAddr::V6(_))) {
-        format!("http://[{host}]")
-    } else if host.contains("://") {
-        host.to_string()
-    } else {
-        format!("http://{host}")
-    };
-    let parsed = Url::parse(&candidate)
-        .map_err(|_| AppError::msg(format!("Invalid MCP_ALLOWED_HOSTS entry: {host}")))?;
-    let hn = parsed
-        .host_str()
-        .ok_or_else(|| AppError::msg(format!("Invalid MCP_ALLOWED_HOSTS entry: {host}")))?;
-    Ok(hn.to_ascii_lowercase())
+impl Default for HttpTimeoutConfig {
+    fn default() -> Self {
+        Self {
+            header_read_timeout: HTTP_HEADER_READ_TIMEOUT,
+            request_timeout: HTTP_REQUEST_TIMEOUT,
+        }
+    }
+}
+
+struct AuthRateLimiter {
+    auth_failures: HashMap<IpAddr, VecDeque<Instant>>,
+    setup_attempts: HashMap<IpAddr, VecDeque<Instant>>,
+}
+
+impl AuthRateLimiter {
+    fn new() -> Self {
+        Self {
+            auth_failures: HashMap::new(),
+            setup_attempts: HashMap::new(),
+        }
+    }
+
+    fn prune_bucket(bucket: &mut VecDeque<Instant>, window: Duration, now: Instant) {
+        while bucket
+            .front()
+            .is_some_and(|&ts| now.saturating_duration_since(ts) > window)
+        {
+            bucket.pop_front();
+        }
+    }
+
+    fn prune_map(map: &mut HashMap<IpAddr, VecDeque<Instant>>, window: Duration, now: Instant) {
+        map.retain(|_, q| {
+            Self::prune_bucket(q, window, now);
+            !q.is_empty()
+        });
+        if map.len() >= MAX_RATE_LIMIT_IPS {
+            if let Some(oldest_ip) = map
+                .iter()
+                .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                .map(|(ip, _)| *ip)
+            {
+                map.remove(&oldest_ip);
+            }
+        }
+    }
+
+    fn is_auth_blocked(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let Some(bucket) = self.auth_failures.get_mut(&ip) else {
+            return false;
+        };
+        Self::prune_bucket(bucket, AUTH_FAILURE_WINDOW, now);
+        if bucket.is_empty() {
+            self.auth_failures.remove(&ip);
+            return false;
+        }
+        bucket.len() >= MAX_AUTH_FAILURES_PER_IP
+    }
+
+    fn record_auth_failure(&mut self, ip: IpAddr, now: Instant) {
+        if !self.auth_failures.contains_key(&ip) && self.auth_failures.len() >= MAX_RATE_LIMIT_IPS {
+            Self::prune_map(&mut self.auth_failures, AUTH_FAILURE_WINDOW, now);
+        }
+        let bucket = self.auth_failures.entry(ip).or_default();
+        Self::prune_bucket(bucket, AUTH_FAILURE_WINDOW, now);
+        if bucket.len() < MAX_AUTH_FAILURES_PER_IP.saturating_mul(2) {
+            bucket.push_back(now);
+        }
+    }
+
+    fn check_and_record_setup(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if !self.setup_attempts.contains_key(&ip) && self.setup_attempts.len() >= MAX_RATE_LIMIT_IPS {
+            Self::prune_map(&mut self.setup_attempts, SETUP_WINDOW, now);
+        }
+        let bucket = self.setup_attempts.entry(ip).or_default();
+        Self::prune_bucket(bucket, SETUP_WINDOW, now);
+        if bucket.len() >= MAX_SETUP_ATTEMPTS_PER_IP {
+            return false;
+        }
+        bucket.push_back(now);
+        true
+    }
+}
+
+struct HeaderTimeoutStream {
+    inner: TcpStream,
+    header_done: bool,
+    tail: [u8; 3],
+    tail_len: usize,
+    deadline: Pin<Box<Sleep>>,
+}
+
+impl HeaderTimeoutStream {
+    fn new(inner: TcpStream, header_timeout: Duration) -> Self {
+        Self {
+            inner,
+            header_done: false,
+            tail: [0u8; 3],
+            tail_len: 0,
+            deadline: Box::pin(tokio::time::sleep(header_timeout)),
+        }
+    }
+
+    fn scan_headers_complete(&mut self, incoming: &[u8]) {
+        if self.header_done || incoming.is_empty() {
+            return;
+        }
+        let mut window = Vec::with_capacity(self.tail_len + incoming.len());
+        window.extend_from_slice(&self.tail[..self.tail_len]);
+        window.extend_from_slice(incoming);
+        if window.windows(4).any(|w| w == b"\r\n\r\n") {
+            self.header_done = true;
+            self.tail_len = 0;
+            return;
+        }
+        let keep = window.len().min(3);
+        self.tail[..keep].copy_from_slice(&window[window.len() - keep..]);
+        self.tail_len = keep;
+    }
+}
+
+impl AsyncRead for HeaderTimeoutStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if !self.header_done {
+                    let filled = buf.filled();
+                    if filled.len() > before {
+                        let new_bytes = filled[before..].to_vec();
+                        self.scan_headers_complete(&new_bytes);
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => {
+                if !self.header_done && self.deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "HTTP header read timed out",
+                    )));
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl AsyncWrite for HeaderTimeoutStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct TimeoutTcpListener {
+    inner: TcpListener,
+    header_read_timeout: Duration,
+}
+
+impl axum::serve::Listener for TimeoutTcpListener {
+    type Io = HeaderTimeoutStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    return (
+                        HeaderTimeoutStream::new(stream, self.header_read_timeout),
+                        addr,
+                    );
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PeerAddr(SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TimeoutTcpListener>>
+    for PeerAddr
+{
+    fn connect_info(target: axum::serve::IncomingStream<'_, TimeoutTcpListener>) -> Self {
+        Self(*target.remote_addr())
+    }
 }
 
 pub fn build_host_validation_policy(runtime: &GatewayRuntimeConfig) -> AppResult<HostValidationPolicy> {
-    let mut exact_hosts = HashSet::from([
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-        "[::1]".to_string(),
-    ]);
-    if !matches!(runtime.http_host.as_str(), "0.0.0.0" | "::" | "[::]") {
-        exact_hosts.insert(normalize_host_entry(&runtime.http_host)?);
-    }
-
-    let mut allow_any = false;
-    let mut wildcard_suffixes = Vec::new();
-
-    for raw in &runtime.allowed_hosts {
-        let entry = raw.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        if UNEXPANDED_PLACEHOLDER_RE.is_match(entry) {
-            eprintln!(
-                "[mikrotik-mcp-gateway] Ignoring unexpanded MCP_ALLOWED_HOSTS placeholder: {entry}"
-            );
-            continue;
-        }
-        if entry == "*" {
-            if runtime.allow_insecure_no_auth
-                && runtime.bearer_tokens.is_empty()
-                && runtime.read_only_tokens.is_empty()
-            {
-                return Err(AppError::msg(
-                    "Refusing wildcard MCP_ALLOWED_HOSTS=* when Bearer auth is disabled (MCP_ALLOW_INSECURE_NO_AUTH=true).",
-                ));
-            }
-            allow_any = true;
-            continue;
-        }
-        if let Some(domain_raw) = entry.strip_prefix("*.") {
-            let domain = domain_raw.to_ascii_lowercase();
-            if domain.is_empty()
-                || domain.contains('*')
-                || domain.starts_with('.')
-                || domain.ends_with('.')
-            {
-                return Err(AppError::msg(format!(
-                    "Invalid MCP_ALLOWED_HOSTS wildcard entry: {entry}"
-                )));
-            }
-            let parsed = Url::parse(&format!("http://{domain}")).map_err(|_| {
-                AppError::msg(format!("Invalid MCP_ALLOWED_HOSTS wildcard entry: {entry}"))
-            })?;
-            if parsed.host_str() != Some(domain.as_str()) {
-                return Err(AppError::msg(format!(
-                    "Invalid MCP_ALLOWED_HOSTS wildcard entry: {entry}"
-                )));
-            }
-            let suffix = format!(".{domain}");
-            if !wildcard_suffixes.contains(&suffix) {
-                wildcard_suffixes.push(suffix);
-            }
-            continue;
-        }
-        if entry.contains('*') {
-            return Err(AppError::msg(format!(
-                "Invalid MCP_ALLOWED_HOSTS wildcard entry: {entry}"
-            )));
-        }
-        let normalized = normalize_host_entry(entry)?;
-        exact_hosts.insert(normalized);
-    }
-
-    Ok(HostValidationPolicy {
-        allow_any,
-        exact_hosts,
-        wildcard_suffixes,
-    })
+    let has_tokens = !runtime.bearer_tokens.is_empty() || !runtime.read_only_tokens.is_empty();
+    net_safety::build_host_validation_policy(
+        &runtime.http_host,
+        runtime.allow_insecure_no_auth,
+        has_tokens,
+        &runtime.allowed_hosts,
+    )
 }
 
 fn sha256_digest(val: &str) -> [u8; 32] {
@@ -215,6 +355,8 @@ pub struct GatewayHttpState {
     pub enable_json_response: bool,
     sessions: Mutex<HashMap<String, ActiveSession>>,
     active_stateless: AtomicUsize,
+    rate_limiter: Mutex<AuthRateLimiter>,
+    request_timeout: Duration,
 }
 
 impl GatewayHttpState {
@@ -302,16 +444,28 @@ impl HttpGatewayHandle {
     }
 }
 
-pub fn check_ip_whitelist(
-    allowed_rules: &[String],
-    trusted_proxies: &[String],
-    socket_ip: Option<IpAddr>,
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-    context_name: &str,
-    env_var_name: &str,
-) -> Option<Response> {
+pub struct IpWhitelistCheck<'a> {
+    pub allowed_rules: &'a [String],
+    pub trusted_proxies: &'a [String],
+    pub socket_ip: Option<IpAddr>,
+    pub method: &'a Method,
+    pub path: &'a str,
+    pub headers: &'a HeaderMap,
+    pub context_name: &'a str,
+    pub env_var_name: &'a str,
+}
+
+pub fn check_ip_whitelist(check: IpWhitelistCheck<'_>) -> Option<Response> {
+    let IpWhitelistCheck {
+        allowed_rules,
+        trusted_proxies,
+        socket_ip,
+        method,
+        path,
+        headers,
+        context_name,
+        env_var_name,
+    } = check;
     if allowed_rules.is_empty() {
         return None;
     }
@@ -493,9 +647,14 @@ pub fn check_bearer_auth(
 
 async fn global_security_middleware(
     State(state): State<Arc<GatewayHttpState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
+    if let Some(ConnectInfo(PeerAddr(addr))) =
+        req.extensions().get::<ConnectInfo<PeerAddr>>().copied()
+    {
+        req.extensions_mut().insert(ConnectInfo(addr));
+    }
     let headers = req.headers();
 
     // 1. Host header validation (DNS rebinding guard)
@@ -620,28 +779,98 @@ async fn global_security_middleware(
         }
     }
 
-    // 3. /healthz bypasses client IP allowlist (matching v2.3.1 route order)
+    // 3. Extract client IP for rate limiting & IP allowlist (/healthz bypasses both)
     let path = req.uri().path().to_string();
+    let sock_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let client_ip = extract_client_ip_details(sock_ip, headers, &sec.trusted_proxies)
+        .ip
+        .parse::<IpAddr>()
+        .ok()
+        .or(sock_ip);
+    let now = Instant::now();
+    if path.starts_with("/api/dashboard/setup") {
+        if let Some(ip) = client_ip {
+            let allowed = state
+                .rate_limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_and_record_setup(ip, now);
+            if !allowed {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::RETRY_AFTER, "60")],
+                    Json(serde_json::json!({
+                        "error": "Too many setup attempts from this IP. Please retry later."
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    if path != "/healthz" {
+        if let Some(ip) = client_ip {
+            let blocked = state
+                .rate_limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_auth_blocked(ip, now);
+            if blocked {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::RETRY_AFTER, "60")],
+                    Json(serde_json::json!({
+                        "error": "Too many failed authentication attempts from this IP. Please retry later."
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
     if path != "/healthz" && !sec.allowed_client_ips.is_empty() {
-        let sock_ip = req
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ci| ci.0.ip());
-        if let Some(resp) = check_ip_whitelist(
-            &sec.allowed_client_ips,
-            &sec.trusted_proxies,
-            sock_ip,
-            req.method(),
-            &path,
+        if let Some(resp) = check_ip_whitelist(IpWhitelistCheck {
+            allowed_rules: &sec.allowed_client_ips,
+            trusted_proxies: &sec.trusted_proxies,
+            socket_ip: sock_ip,
+            method: req.method(),
+            path: &path,
             headers,
-            "MCP Gateway",
-            "MCP_ALLOWED_CLIENT_IPS",
-        ) {
+            context_name: "MCP Gateway",
+            env_var_name: "MCP_ALLOWED_CLIENT_IPS",
+        }) {
             return resp;
         }
     }
 
-    let mut resp = next.run(req).await;
+    let is_sse = req.method() == Method::GET
+        && headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream"));
+
+    let mut resp = if is_sse {
+        next.run(req).await
+    } else {
+        match tokio::time::timeout(state.request_timeout, next.run(req)).await {
+            Ok(r) => r,
+            Err(_) => (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(serde_json::json!({ "error": "Request timed out." })),
+            )
+                .into_response(),
+        }
+    };
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        if let Some(ip) = client_ip {
+            state
+                .rate_limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_auth_failure(ip, Instant::now());
+        }
+    }
     let h = resp.headers_mut();
     h.entry(header::HeaderName::from_static("x-content-type-options"))
         .or_insert_with(|| HeaderValue::from_static("nosniff"));
@@ -677,16 +906,16 @@ async fn post_ingest_alerts(
         let sec = state.security.read().unwrap();
         (sec.ingest_allowed_ips.clone(), sec.trusted_proxies.clone())
     };
-    if let Some(resp) = check_ip_whitelist(
-        &ingest_ips,
-        &trusted_proxies,
-        Some(addr.ip()),
-        &Method::POST,
-        "/api/ingest/alerts",
-        &headers,
-        "Alert Ingest API",
-        "MCP_INGEST_ALLOWED_IPS",
-    ) {
+    if let Some(resp) = check_ip_whitelist(IpWhitelistCheck {
+        allowed_rules: &ingest_ips,
+        trusted_proxies: &trusted_proxies,
+        socket_ip: Some(addr.ip()),
+        method: &Method::POST,
+        path: "/api/ingest/alerts",
+        headers: &headers,
+        context_name: "Alert Ingest API",
+        env_var_name: "MCP_INGEST_ALLOWED_IPS",
+    }) {
         return resp;
     }
 
@@ -1299,6 +1528,14 @@ pub async fn start_http_gateway(
     runtime: &GatewayRuntimeConfig,
     manager: Arc<RouterManager>,
 ) -> AppResult<HttpGatewayHandle> {
+    start_http_gateway_with_timeouts(runtime, manager, HttpTimeoutConfig::default()).await
+}
+
+pub async fn start_http_gateway_with_timeouts(
+    runtime: &GatewayRuntimeConfig,
+    manager: Arc<RouterManager>,
+    timeouts: HttpTimeoutConfig,
+) -> AppResult<HttpGatewayHandle> {
     let db_bootstrapped = manager.db.as_ref().is_some_and(|d| d.is_bootstrapped());
     let db_has_policies = manager
         .db
@@ -1394,9 +1631,16 @@ pub async fn start_http_gateway(
         enable_json_response,
         sessions: Mutex::new(HashMap::new()),
         active_stateless: AtomicUsize::new(0),
+        rate_limiter: Mutex::new(AuthRateLimiter::new()),
+        request_timeout: timeouts.request_timeout,
     });
 
     {
+        state.manager.set_runtime_security_context(
+            &state.base_http_host,
+            state.allow_insecure_no_auth,
+            !state.admin_digests.is_empty() || !state.readonly_digests.is_empty(),
+        );
         let weak_state = Arc::downgrade(&state);
         state.manager.set_security_reload_hook(Arc::new(move || {
             if let Some(st) = weak_state.upgrade() {
@@ -1481,10 +1725,14 @@ pub async fn start_http_gateway(
     });
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let timeout_listener = TimeoutTcpListener {
+        inner: listener,
+        header_read_timeout: timeouts.header_read_timeout,
+    };
     let server_task = tokio::spawn(async move {
         let _ = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
+            timeout_listener,
+            app.into_make_service_with_connect_info::<PeerAddr>(),
         )
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.await;

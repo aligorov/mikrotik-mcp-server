@@ -32,10 +32,11 @@ async fn handle(args: &RosMap, ctx: &ToolExecContext) -> AppResult<CallToolResul
         } else {
             resolve_router_param(args)
         };
-        let list = ctx
-            .manager
-            .snapshot_store
-            .list_snapshots(single_router.as_deref())?;
+        let ss = std::sync::Arc::clone(&ctx.manager.snapshot_store);
+        let sr_owned = single_router.clone();
+        let list = tokio::task::spawn_blocking(move || ss.list_snapshots(sr_owned.as_deref()))
+            .await
+            .map_err(|e| AppError::msg(e.to_string()))??;
         let items: Vec<RosMap> = list
             .into_iter()
             .filter_map(|m| serde_json::to_value(m).ok().and_then(|v| v.as_object().cloned()))
@@ -69,12 +70,14 @@ async fn handle(args: &RosMap, ctx: &ToolExecContext) -> AppResult<CallToolResul
         let max_bytes = usize::try_from(args.u64_field("max_bytes").unwrap_or(20_480))
             .unwrap_or(MAX_SNAPSHOT_CHUNK_BYTES)
             .clamp(1, MAX_SNAPSHOT_CHUNK_BYTES);
-        let chunk = ctx.manager.snapshot_store.read_snapshot_chunk(
-            &profile.id,
-            target_id,
-            offset_bytes,
-            max_bytes,
-        )?;
+        let ss = std::sync::Arc::clone(&ctx.manager.snapshot_store);
+        let rid = profile.id.clone();
+        let tid = target_id.to_string();
+        let chunk = tokio::task::spawn_blocking(move || {
+            ss.read_snapshot_chunk(&rid, &tid, offset_bytes, max_bytes)
+        })
+        .await
+        .map_err(|e| AppError::msg(e.to_string()))??;
         if ctx.access_mode == "readonly" && chunk.meta.show_sensitive {
             return Ok(tool_error_result(format!(
                 "Access denied: snapshot '{}' contains sensitive secrets (showSensitive=true) and requires admin scope.",
@@ -134,10 +137,12 @@ async fn handle(args: &RosMap, ctx: &ToolExecContext) -> AppResult<CallToolResul
         let snap_id = args
             .opt_str("snapshot_id")
             .ok_or_else(|| AppError::msg("'snapshot_id' is required for action='delete'."))?;
-        let removed = ctx
-            .manager
-            .snapshot_store
-            .delete_snapshot(&profile.id, snap_id)?;
+        let ss = std::sync::Arc::clone(&ctx.manager.snapshot_store);
+        let rid = profile.id.clone();
+        let sid = snap_id.to_string();
+        let removed = tokio::task::spawn_blocking(move || ss.delete_snapshot(&rid, &sid))
+            .await
+            .map_err(|e| AppError::msg(e.to_string()))??;
         return Ok(build_single_result(
             &format!("Deleted Snapshot '{snap_id}'"),
             &profile.id,
@@ -156,10 +161,12 @@ async fn handle(args: &RosMap, ctx: &ToolExecContext) -> AppResult<CallToolResul
         let from_id = args.opt_str("from_snapshot").unwrap_or("latest");
         let to_id = args.opt_str("to_snapshot").unwrap_or("live");
         let context_lines = args.u64_field("context_lines").unwrap_or(3) as usize;
-        let (from_meta, from_rsc) = ctx
-            .manager
-            .snapshot_store
-            .read_snapshot_full(&profile.id, from_id)?;
+        let ss = std::sync::Arc::clone(&ctx.manager.snapshot_store);
+        let rid = profile.id.clone();
+        let fid = from_id.to_string();
+        let (from_meta, from_rsc) = tokio::task::spawn_blocking(move || ss.read_snapshot_full(&rid, &fid))
+            .await
+            .map_err(|e| AppError::msg(e.to_string()))??;
         if ctx.access_mode == "readonly" && from_meta.show_sensitive {
             return Ok(tool_error_result(format!(
                 "Access denied: snapshot '{}' contains sensitive secrets (showSensitive=true) and requires admin scope.",
@@ -210,10 +217,12 @@ async fn handle(args: &RosMap, ctx: &ToolExecContext) -> AppResult<CallToolResul
             }
             (exported.rsc, format!("live:{}", profile.id), Value::Object(m))
         } else {
-            let (to_meta_s, tr) = ctx
-                .manager
-                .snapshot_store
-                .read_snapshot_full(&profile.id, to_id)?;
+            let ss = std::sync::Arc::clone(&ctx.manager.snapshot_store);
+            let rid = profile.id.clone();
+            let tid = to_id.to_string();
+            let (to_meta_s, tr) = tokio::task::spawn_blocking(move || ss.read_snapshot_full(&rid, &tid))
+                .await
+                .map_err(|e| AppError::msg(e.to_string()))??;
             if ctx.access_mode == "readonly" && to_meta_s.show_sensitive {
                 return Ok(tool_error_result(format!(
                     "Access denied: snapshot '{}' contains sensitive secrets (showSensitive=true) and requires admin scope.",
@@ -396,7 +405,8 @@ async fn handle(args: &RosMap, ctx: &ToolExecContext) -> AppResult<CallToolResul
                         }
                     }
 
-                    let save_res = mgr.snapshot_store.save_snapshot(SaveSnapshotInput {
+                    let ss = std::sync::Arc::clone(&mgr.snapshot_store);
+                    let input = SaveSnapshotInput {
                         router_id: id.clone(),
                         rsc: exported.rsc,
                         label,
@@ -408,7 +418,11 @@ async fn handle(args: &RosMap, ctx: &ToolExecContext) -> AppResult<CallToolResul
                         truncated: exported.truncated,
                         incomplete: exported.incomplete,
                         menu_errors: exported.menu_errors.clone(),
-                    });
+                    };
+                    let save_res = tokio::task::spawn_blocking(move || ss.save_snapshot(input))
+                        .await
+                        .map_err(|e| AppError::msg(e.to_string()))
+                        .and_then(|r| r);
                     let finished = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
                     prog.report(
                         finished as f64,

@@ -230,7 +230,7 @@ fn harden_db_files(db_path: &Path) {
         let base = db_path.to_string_lossy();
         for suffix in ["", "-wal", "-shm"] {
             let p = format!("{base}{suffix}");
-            if Path::new(&p).exists() {
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
                 let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
             }
         }
@@ -238,6 +238,8 @@ fn harden_db_files(db_path: &Path) {
     #[cfg(not(unix))]
     let _ = db_path;
 }
+
+pub type PolicyDigestRow = (String, String, bool, [u8; 32]);
 
 pub struct GatewayDatabase {
     pub db_path: String,
@@ -250,16 +252,7 @@ impl GatewayDatabase {
             Connection::open_in_memory().map_err(|e| AppError::msg(e.to_string()))?
         } else {
             let resolved = PathBuf::from(db_path);
-            if let Some(parent) = resolved.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).map_err(|e| AppError::msg(e.to_string()))?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-                    }
-                }
-            }
+            crate::net_safety::precreate_private_file(&resolved)?;
             let c = Connection::open(&resolved).map_err(|e| AppError::msg(e.to_string()))?;
             harden_db_files(&resolved);
             c
@@ -292,7 +285,10 @@ impl GatewayDatabase {
     }
 
     fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> AppResult<T>) -> AppResult<T> {
-        let guard = self.conn.lock().unwrap();
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::msg("GatewayDatabase mutex poisoned"))?;
         let conn = guard
             .as_ref()
             .ok_or_else(|| AppError::msg("GatewayDatabase is closed"))?;
@@ -371,7 +367,7 @@ impl GatewayDatabase {
     }
 
     pub fn close(&self) {
-        let mut guard = self.conn.lock().unwrap();
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = guard.take() {
             if self.db_path != ":memory:" {
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -442,7 +438,7 @@ impl GatewayDatabase {
         if has_router {
             return Ok(false);
         }
-        let policy_count: usize = conn
+        let policy_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM access_policies", [], |r| r.get(0))
             .map_err(|e| AppError::msg(e.to_string()))?;
         match policy_count {
@@ -1009,7 +1005,7 @@ impl GatewayDatabase {
         })
     }
 
-    pub fn list_enabled_policy_digests(&self) -> AppResult<Vec<(String, String, bool, [u8; 32])>> {
+    pub fn list_enabled_policy_digests(&self) -> AppResult<Vec<PolicyDigestRow>> {
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -1106,11 +1102,9 @@ impl GatewayDatabase {
     where
         F: FnOnce() -> AppResult<(Vec<RouterProfile>, Option<String>)>,
     {
-        let bootstrapped = if cfg!(feature = "container") {
-            self.with_conn(|conn| Self::read_schema_meta(conn, "bootstrap_completed"))?.is_some()
-        } else {
-            self.is_bootstrapped()
-        };
+        let bootstrapped = self
+            .with_conn(|conn| Self::read_schema_meta(conn, "bootstrap_completed"))?
+            .is_some();
         if !bootstrapped {
             let (seeded_profiles, seeded_default) = load_env_and_file()?;
             let now = now_iso();
@@ -1202,7 +1196,7 @@ impl GatewayDatabase {
             ));
         }
 
-        let db_settings = if cfg!(feature = "container") {
+        let db_settings = {
             let settings = self.with_conn(Self::read_persisted_settings)?;
             if let Some(settings) = settings {
                 settings
@@ -1212,9 +1206,6 @@ impl GatewayDatabase {
                 self.save_persisted_settings(&defaults)?;
                 defaults
             }
-        } else {
-            self.get_persisted_settings()
-                .unwrap_or_else(|| PersistedGatewaySettings::from_runtime(runtime))
         };
         let db_profiles = self.list_router_profiles()?;
         let db_default = self.get_default_router_id();
@@ -1372,16 +1363,7 @@ impl IncidentsDatabase {
             Connection::open_in_memory().map_err(|e| AppError::msg(e.to_string()))?
         } else {
             let resolved = PathBuf::from(db_path);
-            if let Some(parent) = resolved.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).map_err(|e| AppError::msg(e.to_string()))?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-                    }
-                }
-            }
+            crate::net_safety::precreate_private_file(&resolved)?;
             let c = Connection::open(&resolved).map_err(|e| AppError::msg(e.to_string()))?;
             harden_db_files(&resolved);
             c
@@ -1446,7 +1428,7 @@ impl IncidentsDatabase {
     }
 
     pub fn close(&self) {
-        let mut guard = self.conn.lock().unwrap();
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = guard.take() {
             if self.db_path != ":memory:" {
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -1456,7 +1438,9 @@ impl IncidentsDatabase {
     }
 
     pub fn load_all(&self, limit: usize) -> Vec<IncidentCard> {
-        let guard = self.conn.lock().unwrap();
+        let Ok(guard) = self.conn.lock() else {
+            return Vec::new();
+        };
         let Some(conn) = guard.as_ref() else {
             return Vec::new();
         };
@@ -1507,12 +1491,8 @@ impl IncidentsDatabase {
         rows.flatten().collect()
     }
 
-    pub fn upsert(&self, card: &IncidentCard) {
-        let guard = self.conn.lock().unwrap();
-        let Some(conn) = guard.as_ref() else {
-            return;
-        };
-        let _ = conn.execute(
+    fn upsert_row(conn: &Connection, card: &IncidentCard) -> AppResult<()> {
+        conn.execute(
             "INSERT INTO incidents (
                 id, dedup_key, ts, last_seen, resolved_at, router, severity, category,
                 source, sensor_id, sid, flow_id, src_ip, dst_ip, dst_port, proto, ja4,
@@ -1557,13 +1537,17 @@ impl IncidentsDatabase {
                 card.status,
                 card.occurrences as i64,
             ],
-        );
+        )
+        .map_err(|e| AppError::msg(e.to_string()))?;
+        Ok(())
+    }
 
+    fn prune_excess(conn: &Connection, max_incidents: usize) {
         let total: i64 = conn
             .query_row("SELECT COUNT(*) FROM incidents", [], |r| r.get(0))
             .unwrap_or(0);
-        if total as usize > self.max_incidents {
-            let excess = (total as usize - self.max_incidents) as i64;
+        if total as usize > max_incidents {
+            let excess = (total as usize - max_incidents) as i64;
             let _ = conn.execute(
                 "DELETE FROM incidents WHERE id IN (
                     SELECT id FROM incidents
@@ -1575,8 +1559,42 @@ impl IncidentsDatabase {
         }
     }
 
+    pub fn upsert(&self, card: &IncidentCard) {
+        let Ok(guard) = self.conn.lock() else {
+            return;
+        };
+        let Some(conn) = guard.as_ref() else {
+            return;
+        };
+        let _ = Self::upsert_row(conn, card);
+        Self::prune_excess(conn, self.max_incidents);
+    }
+
+    pub fn upsert_batch(&self, cards: &[IncidentCard]) -> AppResult<usize> {
+        if cards.is_empty() {
+            return Ok(0);
+        }
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::msg("IncidentsDatabase mutex poisoned"))?;
+        let Some(conn) = guard.as_ref() else {
+            return Ok(0);
+        };
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+            .map_err(|e| AppError::msg(e.to_string()))?;
+        for card in cards {
+            Self::upsert_row(&tx, card)?;
+        }
+        Self::prune_excess(&tx, self.max_incidents);
+        tx.commit().map_err(|e| AppError::msg(e.to_string()))?;
+        Ok(cards.len())
+    }
+
     pub fn delete_cleared(&self, only_resolved: bool) -> usize {
-        let guard = self.conn.lock().unwrap();
+        let Ok(guard) = self.conn.lock() else {
+            return 0;
+        };
         let Some(conn) = guard.as_ref() else {
             return 0;
         };

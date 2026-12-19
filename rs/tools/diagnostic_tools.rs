@@ -1016,7 +1016,7 @@ async fn handle_diagnostics(args: &RosMap, ctx: &ToolExecContext) -> AppResult<C
                 });
             }
 
-            flows.sort_by(|a, b| b.total_bytes.cmp(&a.total_bytes));
+            flows.sort_by_key(|f| std::cmp::Reverse(f.total_bytes));
             flows.truncate(top_n);
 
             #[derive(Serialize)]
@@ -1033,7 +1033,7 @@ async fn handle_diagnostics(args: &RosMap, ctx: &ToolExecContext) -> AppResult<C
                     bytes: b,
                 })
                 .collect();
-            top_src_bytes.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+            top_src_bytes.sort_by_key(|s| std::cmp::Reverse(s.bytes));
             top_src_bytes.truncate(top_n);
 
             let mut top_src_cnt: Vec<SrcStat> = by_src
@@ -1044,7 +1044,7 @@ async fn handle_diagnostics(args: &RosMap, ctx: &ToolExecContext) -> AppResult<C
                     bytes: b,
                 })
                 .collect();
-            top_src_cnt.sort_by(|a, b| b.connections.cmp(&a.connections));
+            top_src_cnt.sort_by_key(|s| std::cmp::Reverse(s.connections));
             top_src_cnt.truncate(top_n);
 
             #[derive(Serialize)]
@@ -1061,7 +1061,7 @@ async fn handle_diagnostics(args: &RosMap, ctx: &ToolExecContext) -> AppResult<C
                     bytes: b,
                 })
                 .collect();
-            top_svc.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+            top_svc.sort_by_key(|s| std::cmp::Reverse(s.bytes));
             top_svc.truncate(top_n);
 
             Ok(build_single_result(

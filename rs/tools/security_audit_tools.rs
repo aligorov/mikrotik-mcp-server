@@ -1095,7 +1095,7 @@ async fn run_security_audit_impl(
                 .into_iter()
                 .filter(|f| f.severity.rank() >= min_rank)
                 .collect();
-            visible_findings.sort_by(|a, b| b.severity.rank().cmp(&a.severity.rank()));
+            visible_findings.sort_by_key(|a| std::cmp::Reverse(a.severity.rank()));
 
             let c = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
             if let Some(p) = progress {

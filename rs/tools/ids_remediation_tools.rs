@@ -189,25 +189,29 @@ fn is_menu_unsupported_error(err: &AppError) -> bool {
         || lower.contains("menu path or item .id does not exist")
 }
 
-async fn query_strict(
-    manager: &RouterManager,
-    router_id: &str,
-    menu_path: &str,
-    proplist: Option<&str>,
+struct StrictQueryOpts<'a> {
+    router_id: &'a str,
+    menu_path: &'a str,
+    proplist: Option<&'a str>,
     protocol: RequestedProtocol,
     rest_query: Option<Vec<String>>,
     api_queries: Option<Vec<String>>,
     timeout_ms: Option<u64>,
+}
+
+async fn query_strict(
+    manager: &RouterManager,
+    opts: StrictQueryOpts<'_>,
 ) -> AppResult<Vec<RosMap>> {
     let res = manager
         .query_menu(QueryMenuOptions {
-            router_id: Some(router_id.to_string()),
-            menu_path: menu_path.to_string(),
-            proplist: proplist.map(ToString::to_string),
-            rest_query,
-            api_queries,
-            protocol,
-            timeout_ms,
+            router_id: Some(opts.router_id.to_string()),
+            menu_path: opts.menu_path.to_string(),
+            proplist: opts.proplist.map(ToString::to_string),
+            rest_query: opts.rest_query,
+            api_queries: opts.api_queries,
+            protocol: opts.protocol,
+            timeout_ms: opts.timeout_ms,
             read_only: Some(true),
             ..Default::default()
         })
@@ -223,7 +227,16 @@ async fn query_optional_menu(
     protocol: RequestedProtocol,
 ) -> AppResult<Vec<RosMap>> {
     match query_strict(
-        manager, router_id, menu_path, proplist, protocol, None, None, None,
+        manager,
+        StrictQueryOpts {
+            router_id,
+            menu_path,
+            proplist,
+            protocol,
+            rest_query: None,
+            api_queries: None,
+            timeout_ms: None,
+        },
     )
     .await
     {
@@ -249,13 +262,15 @@ async fn query_address_list_targeted(
     }
     query_strict(
         manager,
-        router_id,
-        &format!("{family}/firewall/address-list"),
-        Some(proplist),
-        protocol,
-        Some(rest_query),
-        Some(api_queries),
-        Some(60_000),
+        StrictQueryOpts {
+            router_id,
+            menu_path: &format!("{family}/firewall/address-list"),
+            proplist: Some(proplist),
+            protocol,
+            rest_query: Some(rest_query),
+            api_queries: Some(api_queries),
+            timeout_ms: Some(60_000),
+        },
     )
     .await
 }
@@ -400,23 +415,27 @@ pub async fn evaluate_ids_guardrails(
         ),
         query_strict(
             manager,
-            &input.router_id,
-            &addr_menu,
-            Some("address,network,interface,disabled"),
-            input.protocol,
-            None,
-            None,
-            None,
+            StrictQueryOpts {
+                router_id: &input.router_id,
+                menu_path: &addr_menu,
+                proplist: Some("address,network,interface,disabled"),
+                protocol: input.protocol,
+                rest_query: None,
+                api_queries: None,
+                timeout_ms: None,
+            },
         ),
         query_strict(
             manager,
-            &input.router_id,
-            "interface/list/member",
-            Some("list,interface,disabled"),
-            input.protocol,
-            None,
-            None,
-            None,
+            StrictQueryOpts {
+                router_id: &input.router_id,
+                menu_path: "interface/list/member",
+                proplist: Some("list,interface,disabled"),
+                protocol: input.protocol,
+                rest_query: None,
+                api_queries: None,
+                timeout_ms: None,
+            },
         ),
         query_optional_menu(
             manager,
@@ -687,23 +706,44 @@ async fn provision_static_guard_rules(
 ) -> AppResult<Value> {
     let raw_menu = format!("{family}/firewall/raw");
     let filter_menu = format!("{family}/firewall/filter");
-    let (raw_rules, filter_rules, if_lists) = tokio::join!(
-        query_safe(
+    let (raw_rules, filter_rules, if_lists) = tokio::try_join!(
+        query_strict(
             manager,
-            router_id,
-            &raw_menu,
-            ".id,chain,action,src-address-list,dst-address-list,jump-target,comment",
-            proto
+            StrictQueryOpts {
+                router_id,
+                menu_path: &raw_menu,
+                proplist: Some(".id,chain,action,src-address-list,dst-address-list,jump-target,comment"),
+                protocol: proto,
+                rest_query: None,
+                api_queries: None,
+                timeout_ms: None,
+            },
         ),
-        query_safe(
+        query_strict(
             manager,
-            router_id,
-            &filter_menu,
-            ".id,chain,action,src-address-list,in-interface-list,out-interface-list,comment,disabled",
-            proto
+            StrictQueryOpts {
+                router_id,
+                menu_path: &filter_menu,
+                proplist: Some(".id,chain,action,src-address-list,in-interface-list,out-interface-list,comment,disabled"),
+                protocol: proto,
+                rest_query: None,
+                api_queries: None,
+                timeout_ms: None,
+            },
         ),
-        query_safe(manager, router_id, "interface/list", "name", proto),
-    );
+        query_strict(
+            manager,
+            StrictQueryOpts {
+                router_id,
+                menu_path: "interface/list",
+                proplist: Some("name"),
+                protocol: proto,
+                rest_query: None,
+                api_queries: None,
+                timeout_ms: None,
+            },
+        ),
+    )?;
 
     let list_names: BTreeSet<&str> = if_lists.iter().map(|l| l.str_field("name")).collect();
     let missing_if_lists: Vec<&str> = ["LAN", "WAN"]
@@ -1200,10 +1240,12 @@ pub async fn call(name: &str, args: &RosMap, ctx: &ToolExecContext) -> Option<Ca
             };
 
             let mut connections_removed = 0_usize;
+            let mut failed_connection_removals = 0_usize;
             for batch in matched_conn_ids.chunks(50) {
                 let mut rm = Map::new();
                 rm.insert("numbers".to_string(), Value::String(batch.join(",")));
-                ctx.manager
+                let batch_res = ctx
+                    .manager
                     .run_command(RunCommandOptions {
                         router_id: Some(profile.id.clone()),
                         command_path: format!("{}/firewall/connection/remove", eval.family),
@@ -1211,8 +1253,34 @@ pub async fn call(name: &str, args: &RosMap, ctx: &ToolExecContext) -> Option<Ca
                         protocol: proto,
                         ..Default::default()
                     })
-                    .await?;
-                connections_removed += batch.len();
+                    .await;
+                if batch_res.is_ok() {
+                    connections_removed += batch.len();
+                } else {
+                    for cid in batch {
+                        let mut single = Map::new();
+                        single.insert("numbers".to_string(), Value::String(cid.clone()));
+                        match ctx
+                            .manager
+                            .run_command(RunCommandOptions {
+                                router_id: Some(profile.id.clone()),
+                                command_path: format!("{}/firewall/connection/remove", eval.family),
+                                params: Some(single),
+                                protocol: proto,
+                                ..Default::default()
+                            })
+                            .await
+                        {
+                            Ok(_) => connections_removed += 1,
+                            Err(e) => {
+                                let lower = e.to_string().to_ascii_lowercase();
+                                if !lower.contains("no such item") {
+                                    failed_connection_removals += 1;
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             let ban_expires_at = (Utc::now() + ChronoDuration::seconds(timeout_sec as i64))
@@ -1241,6 +1309,12 @@ pub async fn call(name: &str, args: &RosMap, ctx: &ToolExecContext) -> Option<Ca
                 "connections_killed".to_string(),
                 Value::Number(connections_removed.into()),
             );
+            if failed_connection_removals > 0 {
+                out.insert(
+                    "failed_connection_removals".to_string(),
+                    Value::Number(failed_connection_removals.into()),
+                );
+            }
             out.insert("list_entry".to_string(), list_result);
             out.insert(
                 "warnings".to_string(),

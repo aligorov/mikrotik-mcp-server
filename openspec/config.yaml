@@ -1,0 +1,27 @@
+schema: spec-driven
+
+context: |
+  Primary implementation is the Rust gateway in `rs/` (`Cargo.toml`). `src/` and `tests/` are the legacy Node/TypeScript v2 reference.
+  Do not add new entries to `.deslop-please.allow` to hide regressions.
+  Do not introduce upward dependencies from `clients/`, `logging/`, `monitoring/`, or `net_safety.rs` into `tools/` or `server/`. Keep pure URL/IP/CIDR/filename helpers in `rs/net_safety.rs`.
+  Centralize state mutations (settings, access policies, router profiles, snapshot sequences) on owning methods with validation, cache invalidation, and `GatewayHttpState` security reload.
+  Do not wrap `RouterManager`'s peer `Arc` services in shallow forwarding getters just to silence `field-leak`.
+  Keep `rs/tools/` and `src/tools/` flat by domain (`--ignore wide-directory` is intentional).
+  In Rust integration tests, prefer deterministic completion hooks (e.g., `ids_auto_remediator.flush_pending().await`) over `tokio::time::sleep` polling loops, and place new security regression tests in `rs/tests/security_audit_tests.rs` so `rs/tests/parity.rs` stays under 2000 lines.
+
+rules:
+  proposal:
+    - Always state what is out of scope and whether container-mode (`--features container`) behavior or legacy v2 parity is affected.
+  specs:
+    - Capture security invariants explicitly (auth fail-closed, `readOnlyMode` / `denyPowerActions`, TLS/Root CA propagation, SSRF boundaries, Binary API `numbers` vs `.id`).
+  design:
+    - Call out any blocking `std::fs` or SQLite work under `std::sync::Mutex` on the Tokio runtime (`worker_threads(2)`), lock ordering, and rollback/migration impact.
+
+operations:
+  apply:
+    guidance:
+      - After Rust changes, run `cargo clippy --all-targets`, `cargo clippy --all-targets --features container`, `cargo test --test parity`, `cargo test --features container`, and `deslop-please --lang rust --ignore wide-directory --allow .deslop-please.allow`.
+      - Keep `Cargo.toml` / `Dockerfile` / `docker-compose.yml` versions in sync if cutting a release; never overwrite an existing pushed release tag.
+  archive:
+    guidance:
+      - Summarize verification results and any deferred security follow-ups before closing the change.

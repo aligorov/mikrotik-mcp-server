@@ -1,6 +1,6 @@
 [package]
 name = "mikrotik-mcp-gateway"
-version = "3.0.3"
+version = "3.0.4"
 edition = "2021"
 description = "Ultra-lightweight Multi-Router MCP Gateway for MikroTik RouterOS 7.24+ (Rust v3.0 Edition)"
 license = "MIT"
@@ -28,12 +28,12 @@ futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pemfile = "2.2"
+rustls-pki-types = { version = "1", features = ["std"] }
 webpki-roots = "0.26"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
-serde_yaml = "0.9"
+serde-saphyr = "3"
 sha2 = "0.10"
 md-5 = "0.10"
 subtle = "2.6"

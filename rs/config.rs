@@ -731,9 +731,9 @@ pub fn load_gateway_runtime_config(argv: &[String]) -> AppResult<GatewayRuntimeC
     })
 }
 
-fn load_profiles_from_file(
-    file_path: &str,
-) -> AppResult<(Option<String>, Vec<RouterProfile>, Map<String, Value>)> {
+type LoadedProfiles = (Option<String>, Vec<RouterProfile>, Map<String, Value>);
+
+fn load_profiles_from_file(file_path: &str) -> AppResult<LoadedProfiles> {
     let abs = PathBuf::from(file_path);
     if !abs.exists() {
         return Err(MikroTikError::gateway(format!(
@@ -754,7 +754,7 @@ fn load_profiles_from_file(
         serde_json::from_str(&raw_text)
             .map_err(|e| MikroTikError::gateway(format!("Invalid JSON in '{}': {e}", abs.display())))?
     } else {
-        serde_yaml::from_str(&raw_text)
+        serde_saphyr::from_str(&raw_text)
             .map_err(|e| MikroTikError::gateway(format!("Invalid YAML in '{}': {e}", abs.display())))?
     };
 
@@ -1421,7 +1421,7 @@ impl RouterRegistry {
         let serialized = if ext == "json" {
             serde_json::to_string_pretty(&root_val).map_err(|e| AppError::msg(e.to_string()))?
         } else {
-            serde_yaml::to_string(&root_val).map_err(|e| AppError::msg(e.to_string()))?
+            serde_saphyr::to_string(&root_val).map_err(|e| AppError::msg(e.to_string()))?
         };
         use rand::RngCore;
         use std::io::Write;

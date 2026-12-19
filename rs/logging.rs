@@ -4,7 +4,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -179,7 +179,7 @@ pub fn sanitize_audit_value(value: &Value, key_name: Option<&str>, depth: usize)
     let mut secrets_set = HashSet::new();
     collect_audit_secrets(value, &mut secrets_set, key_name, depth, false);
     let mut secrets: Vec<String> = secrets_set.into_iter().collect();
-    secrets.sort_by(|a, b| b.len().cmp(&a.len()));
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     sanitize_value_inner(value, key_name, depth, &secrets)
 }
 
@@ -997,12 +997,28 @@ pub struct McpAuditLoggerConfig {
     pub router_log_markers: bool,
 }
 
+const MAX_AUDIT_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+const AUDIT_WRITER_QUEUE_CAP: usize = 1024;
+
+enum AuditWriteCmd {
+    Line(String),
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
 struct LoggerInner {
     memory_entries: Vec<McpAuditEntry>,
     ensured_routers: HashSet<String>,
     failed_cooldown_until: HashMap<String, Instant>,
-    dir_ensured: bool,
-    file_lock: (),
+    writer_warned: bool,
+}
+
+pub struct RouterLogMarker<'a> {
+    pub router_id: Option<&'a str>,
+    pub tool: &'a str,
+    pub action: &'a str,
+    pub target: Option<&'a str>,
+    pub status: &'a str,
+    pub error: Option<&'a str>,
 }
 
 pub struct McpAuditLogger {
@@ -1011,10 +1027,29 @@ pub struct McpAuditLogger {
     router_log_markers: std::sync::atomic::AtomicBool,
     inner: Mutex<LoggerInner>,
     ensure_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    writer_tx: Option<std::sync::mpsc::SyncSender<AuditWriteCmd>>,
 }
 
 impl McpAuditLogger {
     pub fn new(cfg: McpAuditLoggerConfig) -> Self {
+        let writer_tx = cfg.audit_log_path.clone().map(|log_path| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<AuditWriteCmd>(AUDIT_WRITER_QUEUE_CAP);
+            let _ = std::thread::Builder::new()
+                .name("mtk-audit-writer".to_string())
+                .spawn(move || {
+                    while let Ok(cmd) = rx.recv() {
+                        match cmd {
+                            AuditWriteCmd::Line(line) => {
+                                Self::append_line_safe(&log_path, &line);
+                            }
+                            AuditWriteCmd::Flush(ack) => {
+                                let _ = ack.send(());
+                            }
+                        }
+                    }
+                });
+            tx
+        });
         Self {
             audit_log_path: cfg.audit_log_path,
             router_audit_log: std::sync::atomic::AtomicBool::new(cfg.router_audit_log),
@@ -1023,10 +1058,31 @@ impl McpAuditLogger {
                 memory_entries: Vec::new(),
                 ensured_routers: HashSet::new(),
                 failed_cooldown_until: HashMap::new(),
-                dir_ensured: false,
-                file_lock: (),
+                writer_warned: false,
             }),
             ensure_locks: Mutex::new(HashMap::new()),
+            writer_tx,
+        }
+    }
+
+    /// Blocks until all previously queued audit lines have been written to disk.
+    pub fn flush(&self) {
+        if let Some(tx) = &self.writer_tx {
+            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+            if tx.send(AuditWriteCmd::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
+    }
+
+    fn append_line_safe(log_path: &str, line: &str) {
+        let p = Path::new(log_path);
+        if crate::net_safety::reject_symlink(p).is_err() {
+            return;
+        }
+        Self::rotate_if_oversized(log_path);
+        if let Ok(mut file) = crate::net_safety::open_private_append(p) {
+            let _ = writeln!(file, "{line}");
         }
     }
 
@@ -1094,43 +1150,22 @@ impl McpAuditLogger {
             });
         safe_entry.status = trusted_status;
 
-        let mut guard = self.inner.lock().unwrap();
-        let _ = guard.file_lock;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.memory_entries.push(safe_entry.clone());
         if guard.memory_entries.len() > MAX_MEMORY_ENTRIES {
             let excess = guard.memory_entries.len() - MAX_MEMORY_ENTRIES;
             guard.memory_entries.drain(..excess);
         }
+        let writer_warned = guard.writer_warned;
+        drop(guard);
 
-        if let Some(log_path) = &self.audit_log_path {
-            let p = Path::new(log_path);
-            if !guard.dir_ensured {
-                if let Some(parent) = p.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = fs::create_dir_all(parent);
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-                        }
-                    }
-                }
-                guard.dir_ensured = true;
-            }
-            Self::rotate_if_oversized(log_path);
+        if let Some(tx) = &self.writer_tx {
             if let Ok(line) = serde_json::to_string(&safe_entry) {
-                let open_res = {
-                    let mut oo = OpenOptions::new();
-                    oo.create(true).append(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        oo.mode(0o600);
+                if let Err(err) = tx.try_send(AuditWriteCmd::Line(line)) {
+                    if !writer_warned {
+                        self.inner.lock().unwrap_or_else(|e| e.into_inner()).writer_warned = true;
+                        eprintln!("[mikrotik-mcp-gateway] Warning: audit writer queue unavailable: {err}");
                     }
-                    oo.open(p)
-                };
-                if let Ok(mut file) = open_res {
-                    let _ = writeln!(file, "{line}");
                 }
             }
         }
@@ -1139,16 +1174,19 @@ impl McpAuditLogger {
     }
 
     fn rotate_if_oversized(file_path: &str) {
-        let Ok(meta) = fs::metadata(file_path) else {
+        if crate::net_safety::reject_symlink(Path::new(file_path)).is_err() {
+            return;
+        }
+        let Ok(meta) = fs::symlink_metadata(file_path) else {
             return;
         };
-        if meta.len() < MAX_AUDIT_FILE_BYTES {
+        if !meta.is_file() || meta.len() < MAX_AUDIT_FILE_BYTES {
             return;
         }
         for i in (1..MAX_AUDIT_ROTATIONS).rev() {
             let older = format!("{file_path}.{i}");
             let target = format!("{file_path}.{}", i + 1);
-            if Path::new(&older).exists() {
+            if Path::new(&older).exists() && crate::net_safety::reject_symlink(Path::new(&older)).is_ok() {
                 let _ = fs::rename(&older, &target);
             }
         }
@@ -1164,17 +1202,16 @@ impl McpAuditLogger {
         tail: bool,
     ) -> Vec<McpAuditEntry> {
         let mut entries: Vec<McpAuditEntry> = if let Some(p) = &self.audit_log_path {
-            if let Ok(raw) = fs::read_to_string(p) {
-                raw.lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .filter_map(|l| serde_json::from_str::<McpAuditEntry>(l).ok())
+            if let Ok(lines) = crate::net_safety::read_tail_lines(Path::new(p), MAX_AUDIT_TAIL_BYTES) {
+                lines
+                    .into_iter()
+                    .filter_map(|l| serde_json::from_str::<McpAuditEntry>(&l).ok())
                     .collect()
             } else {
-                self.inner.lock().unwrap().memory_entries.clone()
+                self.inner.lock().unwrap_or_else(|e| e.into_inner()).memory_entries.clone()
             }
         } else {
-            self.inner.lock().unwrap().memory_entries.clone()
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).memory_entries.clone()
         };
 
         if let Some(rid) = router_id.filter(|s| !s.is_empty()) {
@@ -1489,13 +1526,16 @@ impl McpAuditLogger {
     pub async fn emit_router_marker(
         &self,
         manager: &RouterManager,
-        router_id: Option<&str>,
-        tool: &str,
-        action: &str,
-        target: Option<&str>,
-        status: &str,
-        error: Option<&str>,
+        marker: RouterLogMarker<'_>,
     ) {
+        let RouterLogMarker {
+            router_id,
+            tool,
+            action,
+            target,
+            status,
+            error,
+        } = marker;
         if !self
             .router_log_markers
             .load(std::sync::atomic::Ordering::Acquire)

@@ -374,9 +374,40 @@ async fn handle_single_jsonrpc(
             let Some(uri) = params.and_then(|p| p.get("uri")).and_then(Value::as_str) else {
                 return Some(jsonrpc_err(id, -32602, "Missing 'uri' in resources/read"));
             };
+            let started = Instant::now();
             match resources::read_resource(manager, uri).await {
-                Ok(res) => Some(jsonrpc_ok(id, res)),
-                Err(err) => Some(jsonrpc_err(id, -32602, err.format_for_mcp())),
+                Ok(res) => {
+                    manager.audit_logger.record(McpAuditEntry {
+                        ts: now_iso(),
+                        router: None,
+                        protocol: Some(session.access_mode.clone()),
+                        tool: "resources/read".to_string(),
+                        action: "resources:read".to_string(),
+                        target: Some(uri.to_string()),
+                        mutating: false,
+                        status: "ok".to_string(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        args: None,
+                        error: None,
+                    });
+                    Some(jsonrpc_ok(id, res))
+                }
+                Err(err) => {
+                    manager.audit_logger.record(McpAuditEntry {
+                        ts: now_iso(),
+                        router: None,
+                        protocol: Some(session.access_mode.clone()),
+                        tool: "resources/read".to_string(),
+                        action: "resources:read".to_string(),
+                        target: Some(uri.to_string()),
+                        mutating: false,
+                        status: "error".to_string(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        args: None,
+                        error: Some(err.format_for_mcp()),
+                    });
+                    Some(jsonrpc_err(id, -32602, err.format_for_mcp()))
+                }
             }
         }
         "prompts/list" => Some(jsonrpc_ok(id, prompts::list_prompts())),
@@ -587,12 +618,14 @@ pub async fn execute_audited_tool_call(
                         .audit_logger
                         .emit_router_marker(
                             manager,
-                            Some(rid),
-                            &audit_entry.tool,
-                            &audit_entry.action,
-                            audit_entry.target.as_deref(),
-                            status,
-                            audit_entry.error.as_deref(),
+                            crate::logging::RouterLogMarker {
+                                router_id: Some(rid),
+                                tool: &audit_entry.tool,
+                                action: &audit_entry.action,
+                                target: audit_entry.target.as_deref(),
+                                status,
+                                error: audit_entry.error.as_deref(),
+                            },
                         )
                         .await;
                 }

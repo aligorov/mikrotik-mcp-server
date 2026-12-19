@@ -195,9 +195,7 @@ async fn probe_router_connection(
     };
 
     let probe_read = async {
-        let Some(ref ru) = profile.read_username else {
-            return None;
-        };
+        let ru = profile.read_username.as_ref()?;
         let started = Instant::now();
         let req_proto = if protocol == "both" {
             RequestedProtocol::Auto
@@ -778,13 +776,7 @@ async fn manage_gateway_policy(
         let settings_patch = args.obj_field("settings").ok_or_else(|| {
             AppError::msg("'settings' object is required for action='update_settings'.")
         })?;
-        if settings_patch.contains_key("allowInsecureNoAuth") {
-            return Err(AppError::validation(
-                "'allowInsecureNoAuth' cannot be modified at runtime via MCP.",
-            ));
-        }
-        let updated = db.update_persisted_settings_json(settings_patch)?;
-        ctx.manager.reload_http_security()?;
+        let updated = ctx.manager.apply_settings_patch(settings_patch, false)?;
         return Ok(build_single_result(
             "Updated SQLite Gateway Settings",
             "gateway",

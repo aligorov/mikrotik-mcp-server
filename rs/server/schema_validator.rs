@@ -3,9 +3,25 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 const MANIFEST_RAW: &str = include_str!("../assets/mcp_manifest.json");
+const MAX_PATTERN_CACHE_ENTRIES: usize = 256;
+
+fn cached_pattern_regex(pat: &str) -> Option<Regex> {
+    static CACHE: LazyLock<Mutex<HashMap<String, Option<Regex>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(re) = guard.get(pat) {
+        return re.clone();
+    }
+    let compiled = Regex::new(pat).ok();
+    if guard.len() >= MAX_PATTERN_CACHE_ENTRIES {
+        guard.clear();
+    }
+    guard.insert(pat.to_string(), compiled.clone());
+    compiled
+}
 
 #[derive(Debug, Deserialize)]
 pub struct McpManifest {
@@ -149,7 +165,7 @@ fn validate_value(val: &Value, schema: &Value, path: &str) -> Result<(), String>
                 }
             }
             if let Some(pat) = schema.get("pattern").and_then(Value::as_str) {
-                if let Ok(re) = Regex::new(pat) {
+                if let Some(re) = cached_pattern_regex(pat) {
                     if !re.is_match(s) {
                         return Err(format!(
                             "{}: Invalid string format (must match {pat})",

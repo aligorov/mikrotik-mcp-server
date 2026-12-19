@@ -283,7 +283,7 @@ pub async fn execute_script_with_managed_safe_mode(
                             router: profile.id,
                             protocol: proto_str,
                             ok: false,
-                            commit_status: if TIMEOUT_OR_TRANSPORT_ERR_RE.is_match(&msg) {
+                            commit_status: if TIMEOUT_OR_TRANSPORT_ERR_RE.is_match(msg) {
                                 SafeModeCommitStatus::Unknown
                             } else {
                                 SafeModeCommitStatus::NotApplicable
@@ -302,7 +302,7 @@ pub async fn execute_script_with_managed_safe_mode(
                     router: profile.id,
                     protocol: proto_str,
                     ok: false,
-                    commit_status: if TIMEOUT_OR_TRANSPORT_ERR_RE.is_match(&msg) {
+                    commit_status: if TIMEOUT_OR_TRANSPORT_ERR_RE.is_match(msg) {
                         SafeModeCommitStatus::Unknown
                     } else {
                         SafeModeCommitStatus::NotApplicable
@@ -335,7 +335,7 @@ pub async fn execute_script_with_managed_safe_mode(
                 router: profile.id,
                 protocol: "api",
                 ok: false,
-                commit_status: if TIMEOUT_OR_TRANSPORT_ERR_RE.is_match(&msg) {
+                commit_status: if TIMEOUT_OR_TRANSPORT_ERR_RE.is_match(msg) {
                     SafeModeCommitStatus::Unknown
                 } else {
                     SafeModeCommitStatus::NotApplicable
@@ -564,7 +564,7 @@ pub async fn execute_script_with_managed_safe_mode(
         }
         Err(err) => {
             let msg = err.raw_message();
-            let unrolled = REST_UNROLLED_RE.is_match(&msg);
+            let unrolled = REST_UNROLLED_RE.is_match(msg);
             Ok(ManagedSafeModeExecutionResult {
                 router: profile.id,
                 protocol: "rest",
