@@ -125,6 +125,29 @@ fn guard_dashboard_admin(
     Ok(())
 }
 
+fn dashboard_csp_header() -> &'static str {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    static CSP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CSP.get_or_init(|| {
+        let script_hash = DASHBOARD_HTML
+            .split_once("<script>")
+            .and_then(|(_, rest)| rest.split_once("</script>"))
+            .map(|(body, _)| {
+                let digest = Sha256::digest(body.as_bytes());
+                format!(
+                    "'sha256-{}'",
+                    base64::engine::general_purpose::STANDARD.encode(digest)
+                )
+            })
+            .unwrap_or_else(|| "'none'".to_string());
+        format!(
+            "default-src 'self'; script-src {script_hash}; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'"
+        )
+    })
+    .as_str()
+}
+
 async fn get_dashboard_html(
     State(state): State<Arc<GatewayHttpState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -145,7 +168,7 @@ async fn get_dashboard_html(
             (header::HeaderName::from_static("x-frame-options"), "DENY"),
             (
                 header::HeaderName::from_static("content-security-policy"),
-                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'",
+                dashboard_csp_header(),
             ),
         ],
         DASHBOARD_HTML,
@@ -1172,12 +1195,15 @@ fn build_profile_from_payload(
         raw_host.to_string()
     };
 
-    let existing = state.manager.registry.resolve(Some(&id)).ok();
+    let existing = (!id.is_empty() && state.manager.registry.has(&id))
+        .then(|| state.manager.registry.resolve(Some(&id)).ok())
+        .flatten();
     let username = payload.username.trim().to_string();
     if username.is_empty() {
         return Err(AppError::validation("Router username is required."));
     }
 
+    let password_supplied = payload.password.as_deref().is_some_and(|pw| !pw.is_empty());
     let password = match payload.password.as_deref() {
         Some(pw) if !pw.is_empty() => pw.to_string(),
         _ => existing
@@ -1186,6 +1212,10 @@ fn build_profile_from_payload(
             .unwrap_or_default(),
     };
 
+    let read_password_supplied = payload
+        .read_password
+        .as_deref()
+        .is_some_and(|pw| !pw.is_empty());
     let (read_username, read_password) = if payload.clear_read_account.unwrap_or(false) {
         (None, None)
     } else {
@@ -1207,12 +1237,15 @@ fn build_profile_from_payload(
         (ru, rp)
     };
 
-    let specified_ca = payload
+    if payload
         .ca_cert_path
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(AppError::validation(
+            "Setting 'caCertPath' via the dashboard API is disabled; upload the CA certificate as PEM via POST /api/dashboard/ca.",
+        ));
+    }
 
     let pref = match payload.transport_preference.as_deref() {
         Some(s) if !s.trim().is_empty() => TransportPreference::parse_str(s)?,
@@ -1226,12 +1259,18 @@ fn build_profile_from_payload(
         .rest_protocol
         .as_deref()
         .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
         Some("http") => "http".to_string(),
         Some("https") => "https".to_string(),
-        _ => existing
+        Some(other) => {
+            return Err(AppError::validation(format!(
+                "Invalid restProtocol '{other}': must be 'https' or 'http'."
+            )));
+        }
+        None => existing
             .as_ref()
             .map(|e| e.rest.protocol.clone())
             .unwrap_or_else(|| "https".to_string()),
@@ -1273,10 +1312,11 @@ fn build_profile_from_payload(
                 .map(ToString::to_string)
                 .or_else(|| existing.as_ref().map(|e| e.rest.base_path.clone()))
                 .unwrap_or_else(|| "/rest".to_string()),
-            tls_verify: payload.rest_tls_verify.or(payload.tls_verify)
-                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.rest.tls_verify)),
-            ca_cert_path: specified_ca.clone()
-                .or_else(|| existing.as_ref().and_then(|e| e.rest.ca_cert_path.clone())),
+            tls_verify: payload
+                .rest_tls_verify
+                .or(payload.tls_verify)
+                .unwrap_or_else(|| existing.as_ref().map(|e| e.rest.tls_verify).unwrap_or(true)),
+            ca_cert_path: existing.as_ref().and_then(|e| e.rest.ca_cert_path.clone()),
             timeout_ms: payload.rest_timeout_ms
                 .or_else(|| existing.as_ref().map(|e| e.rest.timeout_ms))
                 .unwrap_or(30_000),
@@ -1291,16 +1331,20 @@ fn build_profile_from_payload(
             port: payload
                 .api_port
                 .or_else(|| existing.as_ref().and_then(|e| e.api.port)),
-            tls_verify: payload.api_tls_verify.or(payload.tls_verify)
-                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.api.tls_verify)),
-            ca_cert_path: specified_ca
-                .or_else(|| existing.as_ref().and_then(|e| e.api.ca_cert_path.clone())),
+            tls_verify: payload
+                .api_tls_verify
+                .or(payload.tls_verify)
+                .unwrap_or_else(|| existing.as_ref().map(|e| e.api.tls_verify).unwrap_or(true)),
+            ca_cert_path: existing.as_ref().and_then(|e| e.api.ca_cert_path.clone()),
             timeout_ms: payload.api_timeout_ms
                 .or_else(|| existing.as_ref().map(|e| e.api.timeout_ms))
                 .unwrap_or(15_000),
         },
     };
     profile.validate()?;
+    if let Some(ref ex) = existing {
+        profile.ensure_credentials_resupplied(ex, password_supplied, read_password_supplied)?;
+    }
     Ok(profile)
 }
 
@@ -2028,16 +2072,23 @@ async fn post_policy_upsert(
         .ok()
         .and_then(|list| list.into_iter().find(|p| p.id == id));
 
+    let mut generated_to_return: Option<String> = None;
     let effective_tok: Option<String> = match raw_tok {
-        Some(t) if t.len() >= 12 => Some(t.to_string()),
+        Some(t) if (12..=256).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_graphic()) => {
+            Some(t.to_string())
+        }
         Some(_) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "Token must be at least 12 characters." })),
+                Json(serde_json::json!({ "error": "Token must be 12..=256 printable ASCII characters without spaces." })),
             )
                 .into_response()
         }
-        None if existing.is_none() => Some(random_hex_token(24)),
+        None if existing.is_none() => {
+            let g = random_hex_token(24);
+            generated_to_return = Some(g.clone());
+            Some(g)
+        }
         None => None,
     };
 
@@ -2047,27 +2098,7 @@ async fn post_policy_upsert(
         .unwrap_or(role != "admin");
     let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
 
-    if let Some(ref cur) = existing {
-        if cur.role == "admin" && cur.enabled && (role != "admin" || !enabled) {
-            if let Ok(all) = db.list_access_policies() {
-                let enabled_admins = all
-                    .iter()
-                    .filter(|p| p.enabled && p.role == "admin" && p.id != id)
-                    .count();
-                if enabled_admins == 0 {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "error": "Cannot disable or downgrade the last active admin token."
-                        })),
-                    )
-                        .into_response();
-                }
-            }
-        }
-    }
-
-    match db.upsert_access_policy(
+    match db.upsert_access_policy_checked(
         &id,
         label,
         role,
@@ -2077,7 +2108,9 @@ async fn post_policy_upsert(
     ) {
         Ok((summary, _)) => {
             let _ = db.set_setup_completed();
-            let _ = state.reload_security_from_db();
+            if let Err(e) = state.reload_security_from_db() {
+                return err_response(e);
+            }
             state.manager.audit_logger.record(McpAuditEntry {
                 ts: now_iso(),
                 router: None,
@@ -2097,7 +2130,7 @@ async fn post_policy_upsert(
                 Json(serde_json::json!({
                     "ok": true,
                     "policy": summary,
-                    "generatedToken": effective_tok,
+                    "generatedToken": generated_to_return,
                 })),
             )
                 .into_response()
@@ -2129,31 +2162,18 @@ async fn post_policy_toggle(
         )
             .into_response();
     };
-    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-    if !enabled {
-        if let Ok(all) = db.list_access_policies() {
-            if let Some(target) = all.iter().find(|p| p.id == id) {
-                if target.role == "admin" && target.enabled {
-                    let others = all
-                        .iter()
-                        .filter(|p| p.enabled && p.role == "admin" && p.id != id)
-                        .count();
-                    if others == 0 {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(serde_json::json!({
-                                "error": "Cannot disable the last active admin token."
-                            })),
-                        )
-                            .into_response();
-                    }
-                }
-            }
-        }
-    }
+    let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "'enabled' boolean is required." })),
+        )
+            .into_response();
+    };
     match db.set_access_policy_enabled(&id, enabled) {
         Ok(true) => {
-            let _ = state.reload_security_from_db();
+            if let Err(e) = state.reload_security_from_db() {
+                return err_response(e);
+            }
             (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
         }
         Ok(false) => (
@@ -2187,28 +2207,11 @@ async fn delete_policy(
         )
             .into_response();
     };
-    if let Ok(all) = db.list_access_policies() {
-        if let Some(target) = all.iter().find(|p| p.id == id) {
-            if target.role == "admin" && target.enabled {
-                let others = all
-                    .iter()
-                    .filter(|p| p.enabled && p.role == "admin" && p.id != id)
-                    .count();
-                if others == 0 {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "error": "Cannot delete the last active admin token."
-                        })),
-                    )
-                        .into_response();
-                }
-            }
-        }
-    }
     match db.delete_access_policy(&id) {
         Ok(true) => {
-            let _ = state.reload_security_from_db();
+            if let Err(e) = state.reload_security_from_db() {
+                return err_response(e);
+            }
             (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
         }
         Ok(false) => (
@@ -2314,6 +2317,26 @@ async fn post_settings(
         "trustedProxies",
     ] {
         if let Some(val) = obj.get(list_key) {
+            if !val.is_string() && !val.is_array() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("'{list_key}' must be a string or array of strings.")
+                    })),
+                )
+                    .into_response();
+            }
+            if let Some(arr) = val.as_array() {
+                if arr.iter().any(|x| !x.is_string()) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": format!("All entries in '{list_key}' must be strings.")
+                        })),
+                    )
+                        .into_response();
+                }
+            }
             let items = parse_string_list_val(Some(val));
             if matches!(
                 list_key,
@@ -2324,12 +2347,15 @@ async fn post_settings(
                 }
             }
             if list_key == "allowedHosts" {
-                let test_rt = GatewayRuntimeConfig {
+                let mut test_rt = GatewayRuntimeConfig {
                     http_host: state.base_http_host.clone(),
+                    allow_insecure_no_auth: state.allow_insecure_no_auth,
                     allowed_hosts: items.clone(),
-                    bearer_tokens: vec!["__check__".to_string()],
                     ..Default::default()
                 };
+                if !state.admin_digests.is_empty() {
+                    test_rt.bearer_tokens.push("__configured__".to_string());
+                }
                 if let Err(e) = build_host_validation_policy(&test_rt) {
                     return err_response(e);
                 }
@@ -2349,17 +2375,45 @@ async fn post_settings(
         "idsAutoBanEnabled",
         "idsAutoBanCrowdsecOnly",
     ] {
-        if let Some(v) = obj.get(bool_key).and_then(Value::as_bool) {
+        if let Some(val) = obj.get(bool_key) {
+            let Some(v) = val.as_bool() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("'{bool_key}' must be a boolean.") })),
+                )
+                    .into_response();
+            };
             patch.insert(bool_key.to_string(), Value::Bool(v));
         }
     }
-    if let Some(v) = obj.get("idsAutoBanCrowdSecOnly").and_then(Value::as_bool) {
+    if let Some(val) = obj.get("idsAutoBanCrowdSecOnly") {
+        let Some(v) = val.as_bool() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "'idsAutoBanCrowdSecOnly' must be a boolean." })),
+            )
+                .into_response();
+        };
         patch
             .entry("idsAutoBanCrowdsecOnly".to_string())
             .or_insert_with(|| Value::Bool(v));
     }
-    if let Some(v) = obj.get("watchIntervalSec").and_then(Value::as_u64) {
-        patch.insert("watchIntervalSec".to_string(), Value::Number(v.max(15).into()));
+    if let Some(val) = obj.get("watchIntervalSec") {
+        let Some(v) = val.as_u64() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "'watchIntervalSec' must be an integer between 15 and 3600." })),
+            )
+                .into_response();
+        };
+        if !(15..=3600).contains(&v) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "'watchIntervalSec' must be between 15 and 3600." })),
+            )
+                .into_response();
+        }
+        patch.insert("watchIntervalSec".to_string(), Value::Number(v.into()));
     }
     for str_key in ["idsAutoBanRouter", "idsAutoBanTimeout", "idsAutoBanMinSeverity"] {
         if let Some(v) = obj.get(str_key) {
@@ -2367,11 +2421,25 @@ async fn post_settings(
                 patch.insert(str_key.to_string(), Value::Null);
             } else if let Some(s) = v.as_str() {
                 let normalized = if str_key == "idsAutoBanMinSeverity" {
-                    crate::monitoring::normalize_ids_auto_ban_min_severity(s).to_string()
+                    let lower = s.trim().to_ascii_lowercase();
+                    if !matches!(lower.as_str(), "critical" | "warning" | "medium" | "high") {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({ "error": "Invalid 'idsAutoBanMinSeverity': expected 'critical' or 'warning'." })),
+                        )
+                            .into_response();
+                    }
+                    crate::monitoring::normalize_ids_auto_ban_min_severity(&lower).to_string()
                 } else {
                     s.trim().to_string()
                 };
                 patch.insert(str_key.to_string(), Value::String(normalized));
+            } else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("'{str_key}' must be a string or null.") })),
+                )
+                    .into_response();
             }
         }
     }

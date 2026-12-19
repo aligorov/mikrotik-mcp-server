@@ -16,7 +16,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       exit 1; \
     fi && \
     RUST_TARGET="$(uname -m)-unknown-linux-musl" && \
-    RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target "$RUST_TARGET" --bin mikrotik-mcp-gateway && \
+    RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target "$RUST_TARGET" --features container --bin mikrotik-mcp-gateway && \
     BIN_PATH="target/${RUST_TARGET}/release/mikrotik-mcp-gateway" && \
     if readelf -l "$BIN_PATH" | grep -q 'INTERP'; then \
       echo "ERROR: Binary has PT_INTERP (dynamically linked); refusing FROM scratch image!" >&2; \
@@ -40,7 +40,7 @@ RUN mkdir -p /rootfs/app/config /rootfs/app/data/snapshots /rootfs/tmp /rootfs/e
 
 FROM scratch
 
-ARG APP_VERSION=3.0.2
+ARG APP_VERSION=3.0.3
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 
@@ -57,21 +57,8 @@ COPY --from=builder /rootfs /
 WORKDIR /app
 ENV PATH=/ \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
-    MCP_TRANSPORT=http \
-    MCP_HOST=0.0.0.0 \
-    MCP_PORT=3000 \
-    MCP_PATH=/mcp \
-    MCP_DB_PATH=/app/data/gateway.db \
-    MCP_INCIDENTS_DB_PATH=/app/data/incidents.db \
-    MCP_AUDIT_LOG_PATH=/app/data/mcp-audit.jsonl \
-    MCP_SNAPSHOT_DIR=/app/data/snapshots \
-    MIKROTIK_ROUTER_AUDIT_LOG=true \
-    MIKROTIK_ROUTER_LOG_MARKERS=true \
     TMPDIR=/tmp \
-    SQLITE_TMPDIR=/tmp \
-    MCP_HEALTH_STATE_FILE=/tmp/mcp-gateway.health \
-    MCP_CONTAINER_MODE=true \
-    TZ=UTC
+    SQLITE_TMPDIR=/tmp
 
 STOPSIGNAL SIGTERM
 USER 10001:10001

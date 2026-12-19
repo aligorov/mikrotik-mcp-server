@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -180,6 +180,14 @@ struct ActiveSession {
 }
 
 #[derive(Debug, Clone)]
+pub struct CachedPolicyDigest {
+    pub id: String,
+    pub role: String,
+    pub deny_power_actions: bool,
+    pub digest: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
 pub struct RuntimeHttpSecurity {
     pub host_policy: HostValidationPolicy,
     pub allowed_origins: HashSet<String>,
@@ -190,6 +198,8 @@ pub struct RuntimeHttpSecurity {
     pub auth_required: bool,
     pub global_read_only: bool,
     pub global_deny_power: bool,
+    pub db_bootstrapped: bool,
+    pub cached_policies: Vec<CachedPolicyDigest>,
 }
 
 pub struct GatewayHttpState {
@@ -212,13 +222,14 @@ impl GatewayHttpState {
         let Some(db) = &self.manager.db else {
             return Ok(());
         };
-        let Some(s) = db.get_persisted_settings() else {
+        let Some(s) = db.get_persisted_settings_checked()? else {
             return Ok(());
         };
         let mut rt = GatewayRuntimeConfig {
             http_host: self.base_http_host.clone(),
-            allow_insecure_no_auth: s.allow_insecure_no_auth || self.allow_insecure_no_auth,
-            allowed_hosts: s.allowed_hosts,
+            // Never allow SQLite settings to disable auth at runtime; only startup config may do so.
+            allow_insecure_no_auth: self.allow_insecure_no_auth,
+            allowed_hosts: s.allowed_hosts.clone(),
             ..Default::default()
         };
         if !self.admin_digests.is_empty() {
@@ -231,8 +242,26 @@ impl GatewayHttpState {
             .map(|o| o.trim_end_matches('/').to_string())
             .filter(|v| !v.is_empty())
             .collect();
+        let db_bootstrapped = db.is_bootstrapped();
+        let cached_policies = db
+            .list_enabled_policy_digests()?
+            .into_iter()
+            .map(|(id, role, deny_power_actions, digest)| CachedPolicyDigest {
+                id,
+                role,
+                deny_power_actions,
+                digest,
+            })
+            .collect();
         let auth_required = !rt.allow_insecure_no_auth;
-        let mut guard = self.security.write().unwrap();
+        self.manager.audit_logger.refresh_router_logging_from_db(db);
+        let _ = self.manager.fleet_watcher.configure(
+            Some(s.watch_enabled),
+            Some(s.watch_interval_sec.clamp(15, 3600)),
+            None,
+            None,
+        );
+        let mut guard = self.security.write().unwrap_or_else(|e| e.into_inner());
         *guard = RuntimeHttpSecurity {
             host_policy,
             allowed_origins,
@@ -243,6 +272,8 @@ impl GatewayHttpState {
             auth_required,
             global_read_only: s.read_only_mode,
             global_deny_power: s.deny_power_actions,
+            db_bootstrapped: db_bootstrapped || guard.db_bootstrapped,
+            cached_policies,
         };
         Ok(())
     }
@@ -357,7 +388,14 @@ pub fn check_bearer_auth(
     allowed_scopes: &[&str],
     is_jsonrpc: bool,
 ) -> Result<AuthContext, Response> {
-    let auth_required = state.security.read().unwrap().auth_required;
+    let (auth_required, db_bootstrapped, cached_policies) = {
+        let sec = state.security.read().unwrap_or_else(|e| e.into_inner());
+        (
+            sec.auth_required,
+            sec.db_bootstrapped,
+            sec.cached_policies.clone(),
+        )
+    };
     if !auth_required {
         return Ok(AuthContext {
             client_id: "insecure-no-auth".to_string(),
@@ -378,13 +416,16 @@ pub fn check_bearer_auth(
         return Err(unauthorized_response("Empty Bearer token"));
     }
 
-    let auth_ctx = if state.manager.db.as_ref().is_some_and(|d| d.is_bootstrapped()) {
-        let Some(policy) = state
-            .manager
-            .db
-            .as_ref()
-            .and_then(|d| d.verify_bearer_token(token))
-        else {
+    let auth_ctx = if db_bootstrapped {
+        // Constant-time scan over in-memory cached SHA-256 digests (no blocking SQLite on hot path).
+        let cand = sha256_digest(token);
+        let mut matched: Option<CachedPolicyDigest> = None;
+        for pol in &cached_policies {
+            if bool::from(cand.ct_eq(&pol.digest)) && matched.is_none() {
+                matched = Some(pol.clone());
+            }
+        }
+        let Some(policy) = matched else {
             return Err(unauthorized_response("Invalid bearer token"));
         };
         let scope = match policy.role.as_str() {
@@ -532,20 +573,50 @@ async fn global_security_middleware(
     }
 
     // 2. Origin header validation
-    if !sec.allowed_origins.is_empty() {
-        if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            let norm = origin.trim_end_matches('/');
-            if !sec.allowed_origins.contains(norm) {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "error": { "code": -32000, "message": format!("Forbidden Origin: {origin}") },
-                        "id": null,
-                    })),
-                )
-                    .into_response();
-            }
+    if let Some(raw_origin) = headers.get(header::ORIGIN) {
+        let Ok(origin) = raw_origin.to_str() else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32000, "message": "Forbidden Origin: invalid header encoding" },
+                    "id": null,
+                })),
+            )
+                .into_response();
+        };
+        let norm = origin.trim_end_matches('/');
+        let allowed = if !sec.allowed_origins.is_empty() {
+            sec.allowed_origins.contains(norm)
+        } else if !sec.auth_required || req.uri().path().starts_with("/api/dashboard/setup") {
+            let host_hdr = headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            url::Url::parse(norm)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| {
+                    let origin_host_port = match u.port() {
+                        Some(p) => format!("{h}:{p}"),
+                        None => h.to_string(),
+                    };
+                    origin_host_port.eq_ignore_ascii_case(host_hdr)
+                        || h.eq_ignore_ascii_case(host_hdr.split(':').next().unwrap_or(""))
+                }))
+                .unwrap_or(false)
+        } else {
+            true
+        };
+        if !allowed {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32000, "message": format!("Forbidden Origin: {origin}") },
+                    "id": null,
+                })),
+            )
+                .into_response();
         }
     }
 
@@ -570,7 +641,17 @@ async fn global_security_middleware(
         }
     }
 
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.entry(header::HeaderName::from_static("x-content-type-options"))
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    h.entry(header::HeaderName::from_static("x-frame-options"))
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    h.entry(header::HeaderName::from_static("referrer-policy"))
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    h.entry(header::CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+    resp
 }
 
 async fn get_healthz(State(state): State<Arc<GatewayHttpState>>) -> impl IntoResponse {
@@ -616,6 +697,17 @@ async fn post_ingest_alerts(
         false,
     ) {
         return resp;
+    }
+
+    if !has_json_content_type(&headers) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Content-Type must be application/json",
+            })),
+        )
+            .into_response();
     }
 
     let payload: Value = match serde_json::from_slice(&body_bytes) {
@@ -682,7 +774,7 @@ fn resolve_access_mode(state: &GatewayHttpState, auth: &AuthContext) -> String {
     if auth.scopes.iter().any(|s| s == "mikrotik:read") {
         return "readonly".to_string();
     }
-    "admin".to_string()
+    "readonly".to_string()
 }
 
 struct StatelessGuard<'a>(&'a AtomicUsize);
@@ -690,6 +782,17 @@ impl Drop for StatelessGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+fn has_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+        })
 }
 
 async fn post_mcp(
@@ -725,6 +828,18 @@ async fn post_mcp(
             .into_response();
     }
 
+    if !has_json_content_type(&headers) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "error": { "code": -32000, "message": "Unsupported Media Type: Content-Type must be application/json" },
+                "id": null,
+            })),
+        )
+            .into_response();
+    }
+
     let payload: Value = match serde_json::from_slice(&body_bytes) {
         Ok(v) => v,
         Err(_) => {
@@ -750,21 +865,22 @@ async fn post_mcp(
         .get_effective_deny_power_actions(global_dp || auth.deny_power_actions);
     let use_sse_reply = !state.enable_json_response && accepts_sse;
 
+    let prev = state.active_stateless.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_STATELESS_REQUESTS {
+        state.active_stateless.fetch_sub(1, Ordering::AcqRel);
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "error": { "code": -32000, "message": "Too many active MCP requests" },
+                "id": null,
+            })),
+        )
+            .into_response();
+    }
+    let _active_guard = StatelessGuard(&state.active_stateless);
+
     if state.stateless_mode {
-        let prev = state.active_stateless.fetch_add(1, Ordering::AcqRel);
-        if prev >= MAX_STATELESS_REQUESTS {
-            state.active_stateless.fetch_sub(1, Ordering::AcqRel);
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "error": { "code": -32000, "message": "Too many active stateless requests" },
-                    "id": null,
-                })),
-            )
-                .into_response();
-        }
-        let _guard = StatelessGuard(&state.active_stateless);
         return dispatch_mcp_response(
             Arc::clone(&state.manager),
             access_mode,
@@ -829,18 +945,52 @@ async fn post_mcp(
     }
 
     if is_initialize_request_payload(&payload) {
+        const MAX_SESSIONS_PER_CLIENT: usize = 32;
         let new_sid = {
-            let mut guard = state.sessions.lock().unwrap();
+            let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let client_sessions = guard
+                .values()
+                .filter(|s| s.client_id == auth.client_id)
+                .count();
+            if client_sessions >= MAX_SESSIONS_PER_CLIENT {
+                if let Some(evict_id) = guard
+                    .iter()
+                    .filter(|(_, s)| s.client_id == auth.client_id && s.open_streams == 0)
+                    .min_by_key(|(_, s)| s.last_active)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&evict_id);
+                } else {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "error": { "code": -32000, "message": "Per-client session quota exceeded" },
+                            "id": null,
+                        })),
+                    )
+                        .into_response();
+                }
+            }
             if guard.len() >= MAX_SESSIONS {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "error": { "code": -32000, "message": "Too many open sessions" },
-                        "id": null,
-                    })),
-                )
-                    .into_response();
+                if let Some(evict_id) = guard
+                    .iter()
+                    .filter(|(_, s)| s.open_streams == 0)
+                    .min_by_key(|(_, s)| s.last_active)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&evict_id);
+                } else {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "error": { "code": -32000, "message": "Too many open sessions" },
+                            "id": null,
+                        })),
+                    )
+                        .into_response();
+                }
             }
             let sid = generate_uuid_v4();
             let now = Instant::now();
@@ -934,7 +1084,7 @@ async fn dispatch_mcp_response(
 
     let (tx, rx) = mpsc::unbounded_channel::<Value>();
     let tx_final = tx.clone();
-    tokio::spawn(async move {
+    let task_handle = tokio::spawn(async move {
         let session = McpSessionContext {
             access_mode,
             deny_power_actions,
@@ -944,8 +1094,16 @@ async fn dispatch_mcp_response(
             let _ = tx_final.send(reply);
         }
     });
+    struct AbortOnDrop(JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let abort_guard = Arc::new(AbortOnDrop(task_handle));
 
-    let stream = UnboundedReceiverStream::new(rx).map(|val| {
+    let stream = UnboundedReceiverStream::new(rx).map(move |val| {
+        let _keep = &abort_guard;
         let data = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
         Ok::<Event, Infallible>(Event::default().event("message").data(data))
     });
@@ -1011,9 +1169,23 @@ async fn get_mcp(State(state): State<Arc<GatewayHttpState>>, headers: HeaderMap)
         return (StatusCode::BAD_REQUEST, "Missing mcp-session-id header").into_response();
     };
 
+    const MAX_SSE_STREAMS_PER_SESSION: usize = 2;
+    const MAX_SSE_STREAMS_GLOBAL: usize = 128;
     let (tx, rx) = mpsc::unbounded_channel::<Value>();
     {
-        let mut guard = state.sessions.lock().unwrap();
+        let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let total_streams: usize = guard.values().map(|s| s.open_streams).sum();
+        if total_streams >= MAX_SSE_STREAMS_GLOBAL {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32000, "message": "Global SSE stream limit reached" },
+                    "id": null,
+                })),
+            )
+                .into_response();
+        }
         let Some(sess) = guard.get_mut(&sid) else {
             return (
                 StatusCode::NOT_FOUND,
@@ -1031,6 +1203,17 @@ async fn get_mcp(State(state): State<Arc<GatewayHttpState>>, headers: HeaderMap)
                 Json(serde_json::json!({
                     "jsonrpc": "2.0",
                     "error": { "code": -32001, "message": "Session not found" },
+                    "id": null,
+                })),
+            )
+                .into_response();
+        }
+        if sess.open_streams >= MAX_SSE_STREAMS_PER_SESSION {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32000, "message": "Session SSE stream limit reached" },
                     "id": null,
                 })),
             )
@@ -1169,14 +1352,22 @@ pub async fn start_http_gateway(
             || !readonly_digests.is_empty()
             || !ingest_digests.is_empty());
 
-    let stateless_mode = runtime.session_mode.as_deref() == Some("stateless")
-        || std::env::var("MCP_SESSION_MODE")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("stateless"));
-    let enable_json_response = runtime.json_response == Some(true)
-        || std::env::var("MCP_JSON_RESPONSE")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    let stateless_mode = runtime.session_mode.as_deref() == Some("stateless");
+    let enable_json_response = runtime.json_response == Some(true);
+
+    let initial_policies: Vec<CachedPolicyDigest> = manager
+        .db
+        .as_ref()
+        .and_then(|d| d.list_enabled_policy_digests().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, role, deny_power_actions, digest)| CachedPolicyDigest {
+            id,
+            role,
+            deny_power_actions,
+            digest,
+        })
+        .collect();
 
     let state = Arc::new(GatewayHttpState {
         manager,
@@ -1192,6 +1383,8 @@ pub async fn start_http_gateway(
             auth_required,
             global_read_only: runtime.read_only_mode,
             global_deny_power: runtime.deny_power_actions,
+            db_bootstrapped,
+            cached_policies: initial_policies,
         }),
         setup_lock: tokio::sync::Mutex::new(()),
         admin_digests,
@@ -1254,22 +1447,19 @@ pub async fn start_http_gateway(
         }
     }
 
-    let health_state_file = std::env::var("MCP_HEALTH_STATE_FILE")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let health_state_file = runtime.health_state_file.clone();
     if let Some(ref hf) = health_state_file {
-        let health_host = if matches!(runtime.http_host.as_str(), "::1" | "[::1]") {
-            "[::1]"
-        } else {
-            "127.0.0.1"
+        let health_addr = match local_addr.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => SocketAddr::from((Ipv4Addr::LOCALHOST, local_addr.port())),
+            IpAddr::V6(ip) if ip.is_unspecified() => SocketAddr::from((Ipv6Addr::LOCALHOST, local_addr.port())),
+            _ => local_addr,
         };
-        let url = format!("http://{health_host}:{}/healthz", local_addr.port());
-        let _ = fs::write(hf, url.as_bytes());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(hf, fs::Permissions::from_mode(0o600));
+        let url = format!("http://{health_addr}/healthz");
+        let result = write_health_state(hf, &url);
+        if cfg!(feature = "container") {
+            result?;
+        } else if let Err(err) = result {
+            eprintln!("[mikrotik-mcp-gateway] Warning: failed writing health state file: {err}");
         }
     }
 
@@ -1310,4 +1500,33 @@ pub async fn start_http_gateway(
         health_state_file,
         state,
     })
+}
+
+pub fn write_health_state(path: &str, state: &str) -> AppResult<()> {
+    use rand::RngCore;
+    use std::io::Write;
+
+    let mut nonce = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let temp_path = format!("{path}.tmp.{}", hex::encode(nonce));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // `create_new(true)` maps to O_CREAT | O_EXCL, which refuses to follow existing symlinks portably.
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp_path).map_err(|error| {
+        AppError::msg(format!("Unable to open gateway health state file: {error}"))
+    })?;
+    let result = file
+        .write_all(state.as_bytes())
+        .and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(&temp_path, path));
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(AppError::msg(format!("Unable to write gateway health state file: {error}")));
+    }
+    Ok(())
 }

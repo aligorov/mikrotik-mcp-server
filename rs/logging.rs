@@ -24,8 +24,17 @@ const MAX_OBJECT_KEYS: usize = 25;
 const MAX_DEPTH: usize = 4;
 
 static SENSITIVE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)password|secret|private[-_]?key|pre[-_]?shared[-_]?key|passphrase|token|api[-_]?key|md5[-_]?key|eab[-_]?hmac[-_]?key|psk|credential|auth|sensitive|community|webhook[-_]?url|(?:^|[-_])pin(?:$|[-_])")
+    Regex::new(r"(?i)password|passwd|pwd|passcode|secret|private[-_]?key|priv[-_]?key|wg[-_]?key|wep[-_]?key|wpa2?[-_]?key|encryption[-_]?key|signing[-_]?key|shared[-_]?key|hmac[-_]?key|pre[-_]?shared[-_]?key|passphrase|token|api[-_]?key|md5[-_]?key|eab[-_]?hmac[-_]?key|psk|credential|auth|sensitive|community|webhook[-_]?url|cookie|session[-_]?id|setup[-_]?code|recovery[-_]?code|jwt|totp|(?:^|[-_])(?:pin|otp|session)(?:$|[-_])")
         .expect("sensitive re")
+});
+
+static PEM_PRIVKEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
+        .expect("pem privkey re")
+});
+
+static COOKIE_HDR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b((?:Set-)?Cookie)\s*:\s*[^\r\n]+").expect("cookie hdr re")
 });
 
 static OPAQUE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -52,9 +61,27 @@ static FILE_APPEND_QUERY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^[?=]*(?:file|append)=").expect("file append q re"));
 
 pub static POWER_CMD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:^|[/\s;{":])sys(?:tem)?(?:/|\s+)(?:reb(?:oot)?|shut(?:down)?|reset-configuration)\b"#)
+    Regex::new(r#"(?i)(?:^|[/\s;{":])sys(?:tem)?(?:/|\s+)(?:reb(?:oot)?|shut(?:down)?|reset-c(?:onf(?:iguration)?)?)\b"#)
         .expect("power cmd re")
 });
+
+fn is_power_inducing_endpoint(raw_path: &str) -> bool {
+    let norm = raw_path
+        .trim()
+        .trim_matches('/')
+        .to_ascii_lowercase();
+    let norm = norm.strip_prefix("rest/").unwrap_or(&norm);
+    matches!(
+        norm,
+        "system/reboot"
+            | "system/shutdown"
+            | "system/reset-configuration"
+            | "system/backup/load"
+            | "system/package/update/install"
+            | "system/script/run"
+            | "import"
+    )
+}
 
 static ROS_DISK_LOG_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^([A-Za-z]{3}/\d{2}/\d{4}\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s+(.*)$")
@@ -97,6 +124,12 @@ fn redact_audit_text(raw: &str) -> String {
     };
     text = AUTH_HEADER_RE
         .replace_all(&text, "$1 [REDACTED]")
+        .into_owned();
+    text = COOKIE_HDR_RE
+        .replace_all(&text, "$1: [REDACTED]")
+        .into_owned();
+    text = PEM_PRIVKEY_RE
+        .replace_all(&text, "[REDACTED PEM PRIVATE KEY]")
         .into_owned();
     text = URL_USERINFO_RE
         .replace_all(&text, "${1}[REDACTED]@")
@@ -361,9 +394,10 @@ pub fn classify_tool_execution(tool_name: &str, raw_args: Option<&RosMap>) -> To
 
     if tool_name == "mikrotik_config_snapshots" {
         let action = args.opt_str("action").unwrap_or("list");
-        let is_fleet = args.bool_field("all_routers")
-            || args.opt_str("tag").is_some()
-            || args.arr_field("routers").is_some_and(|a| !a.is_empty());
+        let is_fleet = matches!(action, "capture" | "list")
+            && (args.bool_field("all_routers")
+                || args.opt_str("tag").is_some()
+                || args.arr_field("routers").is_some_and(|a| !a.is_empty()));
         let to_snap = args.opt_str("to_snapshot");
         let is_live_diff = action == "diff" && (to_snap.is_none() || to_snap == Some("live"));
         let mutating = action == "capture" || action == "delete" || is_live_diff;
@@ -558,7 +592,10 @@ pub fn classify_tool_execution(tool_name: &str, raw_args: Option<&RosMap>) -> To
         let clean_path = args.str_field("path").trim().trim_matches('/').to_string();
         let writes_file = args
             .obj_field("body")
-            .is_some_and(|b| b.keys().any(|k| FILE_APPEND_KEY_RE.is_match(k.trim())));
+            .is_some_and(|b| b.keys().any(|k| FILE_APPEND_KEY_RE.is_match(k.trim())))
+            || args
+                .obj_field("query_params")
+                .is_some_and(|q| q.keys().any(|k| FILE_APPEND_KEY_RE.is_match(k.trim())));
         let is_read_only = method == "GET"
             || (method == "POST"
                 && !writes_file
@@ -739,7 +776,7 @@ pub fn is_power_action_invocation(tool_name: &str, raw_args: Option<&RosMap>) ->
             if action == "reboot" || action == "shutdown" {
                 return true;
             }
-            if action == "upsert_script" || action == "upsert_scheduler" {
+            if matches!(action.as_str(), "upsert_script" | "upsert_scheduler" | "write_file") {
                 if POWER_CMD_RE.is_match(args.str_field("contents")) {
                     return true;
                 }
@@ -752,7 +789,8 @@ pub fn is_power_action_invocation(tool_name: &str, raw_args: Option<&RosMap>) ->
             false
         }
         "mikrotik_rest_request" => {
-            if POWER_CMD_RE.is_match(args.str_field("path")) {
+            let path = args.str_field("path");
+            if POWER_CMD_RE.is_match(path) || is_power_inducing_endpoint(path) {
                 return true;
             }
             if let Some(b) = args.get("body") {
@@ -763,7 +801,8 @@ pub fn is_power_action_invocation(tool_name: &str, raw_args: Option<&RosMap>) ->
             false
         }
         "mikrotik_api_command" => {
-            if POWER_CMD_RE.is_match(args.str_field("command")) {
+            let cmd = args.str_field("command");
+            if POWER_CMD_RE.is_match(cmd) || is_power_inducing_endpoint(cmd) {
                 return true;
             }
             if let Some(p) = args.get("params") {
@@ -968,8 +1007,8 @@ struct LoggerInner {
 
 pub struct McpAuditLogger {
     pub audit_log_path: Option<String>,
-    pub router_audit_log: bool,
-    pub router_log_markers: bool,
+    router_audit_log: std::sync::atomic::AtomicBool,
+    router_log_markers: std::sync::atomic::AtomicBool,
     inner: Mutex<LoggerInner>,
     ensure_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
@@ -978,8 +1017,8 @@ impl McpAuditLogger {
     pub fn new(cfg: McpAuditLoggerConfig) -> Self {
         Self {
             audit_log_path: cfg.audit_log_path,
-            router_audit_log: cfg.router_audit_log,
-            router_log_markers: cfg.router_log_markers,
+            router_audit_log: std::sync::atomic::AtomicBool::new(cfg.router_audit_log),
+            router_log_markers: std::sync::atomic::AtomicBool::new(cfg.router_log_markers),
             inner: Mutex::new(LoggerInner {
                 memory_entries: Vec::new(),
                 ensured_routers: HashSet::new(),
@@ -992,9 +1031,27 @@ impl McpAuditLogger {
     }
 
     pub fn invalidate_router(&self, router_id: &str) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.ensured_routers.remove(router_id);
         guard.failed_cooldown_until.remove(router_id);
+        self.ensure_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(router_id);
+    }
+
+    pub fn is_router_audit_log_enabled(&self) -> bool {
+        self.router_audit_log
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn refresh_router_logging_from_db(&self, db: &crate::storage::GatewayDatabase) {
+        if let Ok(Some(s)) = db.get_persisted_settings_checked() {
+            self.router_audit_log
+                .store(s.router_audit_log, std::sync::atomic::Ordering::Release);
+            self.router_log_markers
+                .store(s.router_log_markers, std::sync::atomic::Ordering::Release);
+        }
     }
 
     pub fn record(&self, mut entry: McpAuditEntry) -> McpAuditEntry {
@@ -1022,7 +1079,19 @@ impl McpAuditLogger {
         let entry_val = serde_json::to_value(&entry).unwrap_or(Value::Null);
         let sanitized_val = sanitize_audit_value(&entry_val, None, 0);
         let mut safe_entry: McpAuditEntry =
-            serde_json::from_value(sanitized_val).unwrap_or(entry);
+            serde_json::from_value(sanitized_val).unwrap_or_else(|_| McpAuditEntry {
+                ts: entry.ts,
+                router: entry.router,
+                protocol: entry.protocol,
+                tool: entry.tool,
+                action: entry.action,
+                target: Some("[REDACTED]".to_string()),
+                mutating: entry.mutating,
+                status: trusted_status.clone(),
+                duration_ms: entry.duration_ms,
+                args: None,
+                error: Some("[REDACTED: audit sanitization fallback]".to_string()),
+            });
         safe_entry.status = trusted_status;
 
         let mut guard = self.inner.lock().unwrap();
@@ -1137,7 +1206,10 @@ impl McpAuditLogger {
         manager: &RouterManager,
         router_id: Option<&str>,
     ) {
-        if !self.router_audit_log {
+        if !self
+            .router_audit_log
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return;
         }
         let Ok(profile) = manager.registry.resolve(router_id) else {
@@ -1424,7 +1496,10 @@ impl McpAuditLogger {
         status: &str,
         error: Option<&str>,
     ) {
-        if !self.router_log_markers {
+        if !self
+            .router_log_markers
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return;
         }
         let meta_obj = serde_json::json!({
@@ -1454,7 +1529,11 @@ impl McpAuditLogger {
             parts.push(format!("err={e}"));
         }
 
-        let mut message = parts.join(" ").replace(['\r', '\n'], " ");
+        let mut message: String = parts
+            .join(" ")
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
         if message.chars().count() > 240 {
             let pref: String = message.chars().take(237).collect();
             message = format!("{pref}...");

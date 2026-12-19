@@ -13,8 +13,12 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 static READONLY_SECRET_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:password|secret|private[-_]?key|pre[-_]?shared[-_]?key|wpa2?[-_]pre[-_]shared[-_]key|passphrase|export[-_]passphrase|eab[-_]hmac[-_]key|auth[-_]?key|tcp[-_]md5[-_]key|authentication[-_]password|encryption[-_]password|key[-_]passphrase|(?:trap[-_])?community|ipsec[-_]secret|pin)$")
+    Regex::new(r"(?i)^(?:password|secret|private[-_]?key|pre[-_]?shared[-_]?key|wpa2?[-_]pre[-_]shared[-_]key|passphrase|export[-_]passphrase|eab[-_]hmac[-_]key|auth[-_]?key|tcp[-_]md5[-_]key|authentication[-_]password|encryption[-_]password|key[-_]passphrase|(?:trap[-_])?community|ipsec[-_]secret|pin|webhook[-_]?(?:secret|url)|api[-_]?key|token|psk|client[-_]?secret|radius[-_]?secret|ssh[-_]?key|contents|source|on[-_]event)$")
         .expect("readonly secret re")
+});
+
+static FENCED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)(```json\s*\n)(.*?)(\n```)").expect("fenced json re")
 });
 
 static MD_LINE_KV_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -78,6 +82,17 @@ fn redact_readonly_tool_result(
                 }
             }
         }
+        block.text = FENCED_JSON_RE
+            .replace_all(&block.text, |caps: &regex::Captures| {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&caps[2]) {
+                    let scrubbed = scrub_readonly_value(&parsed, 0, scrub_name_field);
+                    if let Ok(pretty) = serde_json::to_string_pretty(&scrubbed) {
+                        return format!("{}{}{}", &caps[1], pretty, &caps[3]);
+                    }
+                }
+                caps[0].to_string()
+            })
+            .into_owned();
         block.text = MD_LINE_KV_RE
             .replace_all(&block.text, |caps: &regex::Captures| {
                 let key = &caps[2];
@@ -111,7 +126,11 @@ fn check_readonly_snapshot_guard(
     if args.bool_field("show_sensitive") {
         return Some("Access denied: 'show_sensitive=true' requires admin scope.".to_string());
     }
-    let router_id = resolved_router.filter(|r| manager.registry.has(r))?;
+    let Some(router_id) = resolved_router.filter(|r| manager.registry.has(r)) else {
+        return Some(
+            "Access denied: unable to verify snapshot sensitivity for readonly scope.".to_string(),
+        );
+    };
     let mut ids_to_check = Vec::new();
     if action == "read" {
         ids_to_check.push(args.opt_str("snapshot_id").unwrap_or("latest"));
@@ -201,6 +220,9 @@ fn jsonrpc_err(id: Value, code: i64, message: impl Into<String>) -> Value {
     })
 }
 
+const MAX_JSONRPC_BATCH: usize = 32;
+const MAX_BATCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 pub async fn handle_jsonrpc_payload(
     manager: &Arc<RouterManager>,
     session: &McpSessionContext,
@@ -210,9 +232,26 @@ pub async fn handle_jsonrpc_payload(
         if batch.is_empty() {
             return Some(jsonrpc_err(Value::Null, -32600, "Invalid Request: empty batch"));
         }
+        if batch.len() > MAX_JSONRPC_BATCH {
+            return Some(jsonrpc_err(
+                Value::Null,
+                -32600,
+                format!("Invalid Request: batch exceeds maximum of {MAX_JSONRPC_BATCH} items"),
+            ));
+        }
         let mut replies = Vec::with_capacity(batch.len());
+        let mut total_bytes: usize = 2;
         for item in batch {
             if let Some(resp) = handle_single_jsonrpc(manager, session, item).await {
+                let sz = serde_json::to_vec(&resp).map(|v| v.len()).unwrap_or(0);
+                total_bytes = total_bytes.saturating_add(sz + 1);
+                if total_bytes > MAX_BATCH_RESPONSE_BYTES {
+                    return Some(jsonrpc_err(
+                        Value::Null,
+                        -32000,
+                        "Response size limit exceeded for JSON-RPC batch",
+                    ));
+                }
                 replies.push(resp);
             }
         }
@@ -228,7 +267,10 @@ pub async fn handle_jsonrpc_payload(
 
 pub fn is_initialize_request_payload(payload: &Value) -> bool {
     match payload {
-        Value::Object(m) => m.get("method").and_then(Value::as_str) == Some("initialize"),
+        Value::Object(m) => {
+            m.get("method").and_then(Value::as_str) == Some("initialize")
+                && m.get("id").is_some_and(|id| !id.is_null())
+        }
         Value::Array(arr) => arr.iter().any(|item| {
             item.as_object()
                 .and_then(|m| m.get("method"))

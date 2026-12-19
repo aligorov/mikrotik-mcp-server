@@ -234,7 +234,7 @@ impl RouterManager {
     }
 
     pub fn warm_audit_logging(self: &Arc<Self>) {
-        if !self.audit_logger.router_audit_log {
+        if !self.audit_logger.is_router_audit_log_enabled() {
             return;
         }
         for profile in self.registry.list() {
@@ -608,13 +608,12 @@ impl RouterManager {
         if session_mode == "readonly" {
             return "readonly";
         }
-        if self
-            .db
-            .as_ref()
-            .and_then(|d| d.get_persisted_settings())
-            .is_some_and(|s| s.read_only_mode)
-        {
-            return "readonly";
+        if let Some(db) = &self.db {
+            match db.get_persisted_settings_checked() {
+                Ok(Some(s)) if s.read_only_mode => return "readonly",
+                Ok(_) => {}
+                Err(_) => return "readonly",
+            }
         }
         "admin"
     }
@@ -623,10 +622,14 @@ impl RouterManager {
         if default_deny {
             return true;
         }
-        self.db
-            .as_ref()
-            .and_then(|d| d.get_persisted_settings())
-            .is_some_and(|s| s.deny_power_actions)
+        if let Some(db) = &self.db {
+            match db.get_persisted_settings_checked() {
+                Ok(Some(s)) => return s.deny_power_actions,
+                Ok(None) => return false,
+                Err(_) => return true,
+            }
+        }
+        false
     }
 
     pub async fn close_all(&self) {

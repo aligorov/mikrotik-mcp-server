@@ -24,7 +24,7 @@ Open [the local dashboard](http://127.0.0.1:3000/dashboard) from the Docker host
 3. Select **Save setup** and copy the Admin Bearer token displayed in the browser. Use that token to reconnect to the dashboard and authenticate to `/mcp`.
 4. Open **Settings & Routers** to manage router profiles, token roles and IP allowlists.
 
-The gateway stores router profiles, settings and Bearer token hashes in SQLite. It removes `setup-code.txt` after successful setup. Keep the existing `mcp-data` volume when upgrading. An unconfigured `3.0.0` installation with its original automatic token opens the wizard after upgrade. A configured gateway continues to use its current Admin Bearer token. If an existing Docker Compose router profile refers to a CA under `/app/config`, keep its previous config mount until switching that profile to the uploaded SQLite CA in Settings.
+The container loads settings, router profiles and Bearer token hashes from `/app/data/gateway.db`. A fresh volume starts the dashboard and MCP endpoint on port `3000`, and the gateway removes `setup-code.txt` after successful setup. Keep the existing `mcp-data` volume when upgrading. An unconfigured `3.0.0` installation with its original automatic token opens the wizard after upgrade. A configured gateway continues to use its current Admin Bearer token. If an existing Docker Compose router profile refers to a CA under `/app/config`, keep its previous config mount until switching that profile to the uploaded SQLite CA in Settings.
 
 ## Quick Start (Claude Desktop / Cursor)
 
@@ -98,7 +98,7 @@ cargo test --test parity
 
 ### 1. Legacy startup options
 
-The following options apply to existing installations that supply settings or credentials at startup. For a fresh container, use the dashboard setup above.
+The following startup options apply to the native CLI build. Container installations use the SQLite settings and dashboard setup described above.
 
 - `--http` / `MCP_TRANSPORT=http` (default), `--host` (`MCP_HOST=127.0.0.1`), `--port` (`MCP_PORT=3000`), `--path` (`MCP_PATH=/mcp`), `--config` (`MIKROTIK_CONFIG_PATH`)
 - `--stdio` / `MCP_TRANSPORT=stdio` for local stdio MCP hosts

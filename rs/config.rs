@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
 use url::Url;
 
+pub const CONTAINER_DB_PATH: &str = "/app/data/gateway.db";
+pub const CONTAINER_HEALTH_STATE_FILE: &str = "/app/data/.mcp-gateway.health";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TransportPreference {
@@ -166,9 +169,7 @@ impl RouterProfile {
                 "Router ID must match [a-zA-Z0-9._-]+ (1..64 chars)",
             ));
         }
-        if self.host.trim().is_empty() {
-            return Err(AppError::validation("Router host/IP is required"));
-        }
+        let _ = crate::net_safety::validate_router_host(&self.host)?;
         if self.username.trim().is_empty() {
             return Err(AppError::validation("Router username is required"));
         }
@@ -183,9 +184,7 @@ impl RouterProfile {
         if self.rest.protocol != "https" && self.rest.protocol != "http" {
             return Err(AppError::validation("rest.protocol must be 'https' or 'http'"));
         }
-        if self.rest.base_path.trim().is_empty() {
-            return Err(AppError::validation("rest.basePath cannot be empty"));
-        }
+        let _ = crate::net_safety::validate_rest_base_path(&self.rest.base_path)?;
         if !(500..=120_000).contains(&self.rest.timeout_ms) {
             return Err(AppError::validation("rest.timeoutMs must be 500..120000"));
         }
@@ -194,6 +193,46 @@ impl RouterProfile {
         }
         if matches!(self.rest.port, Some(0)) || matches!(self.api.port, Some(0)) {
             return Err(AppError::validation("Port must be 1..65535"));
+        }
+        Ok(())
+    }
+
+    pub fn ensure_credentials_resupplied(
+        &self,
+        existing: &RouterProfile,
+        password_supplied: bool,
+        read_password_supplied: bool,
+    ) -> AppResult<()> {
+        let has_stored_secrets = (!existing.password.is_empty() && !password_supplied)
+            || (!existing.read_password.as_deref().unwrap_or("").is_empty()
+                && !read_password_supplied);
+        if !has_stored_secrets {
+            return Ok(());
+        }
+        let host_changed = self.host != existing.host;
+        let user_changed =
+            self.username != existing.username || self.read_username != existing.read_username;
+        let rest_port_changed = self.rest.resolved_port() != existing.rest.resolved_port();
+        let api_port_changed = self.api.resolved_port() != existing.api.resolved_port();
+        let tls_weakened = (self.rest.protocol == "http" && existing.rest.protocol == "https")
+            || (!self.api.tls && existing.api.tls)
+            || (!self.rest.tls_verify && existing.rest.tls_verify)
+            || (!self.api.tls_verify && existing.api.tls_verify)
+            || self.rest.ca_cert_path != existing.rest.ca_cert_path
+            || self.api.ca_cert_path != existing.api.ca_cert_path;
+        if host_changed || user_changed || rest_port_changed || api_port_changed || tls_weakened {
+            let extra = if existing.read_password.is_some() {
+                " and 'readPassword'"
+            } else {
+                ""
+            };
+            return Err(crate::errors::MikroTikError::gateway(format!(
+                "Changing host, port, username, CA certificate, or weakening TLS on existing router '{}' requires explicitly re-supplying 'password'{extra}.",
+                self.id
+            ))
+            .with_router(&self.id)
+            .with_hint("This prevents forwarding stored credentials to an unverified, changed, or plaintext endpoint.")
+            .into());
         }
         Ok(())
     }
@@ -280,6 +319,7 @@ pub struct GatewayRuntimeConfig {
     pub config_path: Option<String>,
     pub persist_path: Option<String>,
     pub db_path: Option<String>,
+    pub health_state_file: Option<String>,
     pub incidents_db_path: Option<String>,
     pub default_router: Option<String>,
     pub audit_log_path: Option<String>,
@@ -326,6 +366,7 @@ impl Default for GatewayRuntimeConfig {
             config_path: None,
             persist_path: None,
             db_path: None,
+            health_state_file: None,
             incidents_db_path: None,
             default_router: None,
             audit_log_path: None,
@@ -354,6 +395,46 @@ impl Default for GatewayRuntimeConfig {
             ids_auto_ban_min_severity: None,
         }
     }
+}
+
+impl GatewayRuntimeConfig {
+    pub fn for_container(allowed_hosts: Vec<String>) -> Self {
+        Self {
+            transport: "http".to_string(),
+            http_host: "0.0.0.0".to_string(),
+            allowed_hosts,
+            db_path: Some(CONTAINER_DB_PATH.to_string()),
+            health_state_file: Some(CONTAINER_HEALTH_STATE_FILE.to_string()),
+            audit_log_path: Some("/app/data/mcp-audit.jsonl".to_string()),
+            snapshot_dir: Some("/app/data/snapshots".to_string()),
+            router_audit_log: true,
+            router_log_markers: true,
+            ..Self::default()
+        }
+    }
+}
+
+pub(crate) fn validate_container_listener(transport: &str, path: &str) -> AppResult<()> {
+    match transport {
+        "stdio" => return Ok(()),
+        "http" => {}
+        _ => return Err(AppError::validation("SQLite transport must be http or stdio")),
+    }
+    if !path.starts_with('/')
+        || path.contains("//")
+        || path.as_bytes().iter().any(|&c| !c.is_ascii_graphic())
+        || path.contains(['{', '}', '?', '#', '\\'])
+        || path.split('/').any(|segment| segment.starts_with([':', '*']))
+    {
+        return Err(AppError::validation("SQLite httpPath must be a literal absolute HTTP path"));
+    }
+    let trimmed = path.trim_end_matches('/');
+    if matches!(trimmed, "/healthz" | "/dashboard" | "/api/ingest/alerts" | "/api/dashboard")
+        || trimmed.starts_with("/api/dashboard/")
+    {
+        return Err(AppError::validation("SQLite httpPath overlaps a gateway endpoint"));
+    }
+    Ok(())
 }
 
 static ENV_PLACEHOLDER_RE: LazyLock<Regex> =
@@ -620,6 +701,7 @@ pub fn load_gateway_runtime_config(argv: &[String]) -> AppResult<GatewayRuntimeC
         config_path,
         persist_path,
         db_path,
+        health_state_file: env_nonempty("MCP_HEALTH_STATE_FILE"),
         incidents_db_path,
         default_router,
         audit_log_path,
@@ -918,7 +1000,7 @@ fn load_profiles_from_env_hosts() -> AppResult<Vec<RouterProfile>> {
     let ca_cert_path = env_nonempty("MIKROTIK_CA_CERT_PATH");
     let tls_verify = parse_boolean_env(
         std::env::var("MIKROTIK_TLS_VERIFY").ok().as_deref(),
-        ca_cert_path.is_some(),
+        true,
     );
     let timeout_ms = env_nonempty("MIKROTIK_TIMEOUT_MS")
         .and_then(|s| s.parse::<u64>().ok())
@@ -1341,14 +1423,27 @@ impl RouterRegistry {
         } else {
             serde_yaml::to_string(&root_val).map_err(|e| AppError::msg(e.to_string()))?
         };
-        let tmp = format!("{target}.tmp.{}", std::process::id());
-        fs::write(&tmp, serialized.as_bytes()).map_err(|e| AppError::msg(e.to_string()))?;
+        use rand::RngCore;
+        use std::io::Write;
+        let mut nonce = [0u8; 8];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let tmp = format!("{target}.tmp.{}", hex::encode(nonce));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        fs::rename(&tmp, target).map_err(|e| AppError::msg(e.to_string()))?;
+        let mut file = opts.open(&tmp).map_err(|e| AppError::msg(e.to_string()))?;
+        let res = file
+            .write_all(serialized.as_bytes())
+            .and_then(|_| file.sync_all())
+            .and_then(|_| fs::rename(&tmp, target));
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(AppError::msg(e.to_string()));
+        }
         Ok(target.clone())
     }
 }
@@ -1363,10 +1458,16 @@ pub fn initialize_gateway_from_database(
         &runtime,
         apply_stored_transport_paths,
         || {
+            if cfg!(feature = "container") {
+                return Ok((Vec::new(), None));
+            }
             let env_reg = RouterRegistry::from_environment(&runtime)?;
             Ok((env_reg.list(), env_reg.get_default_router_id()))
         },
     )?;
+    if cfg!(feature = "container") {
+        validate_container_listener(&merged_runtime.transport, &merged_runtime.http_path)?;
+    }
     let persist_path = merged_runtime
         .persist_path
         .clone()

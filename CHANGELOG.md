@@ -2,6 +2,17 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [3.0.3] - 2026-12-19
+
+### Changed
+- **DB-only Container Mode (`--features container`)**: Container builds now load configuration, router profiles, and Bearer policies exclusively from `/app/data/gateway.db`, ignore conflicting env flags, validate listener `httpPath`, and store health state in `/app/data/.mcp-gateway.health`.
+
+### Security & Hardening
+- **Crash & Runtime Safety**: Prevented `read_snapshot_chunk` integer overflow panic, UTF-8 slice panic in `strip_ipv4_mapped_prefix`, and moved `env::set_var`/`remove_var` before Tokio runtime creation.
+- **Auth, RBAC & Power-Action Guards**: Removed `allowInsecureNoAuth` from MCP settings updates (and blocked DB-driven runtime auth disable), closed the `mikrotik_config_snapshots` fleet-flag `show_sensitive` bypass, masked webhook/CA secrets in `mikrotik_manage_gateway_policy`, blocked `import_dry_run` in read-only mode, routed generic REST/API reads through `RouterAccountRole::Read`, scrubbed fenced JSON blocks and `contents`/`source`/`on-event`, and hardened `denyPowerActions` (`saved_script` fail-closed, `backup/load`, `package/update/install`, `script/run`, `import`, `write_file`, `reset-conf`).
+- **SSRF, TLS & Credentials**: Added leaf module `rs/net_safety.rs` with IP canonicalization, transition-IPv6/private/metadata blocking, DNS-pinned outbound clients for webhooks and changelog feeds, `Policy::none()`, bounded bodies/caches, `channel` allowlisting, `RouterProfile::validate()` host/basePath checks, `caCertPath` disabled via dashboard/MCP, `tls_verify=true` defaults, shared `ensure_credentials_resupplied`, aligned Binary API custom CA semantics onto WebPKI roots, and `Content-Type`/`Origin` checks.
+- **DoS Limits, Policy Transactions & Headers**: Added JSON-RPC batch/size limits, Binary API word/item/non-canonical length limits + RAII `/cancel` drop guard, per-client session & SSE caps, `stdio` bounds, in-memory cached Bearer policy digests, transactional last-active-admin enforcement, strict `/api/dashboard/settings` validation with live watcher/audit reload, CSPRNG `0600` + `sync_all()` atomic writes, global security headers and SHA-256 `script-src` CSP, expanded audit redaction, and removed hardcoded `*.routingthecloud.com` defaults.
+
 ## [3.0.2] - 2026-12-09
 
 ### Fixed

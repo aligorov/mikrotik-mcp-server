@@ -628,6 +628,13 @@ async fn manage_router_profile(
     };
 
     let timeout_arg = args.u64_field("timeoutMs");
+    if args.opt_string("restCaCertPath").is_some() || args.opt_string("apiCaCertPath").is_some() {
+        return Err(AppError::validation(
+            "Setting 'restCaCertPath' or 'apiCaCertPath' via MCP is disabled; upload the CA certificate as PEM via POST /api/dashboard/ca.",
+        ));
+    }
+    let ca_rest = existing.as_ref().and_then(|e| e.rest.ca_cert_path.clone());
+    let ca_api = existing.as_ref().and_then(|e| e.api.ca_cert_path.clone());
     let merged = RouterProfile {
         id: id.to_string(),
         host,
@@ -659,9 +666,7 @@ async fn manage_router_profile(
                 "restTlsVerify",
                 existing.as_ref().map(|e| e.rest.tls_verify).unwrap_or(true),
             ),
-            ca_cert_path: args
-                .opt_string("restCaCertPath")
-                .or_else(|| existing.as_ref().and_then(|e| e.rest.ca_cert_path.clone())),
+            ca_cert_path: ca_rest,
             timeout_ms: timeout_arg
                 .or_else(|| existing.as_ref().map(|e| e.rest.timeout_ms))
                 .unwrap_or(30_000),
@@ -683,9 +688,7 @@ async fn manage_router_profile(
                 "apiTlsVerify",
                 existing.as_ref().map(|e| e.api.tls_verify).unwrap_or(true),
             ),
-            ca_cert_path: args
-                .opt_string("apiCaCertPath")
-                .or_else(|| existing.as_ref().and_then(|e| e.api.ca_cert_path.clone())),
+            ca_cert_path: ca_api,
             timeout_ms: timeout_arg
                 .map(|t| t.min(60_000))
                 .or_else(|| existing.as_ref().map(|e| e.api.timeout_ms))
@@ -695,38 +698,16 @@ async fn manage_router_profile(
     merged.validate()?;
 
     if let Some(ref ex) = existing {
-        let has_stored_secrets = (!ex.password.is_empty() && !args.contains_key("password"))
-            || (!ex.read_password.as_deref().unwrap_or("").is_empty()
-                && !args.contains_key("readPassword"));
-        if has_stored_secrets {
-            let host_changed = merged.host != ex.host;
-            let rest_port_changed = merged.rest.resolved_port() != ex.rest.resolved_port();
-            let api_port_changed = merged.api.resolved_port() != ex.api.resolved_port();
-            let tls_weakened = (merged.rest.protocol == "http" && ex.rest.protocol == "https")
-                || (!merged.api.tls && ex.api.tls)
-                || (!merged.rest.tls_verify && ex.rest.tls_verify)
-                || (!merged.api.tls_verify && ex.api.tls_verify)
-                || merged.rest.ca_cert_path != ex.rest.ca_cert_path
-                || merged.api.ca_cert_path != ex.api.ca_cert_path;
-            if host_changed || rest_port_changed || api_port_changed || tls_weakened {
-                let extra = if ex.read_password.is_some() {
-                    " and 'readPassword'"
-                } else {
-                    ""
-                };
-                return Err(MikroTikError::gateway(format!(
-                    "Changing host, port, CA certificate, or disabling TLS on existing router '{id}' requires explicitly re-supplying 'password'{extra}."
-                ))
-                .with_router(id)
-                .with_hint("This prevents forwarding stored credentials to an unverified or plaintext endpoint.")
-                .into());
-            }
-        }
+        merged.ensure_credentials_resupplied(
+            ex,
+            args.contains_key("password"),
+            args.contains_key("readPassword"),
+        )?;
     }
 
-    ctx.manager.invalidate_router(id).await;
     let make_default = args.bool_field("makeDefault");
     ctx.manager.registry.upsert(merged.clone(), make_default)?;
+    ctx.manager.invalidate_router(id).await;
 
     let mut data = sanitize_profile_for_output(
         &merged,
@@ -768,16 +749,21 @@ async fn manage_gateway_policy(
     if action == "get" {
         let profiles = db.list_router_profiles()?;
         let policies = db.list_access_policies()?;
-        let data = serde_json::json!({
-            "db_path": db.db_path,
+        let is_readonly = ctx.access_mode == "readonly";
+        let mut data = serde_json::json!({
             "bootstrapped": db.is_bootstrapped(),
             "bootstrap_source": db.get_schema_meta("bootstrap_source"),
             "bootstrap_completed": db.get_schema_meta("bootstrap_completed"),
             "default_router": db.get_default_router_id(),
             "routers_count": profiles.len(),
-            "settings": db.get_persisted_settings(),
+            "settings": db.get_persisted_settings().map(|s| s.sanitized_for_output()),
             "access_policies": policies,
         });
+        if !is_readonly {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("db_path".to_string(), Value::String(db.db_path.clone()));
+            }
+        }
         return Ok(build_single_result(
             "Gateway Policy & SQLite State",
             "gateway",
@@ -792,6 +778,11 @@ async fn manage_gateway_policy(
         let settings_patch = args.obj_field("settings").ok_or_else(|| {
             AppError::msg("'settings' object is required for action='update_settings'.")
         })?;
+        if settings_patch.contains_key("allowInsecureNoAuth") {
+            return Err(AppError::validation(
+                "'allowInsecureNoAuth' cannot be modified at runtime via MCP.",
+            ));
+        }
         let updated = db.update_persisted_settings_json(settings_patch)?;
         ctx.manager.reload_http_security()?;
         return Ok(build_single_result(
@@ -800,7 +791,7 @@ async fn manage_gateway_policy(
             "gateway",
             serde_json::json!({
                 "db_path": db.db_path,
-                "settings": updated,
+                "settings": updated.sanitized_for_output(),
             }),
             fmt,
             None,
@@ -818,7 +809,9 @@ async fn manage_gateway_policy(
         let deny_power = args.bool_field("deny_power_actions");
         let enabled = args.bool_or("enabled", true);
         let (summary, generated) =
-            db.upsert_access_policy(policy_id, label, role, token, deny_power, Some(enabled))?;
+            db.upsert_access_policy_checked(policy_id, label, role, token, deny_power, Some(enabled))?;
+        let _ = db.set_setup_completed();
+        ctx.manager.reload_http_security()?;
         let mut data = serde_json::json!({
             "db_path": db.db_path,
             "policy": summary,
@@ -845,6 +838,7 @@ async fn manage_gateway_policy(
     if action == "enable_token_policy" || action == "disable_token_policy" {
         let en = action == "enable_token_policy";
         let ok = db.set_access_policy_enabled(policy_id, en)?;
+        ctx.manager.reload_http_security()?;
         return Ok(build_single_result(
             &format!(
                 "Access Policy {}",
@@ -863,6 +857,7 @@ async fn manage_gateway_policy(
     }
 
     let removed = db.delete_access_policy(policy_id)?;
+    ctx.manager.reload_http_security()?;
     Ok(build_single_result(
         &format!("Access Policy Revoked ({policy_id})"),
         "gateway",

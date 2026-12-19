@@ -76,12 +76,15 @@ pub fn encode_word_length(len: usize) -> Vec<u8> {
 }
 
 pub fn encode_sentence(words: &[String]) -> Vec<u8> {
-    let total_cap: usize = words.iter().map(|w| w.len() + 5).sum::<usize>() + 1;
+    let total_cap: usize = words
+        .iter()
+        .fold(1usize, |acc, w| acc.saturating_add(w.len().saturating_add(5)));
     let mut out = Vec::with_capacity(total_cap);
     for w in words {
         let bytes = w.as_bytes();
-        out.extend_from_slice(&encode_word_length(bytes.len()));
-        out.extend_from_slice(bytes);
+        let capped = bytes.len().min(u32::MAX as usize);
+        out.extend_from_slice(&encode_word_length(capped));
+        out.extend_from_slice(&bytes[..capped]);
     }
     out.push(0x00);
     out
@@ -101,6 +104,9 @@ pub fn decode_word_length(buf: &[u8], offset: usize) -> Result<Option<(usize, us
         }
         let b1 = buf[offset + 1];
         let len = (((b0 & 0x3f) as usize) << 8) | (b1 as usize);
+        if len < 0x80 {
+            return Err("Non-canonical 2-byte RouterOS API word length".to_string());
+        }
         return Ok(Some((len, 2)));
     }
     if (b0 & 0xe0) == 0xc0 {
@@ -110,6 +116,9 @@ pub fn decode_word_length(buf: &[u8], offset: usize) -> Result<Option<(usize, us
         let len = (((b0 & 0x1f) as usize) << 16)
             | ((buf[offset + 1] as usize) << 8)
             | (buf[offset + 2] as usize);
+        if len < 0x4000 {
+            return Err("Non-canonical 3-byte RouterOS API word length".to_string());
+        }
         return Ok(Some((len, 3)));
     }
     if (b0 & 0xf0) == 0xe0 {
@@ -120,6 +129,9 @@ pub fn decode_word_length(buf: &[u8], offset: usize) -> Result<Option<(usize, us
             | ((buf[offset + 1] as usize) << 16)
             | ((buf[offset + 2] as usize) << 8)
             | (buf[offset + 3] as usize);
+        if len < 0x20_0000 {
+            return Err("Non-canonical 4-byte RouterOS API word length".to_string());
+        }
         return Ok(Some((len, 4)));
     }
     if b0 == 0xf0 {
@@ -132,6 +144,9 @@ pub fn decode_word_length(buf: &[u8], offset: usize) -> Result<Option<(usize, us
             buf[offset + 3],
             buf[offset + 4],
         ]) as usize;
+        if len < 0x1000_0000 {
+            return Err("Non-canonical 5-byte RouterOS API word length".to_string());
+        }
         return Ok(Some((len, 5)));
     }
     Err(format!("Invalid RouterOS API length prefix byte: 0x{b0:02x}"))
@@ -210,12 +225,19 @@ impl SentenceStreamParser {
                 break;
             }
 
-            self.current_sentence_bytes += word_len;
+            const MAX_SENTENCE_WORDS: usize = 4_096;
+            if self.current_words.len() >= MAX_SENTENCE_WORDS {
+                return Err(format!(
+                    "RouterOS API sentence exceeds {MAX_SENTENCE_WORDS} word safety limit"
+                ));
+            }
+            let word = String::from_utf8_lossy(&self.buffer[offset + bytes_read..word_end]).into_owned();
+            // Account for UTF-8 replacement expansion and per-String struct overhead.
+            let accounted = word.len().saturating_add(24);
+            self.current_sentence_bytes = self.current_sentence_bytes.saturating_add(accounted);
             if self.current_sentence_bytes > MAX_API_WORD_BYTES * 2 {
                 return Err("RouterOS API sentence exceeds 32 MiB safety limit".to_string());
             }
-
-            let word = String::from_utf8_lossy(&self.buffer[offset + bytes_read..word_end]).into_owned();
             self.current_words.push(word);
             offset = word_end;
         }

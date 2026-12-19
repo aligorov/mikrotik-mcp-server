@@ -781,6 +781,7 @@ async fn handle_validate_script(
             import_dry_run,
             protocol: req_proto,
             prefer_read_account: true,
+            allow_import_dry_run: ctx.access_mode != "readonly",
         },
     )
     .await?;
@@ -1574,6 +1575,7 @@ async fn handle_fleet_execute(
                         import_dry_run,
                         protocol: req_proto,
                         prefer_read_account: true,
+                        allow_import_dry_run: ctx.access_mode != "readonly",
                     },
                 )
                 .await;

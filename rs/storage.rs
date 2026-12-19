@@ -1,4 +1,4 @@
-use crate::config::{GatewayRuntimeConfig, RouterProfile};
+use crate::config::{validate_container_listener, GatewayRuntimeConfig, RouterProfile};
 use crate::errors::{AppError, AppResult};
 use crate::ros_val::now_iso;
 use rand::RngCore;
@@ -64,6 +64,8 @@ pub struct PersistedGatewaySettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_log_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub incidents_db_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub persist_path: Option<String>,
@@ -125,6 +127,7 @@ impl PersistedGatewaySettings {
             http_port: Some(rt.http_port),
             http_path: Some(rt.http_path.clone()),
             audit_log_path: rt.audit_log_path.clone(),
+            incidents_db_path: rt.incidents_db_path.clone(),
             snapshot_dir: rt.snapshot_dir.clone(),
             persist_path: rt.persist_path.clone(),
             root_ca_pem: None,
@@ -140,6 +143,47 @@ impl PersistedGatewaySettings {
             ids_auto_ban_crowdsec_only: rt.ids_auto_ban_crowdsec_only,
             ids_auto_ban_min_severity: rt.ids_auto_ban_min_severity.clone(),
         }
+    }
+
+    pub fn sanitized_for_output(&self) -> serde_json::Value {
+        let mut val = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        if let Some(obj) = val.as_object_mut() {
+            let secret_configured = obj
+                .remove("alertWebhookSecret")
+                .and_then(|v| v.as_str().map(|s| !s.is_empty()))
+                .unwrap_or(false);
+            obj.insert(
+                "alertWebhookSecretConfigured".to_string(),
+                serde_json::Value::Bool(secret_configured),
+            );
+            if let Some(raw_url) = obj.get("alertWebhookUrl").and_then(|v| v.as_str()) {
+                let redacted = match url::Url::parse(raw_url) {
+                    Ok(u)
+                        if u.username().is_empty()
+                            && u.password().is_none()
+                            && u.query().is_none()
+                            && (u.path().is_empty() || u.path() == "/") =>
+                    {
+                        format!("{}://{}", u.scheme(), u.host_str().unwrap_or(""))
+                    }
+                    Ok(u) => format!("{}://{}/[redacted]", u.scheme(), u.host_str().unwrap_or("")),
+                    Err(_) => "[redacted]".to_string(),
+                };
+                obj.insert(
+                    "alertWebhookUrl".to_string(),
+                    serde_json::Value::String(redacted),
+                );
+            }
+            let ca_configured = obj
+                .remove("rootCaPem")
+                .and_then(|v| v.as_str().map(|s| !s.trim().is_empty()))
+                .unwrap_or(false);
+            obj.insert(
+                "caCertConfigured".to_string(),
+                serde_json::Value::Bool(ca_configured),
+            );
+        }
+        val
     }
 }
 
@@ -582,6 +626,10 @@ impl GatewayDatabase {
         self.with_conn(Self::read_persisted_settings).ok().flatten()
     }
 
+    pub fn get_persisted_settings_checked(&self) -> AppResult<Option<PersistedGatewaySettings>> {
+        self.with_conn(Self::read_persisted_settings)
+    }
+
     fn write_persisted_settings(conn: &Connection, settings: &PersistedGatewaySettings) -> AppResult<()> {
         let now = now_iso();
         let json_str = serde_json::to_string(settings).map_err(|e| AppError::msg(e.to_string()))?;
@@ -636,7 +684,13 @@ impl GatewayDatabase {
         }
         let mut merged: PersistedGatewaySettings =
             serde_json::from_value(val).map_err(|e| AppError::validation(e.to_string()))?;
-        merged.watch_interval_sec = merged.watch_interval_sec.max(15);
+        merged.watch_interval_sec = merged.watch_interval_sec.clamp(15, 3600);
+        if merged.http_path.is_some() || merged.transport.is_some() || cfg!(feature = "container") {
+            validate_container_listener(
+                merged.transport.as_deref().unwrap_or("http"),
+                merged.http_path.as_deref().unwrap_or("/mcp"),
+            )?;
+        }
         Self::write_persisted_settings(conn, &merged)?;
         Ok(merged)
     }
@@ -817,25 +871,173 @@ impl GatewayDatabase {
         Ok((summary, generated_token))
     }
 
+    pub fn upsert_access_policy_checked(
+        &self,
+        id: &str,
+        label: Option<&str>,
+        role: &str,
+        token: Option<&str>,
+        deny_power_actions: bool,
+        enabled: Option<bool>,
+    ) -> AppResult<(AccessPolicySummary, Option<String>)> {
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(AppError::validation(
+                "Policy ID must match [A-Za-z0-9._-]{1,64}.",
+            ));
+        }
+        if let Some(raw) = token.map(str::trim).filter(|s| !s.is_empty()) {
+            if !(12..=256).contains(&raw.len()) || !raw.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(AppError::validation(
+                    "Token must be 12..=256 printable ASCII characters without spaces.",
+                ));
+            }
+        }
+        self.with_conn(|conn| {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            let existing: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT role, enabled FROM access_policies WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            let eff_enabled = enabled.unwrap_or(true);
+            if let Some((cur_role, cur_enabled)) = existing {
+                if cur_role == "admin" && cur_enabled == 1 && (role != "admin" || !eff_enabled) {
+                    let other_admins: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM access_policies WHERE enabled = 1 AND role = 'admin' AND id != ?1",
+                            [id],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| AppError::msg(e.to_string()))?;
+                    if other_admins == 0 {
+                        return Err(AppError::validation(
+                            "Cannot disable or downgrade the last active admin token.",
+                        ));
+                    }
+                }
+            }
+            let res = Self::write_access_policy(&tx, id, label, role, token, deny_power_actions, enabled)?;
+            tx.commit().map_err(|e| AppError::msg(e.to_string()))?;
+            Ok(res)
+        })
+    }
+
     pub fn set_access_policy_enabled(&self, id: &str, enabled: bool) -> AppResult<bool> {
         let now = now_iso();
         self.with_conn(|conn| {
-            let ch = conn
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            if !enabled {
+                let target: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT role, enabled FROM access_policies WHERE id = ?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| AppError::msg(e.to_string()))?;
+                if let Some((role, cur_en)) = target {
+                    if role == "admin" && cur_en == 1 {
+                        let others: i64 = tx
+                            .query_row(
+                                "SELECT COUNT(*) FROM access_policies WHERE enabled = 1 AND role = 'admin' AND id != ?1",
+                                [id],
+                                |r| r.get(0),
+                            )
+                            .map_err(|e| AppError::msg(e.to_string()))?;
+                        if others == 0 {
+                            return Err(AppError::validation(
+                                "Cannot disable the last active admin token.",
+                            ));
+                        }
+                    }
+                }
+            }
+            let ch = tx
                 .execute(
                     "UPDATE access_policies SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
                     params![i64::from(enabled), now, id],
                 )
                 .map_err(|e| AppError::msg(e.to_string()))?;
+            tx.commit().map_err(|e| AppError::msg(e.to_string()))?;
             Ok(ch > 0)
         })
     }
 
     pub fn delete_access_policy(&self, id: &str) -> AppResult<bool> {
         self.with_conn(|conn| {
-            let ch = conn
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            let target: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT role, enabled FROM access_policies WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            if let Some((role, cur_en)) = target {
+                if role == "admin" && cur_en == 1 {
+                    let others: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM access_policies WHERE enabled = 1 AND role = 'admin' AND id != ?1",
+                            [id],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| AppError::msg(e.to_string()))?;
+                    if others == 0 {
+                        return Err(AppError::validation(
+                            "Cannot delete the last active admin token.",
+                        ));
+                    }
+                }
+            }
+            let ch = tx
                 .execute("DELETE FROM access_policies WHERE id = ?1", [id])
                 .map_err(|e| AppError::msg(e.to_string()))?;
+            tx.commit().map_err(|e| AppError::msg(e.to_string()))?;
             Ok(ch > 0)
+        })
+    }
+
+    pub fn list_enabled_policy_digests(&self) -> AppResult<Vec<(String, String, bool, [u8; 32])>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, role, deny_power_actions, token_hash FROM access_policies WHERE enabled = 1",
+                )
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            let iter = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? == 1,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| AppError::msg(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in iter {
+                let (id, role, deny, hash_hex) = row.map_err(|e| AppError::msg(e.to_string()))?;
+                if let Ok(bytes) = hex::decode(&hash_hex) {
+                    if bytes.len() == 32 {
+                        let mut digest = [0u8; 32];
+                        digest.copy_from_slice(&bytes);
+                        out.push((id, role, deny, digest));
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -904,7 +1106,12 @@ impl GatewayDatabase {
     where
         F: FnOnce() -> AppResult<(Vec<RouterProfile>, Option<String>)>,
     {
-        if !self.is_bootstrapped() {
+        let bootstrapped = if cfg!(feature = "container") {
+            self.with_conn(|conn| Self::read_schema_meta(conn, "bootstrap_completed"))?.is_some()
+        } else {
+            self.is_bootstrapped()
+        };
+        if !bootstrapped {
             let (seeded_profiles, seeded_default) = load_env_and_file()?;
             let now = now_iso();
             let initial_settings = PersistedGatewaySettings::from_runtime(runtime);
@@ -965,7 +1172,7 @@ impl GatewayDatabase {
                 .config_path
                 .as_ref()
                 .map(|c| format!("file:{c}"))
-                .unwrap_or_else(|| "env".to_string());
+                .unwrap_or_else(|| if cfg!(feature = "container") { "defaults" } else { "env" }.to_string());
             self.set_schema_meta("bootstrap_completed", &now)?;
             self.set_schema_meta("bootstrap_source", &boot_src)?;
             let has_legacy_fallback = runtime.bearer_tokens.len() == 1
@@ -995,9 +1202,20 @@ impl GatewayDatabase {
             ));
         }
 
-        let db_settings = self
-            .get_persisted_settings()
-            .unwrap_or_else(|| PersistedGatewaySettings::from_runtime(runtime));
+        let db_settings = if cfg!(feature = "container") {
+            let settings = self.with_conn(Self::read_persisted_settings)?;
+            if let Some(settings) = settings {
+                settings
+            } else {
+                // Compatibility with an older database whose bootstrap marker predates runtime_settings.
+                let defaults = PersistedGatewaySettings::from_runtime(runtime);
+                self.save_persisted_settings(&defaults)?;
+                defaults
+            }
+        } else {
+            self.get_persisted_settings()
+                .unwrap_or_else(|| PersistedGatewaySettings::from_runtime(runtime))
+        };
         let db_profiles = self.list_router_profiles()?;
         let db_default = self.get_default_router_id();
 
@@ -1017,6 +1235,9 @@ impl GatewayDatabase {
             }
             if db_settings.audit_log_path.is_some() {
                 merged.audit_log_path = db_settings.audit_log_path;
+            }
+            if db_settings.incidents_db_path.is_some() {
+                merged.incidents_db_path = db_settings.incidents_db_path;
             }
             if db_settings.snapshot_dir.is_some() {
                 merged.snapshot_dir = db_settings.snapshot_dir;

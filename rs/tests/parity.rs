@@ -917,7 +917,7 @@ async fn test_http_gateway_e2e_with_mock_router() {
 
     // 8. Built-in --healthcheck CLI check against this live running gateway!
     let exe_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/mikrotik-mcp-gateway");
-    if exe_bin.exists() {
+    if !cfg!(feature = "container") && exe_bin.exists() {
         let port_str = gw.local_addr.port().to_string();
         let state_missing = dir.file("nonexistent.health");
         let tmp_isolated = dir.path.to_string_lossy().into_owned();
@@ -1685,3 +1685,6 @@ async fn test_binary_client_close_drains_inflight_commands() {
 
     server_task.abort();
 }
+
+#[path = "security_audit_tests.rs"]
+mod security_audit_tests;

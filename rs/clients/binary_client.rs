@@ -87,40 +87,56 @@ fn build_tls_connector(
             .with_no_client_auth()
     } else {
         let mut roots = RootCertStore::empty();
-        if root_ca_pem.is_some() || profile.api.ca_cert_path.is_some() {
+        // Always include WebPKI roots and append any custom CA (matching REST client semantics).
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let trimmed_root_ca = root_ca_pem.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed_root_ca.is_some() || profile.api.ca_cert_path.is_some() {
             let mut reader: Box<dyn std::io::BufRead> = if let Some(ca_path) = &profile.api.ca_cert_path {
+                let meta = std::fs::symlink_metadata(ca_path).map_err(|_| {
+                    MikroTikError::new(
+                        "Unable to read configured Binary API CA certificate.",
+                        MikroTikProtocol::Api,
+                    )
+                    .with_router(&profile.id)
+                })?;
+                if !meta.file_type().is_file() || meta.len() > 1024 * 1024 {
+                    return Err(MikroTikError::new(
+                        "Configured Binary API CA certificate path must be a regular file <= 1 MiB.",
+                        MikroTikProtocol::Api,
+                    )
+                    .with_router(&profile.id)
+                    .into());
+                }
                 let file = File::open(ca_path).map_err(|_| {
-                MikroTikError::new(
-                    "Unable to read configured Binary API CA certificate.",
-                    MikroTikProtocol::Api,
-                )
-                .with_router(&profile.id)
-                .with_hint("Check api.caCertPath points to a readable CA certificate file.")
+                    MikroTikError::new(
+                        "Unable to read configured Binary API CA certificate.",
+                        MikroTikProtocol::Api,
+                    )
+                    .with_router(&profile.id)
+                    .with_hint("Check api.caCertPath points to a readable CA certificate file.")
                 })?;
                 Box::new(BufReader::new(file))
             } else {
-                Box::new(root_ca_pem.unwrap_or_default().as_bytes())
+                Box::new(trimmed_root_ca.unwrap_or_default().as_bytes())
             };
             let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| {
+                .map_err(|_| {
                     MikroTikError::new(
-                        format!("Invalid Binary API CA certificate PEM: {e}"),
+                        "Invalid Binary API CA certificate PEM.",
                         MikroTikProtocol::Api,
                     )
                     .with_router(&profile.id)
                 })?;
             for c in certs {
-                roots.add(c).map_err(|e| {
+                roots.add(c).map_err(|_| {
                     MikroTikError::new(
-                        format!("Failed adding Binary API CA certificate: {e}"),
+                        "Failed adding Binary API CA certificate.",
                         MikroTikProtocol::Api,
                     )
                     .with_router(&profile.id)
                 })?;
             }
-        } else {
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         }
         builder.with_root_certificates(roots).with_no_client_auth()
     };
@@ -227,10 +243,24 @@ impl RouterOsBinaryClient {
         let alive = Arc::new(AtomicBool::new(true));
 
         let alive_w = Arc::clone(&alive);
+        let mux_w = Arc::clone(&mux);
+        let router_id_w = router_id.clone();
         tokio::spawn(async move {
             while let Some(frame) = write_rx.recv().await {
                 if writer.write_all(&frame).await.is_err() || writer.flush().await.is_err() {
                     alive_w.store(false, Ordering::Release);
+                    let werr = MikroTikError::new(
+                        "Binary API socket write failed",
+                        MikroTikProtocol::Api,
+                    )
+                    .with_router(&router_id_w);
+                    let mut guard = mux_w.lock().unwrap_or_else(|e| e.into_inner());
+                    for (_, tx) in guard.pending_by_tag.drain() {
+                        let _ = tx.send(Err(werr.clone()));
+                    }
+                    for tx in guard.untagged_queue.drain(..) {
+                        let _ = tx.send(Err(werr.clone()));
+                    }
                     break;
                 }
             }
@@ -393,11 +423,8 @@ impl RouterOsBinaryClient {
         .await;
 
         {
-            let mut guard = conn.mux.lock().unwrap();
+            let mut guard = conn.mux.lock().unwrap_or_else(|e| e.into_inner());
             guard.untagged_queue.retain(|c| !c.is_closed());
-            if !guard.untagged_queue.is_empty() {
-                let _ = guard.untagged_queue.pop_front();
-            }
         }
 
         match res {
@@ -517,7 +544,13 @@ impl RouterOsBinaryClient {
             .await?;
 
         if let Some(ret_hex) = login_res.done_attributes.get("ret") {
-            let challenge = hex::decode(ret_hex).unwrap_or_default();
+            let challenge = hex::decode(ret_hex).ok().filter(|b| !b.is_empty()).ok_or_else(|| {
+                MikroTikError::new(
+                    "Invalid empty or non-hex RouterOS /login challenge",
+                    MikroTikProtocol::Api,
+                )
+                .with_router(&self.profile.id)
+            })?;
             let mut hasher = Md5::new();
             hasher.update([0x00]);
             hasher.update(self.profile.password.as_bytes());
@@ -555,16 +588,47 @@ impl RouterOsBinaryClient {
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         {
-            let mut guard = conn.mux.lock().unwrap();
+            let mut guard = conn.mux.lock().unwrap_or_else(|e| e.into_inner());
             guard.pending_by_tag.insert(tag.clone(), tx);
         }
 
+        struct PendingTagGuard<'a> {
+            conn: &'a ActiveConnection,
+            tag: String,
+            cancel_tag: String,
+            completed: bool,
+        }
+        impl Drop for PendingTagGuard<'_> {
+            fn drop(&mut self) {
+                self.conn
+                    .mux
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending_by_tag
+                    .remove(&self.tag);
+                if !self.completed && self.conn.alive.load(Ordering::Acquire) {
+                    let _ = self.conn.send_bytes(encode_sentence(&[
+                        "/cancel".to_string(),
+                        format!("=tag={}", self.tag),
+                        format!(".tag={}", self.cancel_tag),
+                    ]));
+                }
+            }
+        }
+        let mut pending_guard = PendingTagGuard {
+            conn: &conn,
+            tag: tag.clone(),
+            cancel_tag: self.next_tag(),
+            completed: false,
+        };
+
         if let Err(e) = conn.send_bytes(encode_sentence(&words)) {
-            conn.mux.lock().unwrap().pending_by_tag.remove(&tag);
+            pending_guard.completed = true;
             return Err(e.with_router(&self.profile.id).into());
         }
 
         let outcome = tokio::time::timeout(Duration::from_millis(effective_timeout), async {
+            const MAX_API_ITEMS: usize = 100_000;
             let mut items = Vec::new();
             let mut empty = false;
             let mut trap_msg: Option<String> = None;
@@ -573,7 +637,16 @@ impl RouterOsBinaryClient {
             while let Some(evt) = rx.recv().await {
                 let sentence = evt?;
                 match sentence.reply_type {
-                    ReplyType::Re => items.push(sentence.attributes),
+                    ReplyType::Re => {
+                        if items.len() >= MAX_API_ITEMS {
+                            return Err(MikroTikError::new(
+                                format!("Binary API response exceeded {MAX_API_ITEMS} item limit"),
+                                MikroTikProtocol::Api,
+                            )
+                            .with_router(&self.profile.id));
+                        }
+                        items.push(sentence.attributes);
+                    }
                     ReplyType::Empty => empty = true,
                     ReplyType::Trap => {
                         trap_msg = Some(
@@ -613,20 +686,15 @@ impl RouterOsBinaryClient {
         })
         .await;
 
-        conn.mux.lock().unwrap().pending_by_tag.remove(&tag);
+        if outcome.is_ok() {
+            pending_guard.completed = true;
+        }
+        drop(pending_guard);
 
         match outcome {
             Ok(Ok(res)) => Ok(res),
             Ok(Err(e)) => Err(e.into()),
             Err(_) => {
-                if conn.alive.load(Ordering::Acquire) {
-                    let cancel_tag = self.next_tag();
-                    let _ = conn.send_bytes(encode_sentence(&[
-                        "/cancel".to_string(),
-                        format!("=tag={tag}"),
-                        format!(".tag={cancel_tag}"),
-                    ]));
-                }
                 Err(MikroTikError::new(
                     format!(
                         "Binary API command '{}' timed out after {effective_timeout}ms",

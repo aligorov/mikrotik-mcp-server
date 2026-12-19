@@ -6,12 +6,13 @@ use mikrotik_mcp_gateway::clients::{RouterManager, RouterManagerOptions};
 use mikrotik_mcp_gateway::config::{
     detect_linux_gateway_ip, initialize_gateway_from_database, load_gateway_runtime_config,
     parse_boolean_env, read_secret_env_or_file, split_env_host_entries, GatewayRuntimeConfig,
+    CONTAINER_HEALTH_STATE_FILE,
 };
 use mikrotik_mcp_gateway::logging::McpAuditLoggerConfig;
 use mikrotik_mcp_gateway::monitoring::{
     AlertIngestorOptions, FleetWatcherConfig, IdsAutoBanDefaults,
 };
-use mikrotik_mcp_gateway::server::http_gateway::start_http_gateway;
+use mikrotik_mcp_gateway::server::http_gateway::{start_http_gateway, write_health_state};
 use mikrotik_mcp_gateway::server::stdio_gateway::run_stdio_gateway;
 use mikrotik_mcp_gateway::server_version;
 use mikrotik_mcp_gateway::storage::GatewayDatabase;
@@ -53,6 +54,12 @@ fn resolve_gateway_db_path(runtime: &GatewayRuntimeConfig) -> String {
 }
 
 fn run_builtin_healthcheck() -> i32 {
+    if cfg!(feature = "container") {
+        let healthy = fs::read_to_string(CONTAINER_HEALTH_STATE_FILE)
+            .ok()
+            .is_some_and(|target| target.trim() == "stdio" || probe_http(target.trim(), true));
+        return if healthy { 0 } else { 1 };
+    }
     let tmp_dir = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
     let mut candidates = Vec::new();
     if let Ok(explicit) = std::env::var("MCP_HEALTH_STATE_FILE") {
@@ -91,13 +98,13 @@ fn run_builtin_healthcheck() -> i32 {
             .or_else(|| {
                 let db_path = std::env::var("MCP_DB_PATH")
                     .unwrap_or_else(|_| "/app/data/gateway.db".to_string());
-                GatewayDatabase::open(&db_path)
-                    .ok()
-                    .and_then(|db| {
-                        let p = db.get_persisted_settings().and_then(|s| s.http_port);
+                Path::new(&db_path).is_file().then_some(db_path).and_then(|p| {
+                    GatewayDatabase::open(&p).ok().and_then(|db| {
+                        let port = db.get_persisted_settings().and_then(|s| s.http_port);
                         db.close();
-                        p
+                        port
                     })
+                })
             })
             .unwrap_or(3000);
         let host = match std::env::var("MCP_HOST").unwrap_or_default().trim() {
@@ -107,15 +114,40 @@ fn run_builtin_healthcheck() -> i32 {
         target_url = Some(format!("http://{host}:{port}/healthz"));
     }
 
-    let Some(url_str) = target_url else {
-        return 1;
+    if target_url.is_some_and(|url| probe_http(&url, false)) {
+        0
+    } else {
+        1
+    }
+}
+
+fn probe_http(url: &str, container: bool) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
     };
-    let Ok(parsed) = Url::parse(&url_str) else {
-        return 1;
+    let Some(host) = parsed.host_str() else {
+        return false;
     };
-    let host = parsed.host_str().unwrap_or("127.0.0.1");
-    let port = parsed.port().unwrap_or(3000);
-    let path = parsed.path();
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    if container {
+        let loopback = match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => return false,
+        };
+        if parsed.path() != "/healthz"
+            || (!loopback && !enumerate_linux_local_ips().iter().any(|ip| ip == host))
+        {
+            return false;
+        }
+    }
+    let port = if container {
+        parsed.port_or_known_default().unwrap_or(80)
+    } else {
+        parsed.port().unwrap_or(3000)
+    };
     let addr_str = if host.starts_with('[') {
         format!("{host}:{port}")
     } else if host.contains(':') {
@@ -125,36 +157,33 @@ fn run_builtin_healthcheck() -> i32 {
     };
 
     let Ok(mut addrs) = addr_str.to_socket_addrs() else {
-        return 1;
+        return false;
     };
     let Some(sock_addr): Option<SocketAddr> = addrs.next() else {
-        return 1;
+        return false;
     };
     let timeout = Duration::from_secs(3);
     let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, timeout) else {
-        return 1;
+        return false;
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    let path = parsed.path();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr_str}\r\nConnection: close\r\n\r\n");
     if stream.write_all(req.as_bytes()).is_err() {
-        return 1;
+        return false;
     }
     let mut resp = [0u8; 256];
     let Ok(n) = stream.read(&mut resp) else {
-        return 1;
+        return false;
     };
     let head = String::from_utf8_lossy(&resp[..n]);
-    if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
-        0
-    } else {
-        1
-    }
+    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
 }
 
 fn enumerate_linux_local_ips() -> Vec<String> {
     let mut hosts = BTreeSet::new();
-    for def in ["127.0.0.1", "localhost", "[::1]", "*.routingthecloud.com"] {
+    for def in ["127.0.0.1", "localhost", "[::1]"] {
         hosts.insert(def.to_string());
     }
     if let Ok(trie) = fs::read_to_string("/proc/net/fib_trie") {
@@ -383,6 +412,18 @@ fn scrub_sensitive_process_env() {
 }
 
 fn print_help() {
+    if cfg!(feature = "container") {
+        eprintln!(
+            "MikroTik RouterOS 7.24+ MCP Gateway v{}\n\n\
+             The container loads its configuration from /app/data/gateway.db.\n\
+             Use /dashboard to complete setup and manage the gateway.\n\n\
+             --healthcheck    Probe the running gateway\n\
+             --version, -v    Show the version\n\
+             --help, -h       Show this help",
+            server_version()
+        );
+        return;
+    }
     eprintln!(
         "MikroTik RouterOS 7.24+ MCP Gateway (mikrotik-mcp-gateway) v{}
 
@@ -437,34 +478,26 @@ fn main() {
         std::process::exit(0);
     }
 
-    let container_mode = args.iter().any(|a| a == "--entrypoint")
-        || parse_boolean_env(std::env::var("MCP_CONTAINER_MODE").ok().as_deref(), false);
+    let db_only_container = cfg!(feature = "container");
+    let legacy_container_mode = !db_only_container
+        && (args.iter().any(|a| a == "--entrypoint")
+            || parse_boolean_env(std::env::var("MCP_CONTAINER_MODE").ok().as_deref(), false));
 
-    if container_mode {
+    if legacy_container_mode {
         if let Err(e) = prepare_container_environment() {
             eprintln!("[entrypoint] ERROR: {e}");
             std::process::exit(1);
         }
     }
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(8)
-        .enable_all()
-        .build()
-        .expect("Failed building Tokio runtime");
-
-    if let Err(err) = rt.block_on(async_main(args, container_mode)) {
-        eprintln!("[mikrotik-mcp-gateway] Fatal startup error: {err}");
-        std::process::exit(1);
-    }
-}
-
-async fn async_main(
-    args: Vec<String>,
-    container_mode: bool,
-) -> mikrotik_mcp_gateway::errors::AppResult<()> {
-    let initial_runtime = load_gateway_runtime_config(&args)?;
+    let db_only_container = cfg!(feature = "container");
+    let initial_runtime = match initial_runtime(&args) {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("[mikrotik-mcp-gateway] Fatal startup error: {err}");
+            std::process::exit(1);
+        }
+    };
     let db_path = resolve_gateway_db_path(&initial_runtime);
 
     if args.iter().any(|a| a == "--container-ready") {
@@ -472,10 +505,7 @@ async fn async_main(
             Ok(db) => {
                 let ok = db.is_bootstrapped();
                 db.close();
-                if !ok {
-                    std::process::exit(1);
-                }
-                return Ok(());
+                std::process::exit(if ok { 0 } else { 1 });
             }
             Err(_) => std::process::exit(1),
         }
@@ -491,30 +521,83 @@ async fn async_main(
             })
             .unwrap_or(initial_runtime.http_port);
         println!("{port}");
-        return Ok(());
+        return;
     }
 
-    let strip_env = container_mode
+    let strip_env = legacy_container_mode
         && parse_boolean_env(std::env::var("MCP_STRIP_ENV").ok().as_deref(), false);
 
-    let is_container_run = args.iter().any(|a| a == "--container-run") || strip_env;
+    let is_container_run =
+        db_only_container || args.iter().any(|a| a == "--container-run") || strip_env;
+    if db_only_container && !args.iter().any(|a| a == "--container-import") {
+        match fs::remove_file(CONTAINER_HEALTH_STATE_FILE) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                eprintln!("[mikrotik-mcp-gateway] Fatal startup error: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     let (db, runtime, registry, bootstrapped_now) =
-        initialize_gateway_from_database(initial_runtime, &db_path, is_container_run)?;
+        match initialize_gateway_from_database(initial_runtime, &db_path, is_container_run) {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("[mikrotik-mcp-gateway] Fatal startup error: {err}");
+                std::process::exit(1);
+            }
+        };
 
     if args.iter().any(|a| a == "--container-import") {
         db.close();
-        return Ok(());
+        return;
     }
 
+    // Mutate process environment strictly before spawning Tokio worker threads.
     if strip_env {
         scrub_sensitive_process_env();
     }
 
-    if is_container_run {
+    if is_container_run && !db_only_container {
         if let Some(ref tz) = runtime.timezone {
             std::env::set_var("TZ", tz);
         }
     }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()
+        .expect("Failed building Tokio runtime");
+
+    if let Err(err) = rt.block_on(async_main(
+        db,
+        runtime,
+        registry,
+        bootstrapped_now,
+        db_only_container,
+    )) {
+        eprintln!("[mikrotik-mcp-gateway] Fatal startup error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn initial_runtime(args: &[String]) -> mikrotik_mcp_gateway::errors::AppResult<GatewayRuntimeConfig> {
+    if cfg!(feature = "container") {
+        Ok(GatewayRuntimeConfig::for_container(enumerate_linux_local_ips()))
+    } else {
+        load_gateway_runtime_config(args)
+    }
+}
+
+async fn async_main(
+    db: std::sync::Arc<GatewayDatabase>,
+    runtime: GatewayRuntimeConfig,
+    registry: std::sync::Arc<mikrotik_mcp_gateway::config::RouterRegistry>,
+    bootstrapped_now: bool,
+    db_only_container: bool,
+) -> mikrotik_mcp_gateway::errors::AppResult<()> {
 
     let manager = RouterManager::new(
         std::sync::Arc::clone(&registry),
@@ -563,6 +646,9 @@ async fn async_main(
             "[mikrotik-mcp-gateway] Running in stdio mode ({} router(s) configured)",
             registry.list().len()
         );
+        if db_only_container {
+            write_health_state(CONTAINER_HEALTH_STATE_FILE, "stdio")?;
+        }
         tokio::select! {
             _ = run_stdio_gateway(
                 std::sync::Arc::clone(&manager),
@@ -570,6 +656,9 @@ async fn async_main(
                 runtime.deny_power_actions,
             ) => {}
             _ = wait_for_shutdown_signal() => {}
+        }
+        if db_only_container {
+            let _ = fs::remove_file(CONTAINER_HEALTH_STATE_FILE);
         }
         manager.close_all().await;
         return Ok(());
@@ -620,3 +709,7 @@ async fn wait_for_shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+
+#[cfg(all(test, feature = "container"))]
+#[path = "tests/container_config.rs"]
+mod tests;

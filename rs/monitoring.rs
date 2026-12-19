@@ -19,7 +19,6 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
-use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VrrpRole {
@@ -64,43 +63,18 @@ pub fn validate_webhook_url(raw: Option<&str>, allow_private_override: Option<bo
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let parsed = Url::parse(trimmed)
-        .map_err(|_| AppError::msg(format!("Invalid alert webhook URL: {trimmed}")))?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err(AppError::msg(
-            "Alert webhook URL must use http:// or https://",
-        ));
-    }
-    let host = parsed
-        .host_str()
-        .unwrap_or("")
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    if matches!(
-        host.as_str(),
-        "169.254.169.254" | "metadata.google.internal" | "fd00:ec2::254"
-    ) {
-        return Err(AppError::msg(format!(
-            "Alert webhook URL cannot target cloud metadata endpoint '{host}'."
-        )));
-    }
     let allow_priv = allow_private_override.unwrap_or_else(|| {
-        std::env::var("MCP_ALLOW_PRIVATE_WEBHOOKS")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        !cfg!(feature = "container")
+            && std::env::var("MCP_ALLOW_PRIVATE_WEBHOOKS")
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
     });
-    if !allow_priv
-        && (host == "localhost"
-            || host == "0.0.0.0"
-            || host == "::"
-            || host == "::1"
-            || host.starts_with("127."))
-    {
-        return Err(AppError::msg(format!(
-            "Alert webhook URL cannot target loopback/local address '{host}' unless MCP_ALLOW_PRIVATE_WEBHOOKS=true."
-        )));
-    }
+    let parsed = crate::net_safety::validate_external_url_static(
+        trimmed,
+        allow_priv,
+        false,
+        "Alert webhook URL",
+    )?;
     Ok(Some(parsed.to_string()))
 }
 
@@ -227,7 +201,7 @@ impl FleetWatcher {
             .timeout(Duration::from_secs(8))
             .no_proxy()
             .build()
-            .unwrap_or_default();
+            .map_err(|e| AppError::msg(format!("Failed building webhook HTTP client: {e}")))?;
 
         Ok(Arc::new(Self {
             manager_ref: Mutex::new(Weak::new()),
@@ -680,11 +654,60 @@ impl FleetWatcher {
                     return;
                 }
             }
+            if guard.webhook_sent_at.len() >= 1024 {
+                let cutoff = self.cooldown;
+                guard
+                    .webhook_sent_at
+                    .retain(|_, ts| now.duration_since(*ts) < cutoff);
+                if guard.webhook_sent_at.len() >= 1024 {
+                    guard.webhook_sent_at.clear();
+                }
+            }
             guard.webhook_sent_at.insert(card.dedup_key.clone(), now);
             (url, guard.webhook_secret.clone())
         };
 
-        let mut req = self.webhook_client.post(&url).json(&serde_json::json!({
+        let allow_priv = self.allow_private_webhooks.unwrap_or_else(|| {
+            self.db
+                .as_ref()
+                .and_then(|d| d.get_persisted_settings())
+                .and_then(|s| s.allow_private_webhooks)
+                .unwrap_or_else(|| {
+                    !cfg!(feature = "container")
+                        && std::env::var("MCP_ALLOW_PRIVATE_WEBHOOKS")
+                            .ok()
+                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+                })
+        });
+        let require_https = secret.is_some() && !allow_priv;
+        let (parsed_url, host, addrs) = match crate::net_safety::validate_and_resolve_external_url(
+            &url,
+            allow_priv,
+            require_https,
+            "Alert webhook URL",
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                self.state.lock().unwrap().last_webhook_error = Some(e.to_string());
+                return;
+            }
+        };
+        let pinned_client = match crate::net_safety::build_pinned_http_client(
+            &host,
+            &addrs,
+            Duration::from_secs(8),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                self.state.lock().unwrap().last_webhook_error = Some(e.to_string());
+                return;
+            }
+        };
+        let _ = &self.webhook_client;
+
+        let mut req = pinned_client.post(parsed_url).json(&serde_json::json!({
             "event": "mikrotik_incident",
             "incident_id": card.id,
             "ts": card.ts,
@@ -2106,15 +2129,22 @@ impl IdsAutoRemediator {
             return false;
         }
 
+        let canon_ip = crate::net_safety::canonicalize_ip(raw_src)
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| raw_src.to_string());
         let now = epoch_ms();
-        let cooldown_key = format!("{target_router_id}:{raw_src}");
+        let cooldown_key = format!("{target_router_id}:{canon_ip}");
         {
-            let mut cd = self.cooldown_until_ms.lock().unwrap();
+            let mut cd = self.cooldown_until_ms.lock().unwrap_or_else(|e| e.into_inner());
             if cd.get(&cooldown_key).is_some_and(|&exp| exp > now) {
                 return false;
             }
-            if cd.len() > 5000 {
+            if cd.len() >= 5000 {
                 cd.retain(|_, exp| *exp > now);
+                if cd.len() >= 5000 {
+                    // Reject new entries instead of allowing unbounded active-map growth under flood.
+                    return false;
+                }
             }
             let sec = parse_duration_str_sec(&cfg.timeout).unwrap_or(3600.0);
             let cd_ms = ((sec * 500.0) as u64).clamp(60_000, 15 * 60_000);

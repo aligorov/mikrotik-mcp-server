@@ -9,7 +9,10 @@ pub struct ParsedIp {
 
 pub fn strip_ipv4_mapped_prefix(raw_ip: &str) -> &str {
     let trimmed = raw_ip.trim();
-    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("::ffff:") {
+    if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("::ffff:"))
+    {
         &trimmed[7..]
     } else {
         trimmed
@@ -17,15 +20,24 @@ pub fn strip_ipv4_mapped_prefix(raw_ip: &str) -> &str {
 }
 
 pub fn is_loopback_ip(raw_ip: &str) -> bool {
-    let norm = strip_ipv4_mapped_prefix(raw_ip);
-    norm.eq_ignore_ascii_case("127.0.0.1")
-        || norm.eq_ignore_ascii_case("::1")
-        || norm.eq_ignore_ascii_case("localhost")
+    let trimmed = raw_ip.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match parse_ip(trimmed) {
+        Some(p) if p.version == 4 => std::net::Ipv4Addr::from(p.value as u32).is_loopback(),
+        Some(p) if p.version == 6 => std::net::Ipv6Addr::from(p.value).is_loopback(),
+        _ => false,
+    }
 }
 
 pub fn parse_ip(raw_ip: &str) -> Option<ParsedIp> {
-    let ip_str = strip_ipv4_mapped_prefix(raw_ip);
-    match ip_str.parse::<IpAddr>().ok()? {
+    let trimmed = raw_ip.trim();
+    let parsed = trimmed
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| strip_ipv4_mapped_prefix(trimmed).parse::<IpAddr>().ok())?;
+    match parsed {
         IpAddr::V4(v4) => Some(ParsedIp {
             version: 4,
             value: u32::from(v4) as u128,
@@ -106,9 +118,14 @@ pub fn extract_client_ip_details(
     headers: &HeaderMap,
     trusted_proxies: &[String],
 ) -> ExtractedClientIp {
-    let socket_ip = socket_addr
-        .map(|ip| strip_ipv4_mapped_prefix(&ip.to_string()).to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let Some(ip) = socket_addr else {
+        // Fail closed if ConnectInfo is absent (caller must reject empty IP when allowlist is set).
+        return ExtractedClientIp {
+            ip: String::new(),
+            from_forwarded_header: true,
+        };
+    };
+    let socket_ip = strip_ipv4_mapped_prefix(&ip.to_string()).to_string();
 
     if !is_trusted_proxy_ip(&socket_ip, trusted_proxies) {
         return ExtractedClientIp {

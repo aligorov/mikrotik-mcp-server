@@ -259,6 +259,22 @@ pub async fn call(name: &str, args: &RosMap, ctx: &ToolExecContext) -> Option<Ca
     }
 }
 
+fn changelog_fetcher(ctx: &ToolExecContext) -> ChangelogFetcherOptions {
+    let settings = ctx.manager.db.as_ref().and_then(|db| db.get_persisted_settings());
+    match settings {
+        Some(settings) => ChangelogFetcherOptions {
+            upgrade_feed_base_url: settings
+                .upgrade_feed_url
+                .filter(|s| !s.trim().is_empty()),
+            cdn_base_url: settings
+                .changelog_cdn_url
+                .filter(|s| !s.trim().is_empty()),
+            ..Default::default()
+        },
+        None => ChangelogFetcherOptions::default(),
+    }
+}
+
 async fn handle_fleet_diff(
     args: &RosMap,
     ctx: &ToolExecContext,
@@ -804,6 +820,7 @@ async fn handle_fleet_updates(
 
     let mut changelog_analyses: Option<Map<String, Value>> = None;
     if include_changelog {
+        let fetcher = changelog_fetcher(ctx);
         let mut ca = Map::new();
         for row in &rows {
             if !row.bool_field("reachable") {
@@ -822,7 +839,7 @@ async fn handle_fleet_updates(
                 include_upstream_preview,
                 keywords: Vec::new(),
                 lookback_releases: 4,
-                fetcher: ChangelogFetcherOptions::default(),
+                fetcher: fetcher.clone(),
             })
             .await;
             ca.insert(
@@ -882,6 +899,7 @@ async fn handle_analyze_changelog(
     let lookback_releases = args.u64_field("lookback_releases").unwrap_or(5).clamp(1, 20) as usize;
     let req_proto = resolve_protocol_param(args);
     let resp_fmt = ResponseFormat::from_args(args);
+    let fetcher = changelog_fetcher(ctx);
 
     if let Some(inst) = installed_override.as_ref().filter(|_| !all_routers && explicit_routers.is_empty()) {
         let report = analyze_firmware_changelog(AnalyzeChangelogOptions {
@@ -894,7 +912,7 @@ async fn handle_analyze_changelog(
             include_upstream_preview,
             keywords,
             lookback_releases,
-            fetcher: ChangelogFetcherOptions::default(),
+            fetcher,
         })
         .await;
         let title = format!(
@@ -940,6 +958,7 @@ async fn handle_analyze_changelog(
         let ch_ov = channel_override.clone();
         let tgt_ov = target_override.clone();
         let kw = keywords.clone();
+        let fetcher = fetcher.clone();
         async move {
             let res: Result<RosMap, AppError> = async {
                 let proto_str = ctx.manager.resolve_protocol(profile, req_proto)?;
@@ -994,7 +1013,7 @@ async fn handle_analyze_changelog(
                     include_upstream_preview,
                     keywords: kw,
                     lookback_releases,
-                    fetcher: ChangelogFetcherOptions::default(),
+                    fetcher,
                 })
                 .await;
 

@@ -1,7 +1,6 @@
 use crate::errors::{AppError, AppResult};
 use crate::ros_val::natural_cmp;
 use regex::Regex;
-use reqwest::Client;
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -242,21 +241,50 @@ pub struct ChangelogFetcherOptions {
     pub timeout_ms: Option<u64>,
 }
 
+const MAX_FEED_BYTES: usize = 64 * 1024;
+const MAX_CHANGELOG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 128;
+
+fn insert_bounded_cache(cache: &mut HashMap<String, CachedString>, key: String, value: String) {
+    let now = Instant::now();
+    cache.retain(|_, v| v.expires_at > now);
+    if cache.len() >= MAX_CACHE_ENTRIES {
+        if let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, v)| v.expires_at)
+            .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+    }
+    cache.insert(
+        key,
+        CachedString {
+            value,
+            expires_at: now + CACHE_TTL,
+        },
+    );
+}
+
 pub async fn fetch_latest_version_for_channel(
     channel: &str,
     opts: &ChangelogFetcherOptions,
 ) -> AppResult<String> {
+    let safe_channel = crate::net_safety::validate_changelog_channel(channel)?;
     let base = opts
         .upgrade_feed_base_url
         .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or_else(|| {
-            std::env::var("MIKROTIK_UPGRADE_FEED_URL")
-                .ok()
+            (!cfg!(feature = "container"))
+                .then(|| std::env::var("MIKROTIK_UPGRADE_FEED_URL").ok())
+                .flatten()
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or_else(|| DEFAULT_UPGRADE_FEED_BASE.to_string());
-    let url = format!("{}/NEWESTa7.{channel}", base.trim_end_matches('/'));
+    let url = format!("{}/NEWESTa7.{safe_channel}", base.trim_end_matches('/'));
 
     {
         let guard = VERSION_CACHE.lock().unwrap();
@@ -267,14 +295,17 @@ pub async fn fetch_latest_version_for_channel(
         }
     }
 
-    let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(8000));
-    let client = Client::builder()
-        .timeout(timeout)
-        .no_proxy()
-        .build()
-        .map_err(|e| AppError::msg(e.to_string()))?;
+    let (parsed_url, host, addrs) = crate::net_safety::validate_and_resolve_external_url(
+        &url,
+        false,
+        true,
+        "Upgrade feed URL",
+    )
+    .await?;
+    let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(8000).clamp(500, 30_000));
+    let client = crate::net_safety::build_pinned_http_client(&host, &addrs, timeout)?;
     let resp = client
-        .get(&url)
+        .get(parsed_url)
         .send()
         .await
         .map_err(|e| AppError::msg(e.without_url().to_string()))?;
@@ -284,7 +315,8 @@ pub async fn fetch_latest_version_for_channel(
             resp.status().as_u16()
         )));
     }
-    let body = resp.text().await.map_err(|e| AppError::msg(e.to_string()))?;
+    let bytes = crate::net_safety::read_response_bytes_capped(resp, MAX_FEED_BYTES).await?;
+    let body = String::from_utf8_lossy(&bytes);
     let version = body
         .split_whitespace()
         .next()
@@ -292,18 +324,10 @@ pub async fn fetch_latest_version_for_channel(
         .trim()
         .to_string();
     if version.is_empty() {
-        return Err(AppError::msg(format!(
-            "Empty response from RouterOS release feed {url}"
-        )));
+        return Err(AppError::msg("Empty response from RouterOS release feed"));
     }
 
-    VERSION_CACHE.lock().unwrap().insert(
-        url,
-        CachedString {
-            value: version.clone(),
-            expires_at: Instant::now() + CACHE_TTL,
-        },
-    );
+    insert_bounded_cache(&mut VERSION_CACHE.lock().unwrap(), url, version.clone());
     Ok(version)
 }
 
@@ -315,13 +339,19 @@ pub async fn fetch_changelog_for_version(
         return Ok(ov.clone());
     }
     let clean_ver = version.split_whitespace().next().unwrap_or("").trim();
+    if clean_ver.is_empty() || clean_ver.len() > 64 {
+        return Err(AppError::validation("Invalid RouterOS version string"));
+    }
     let base = opts
         .cdn_base_url
         .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or_else(|| {
-            std::env::var("MIKROTIK_CHANGELOG_CDN_URL")
-                .ok()
+            (!cfg!(feature = "container"))
+                .then(|| std::env::var("MIKROTIK_CHANGELOG_CDN_URL").ok())
+                .flatten()
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or_else(|| DEFAULT_CDN_BASE.to_string());
@@ -340,14 +370,17 @@ pub async fn fetch_changelog_for_version(
         }
     }
 
-    let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(12000));
-    let client = Client::builder()
-        .timeout(timeout)
-        .no_proxy()
-        .build()
-        .map_err(|e| AppError::msg(e.to_string()))?;
+    let (parsed_url, host, addrs) = crate::net_safety::validate_and_resolve_external_url(
+        &url,
+        false,
+        true,
+        "Changelog CDN URL",
+    )
+    .await?;
+    let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(12000).clamp(500, 30_000));
+    let client = crate::net_safety::build_pinned_http_client(&host, &addrs, timeout)?;
     let resp = client
-        .get(&url)
+        .get(parsed_url)
         .send()
         .await
         .map_err(|e| AppError::msg(e.without_url().to_string()))?;
@@ -357,20 +390,13 @@ pub async fn fetch_changelog_for_version(
             resp.status().as_u16()
         )));
     }
-    let body = resp.text().await.map_err(|e| AppError::msg(e.to_string()))?;
+    let bytes = crate::net_safety::read_response_bytes_capped(resp, MAX_CHANGELOG_BYTES).await?;
+    let body = String::from_utf8_lossy(&bytes).into_owned();
     if body.trim().is_empty() {
-        return Err(AppError::msg(format!(
-            "Empty RouterOS changelog at {url}"
-        )));
+        return Err(AppError::msg("Empty RouterOS changelog response"));
     }
 
-    CHANGELOG_CACHE.lock().unwrap().insert(
-        url,
-        CachedString {
-            value: body.clone(),
-            expires_at: Instant::now() + CACHE_TTL,
-        },
-    );
+    insert_bounded_cache(&mut CHANGELOG_CACHE.lock().unwrap(), url, body.clone());
     Ok(body)
 }
 

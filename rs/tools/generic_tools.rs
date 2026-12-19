@@ -684,9 +684,16 @@ async fn handle_rest_request(args: &RosMap, ctx: &ToolExecContext) -> AppResult<
     });
     let body = args.obj_field("body").cloned().map(Value::Object);
 
+    let role = if ctx.access_mode == "readonly"
+        || method.eq_ignore_ascii_case("GET")
+    {
+        RouterAccountRole::Read
+    } else {
+        RouterAccountRole::Write
+    };
     let (profile, client) = ctx
         .manager
-        .get_rest_client(resolve_router_param(args).as_deref(), RouterAccountRole::Write)?;
+        .get_rest_client(resolve_router_param(args).as_deref(), role)?;
     let data = client
         .request(RestRequestOptions {
             method: method.to_string(),
@@ -743,9 +750,18 @@ async fn handle_api_command(args: &RosMap, ctx: &ToolExecContext) -> AppResult<C
     let queries_vec = args.str_vec("queries");
     let queries = (!queries_vec.is_empty()).then_some(queries_vec);
 
+    let clean_for_role = clean_menu_path(command);
+    let role = if ctx.access_mode == "readonly"
+        || clean_for_role == "print"
+        || clean_for_role.ends_with("/print")
+    {
+        RouterAccountRole::Read
+    } else {
+        RouterAccountRole::Write
+    };
     let (profile, client) = ctx
         .manager
-        .get_binary_client(resolve_router_param(args).as_deref(), RouterAccountRole::Write)?;
+        .get_binary_client(resolve_router_param(args).as_deref(), role)?;
     let res = client
         .execute(ApiCommandOptions {
             command: command.to_string(),
@@ -836,11 +852,12 @@ async fn handle_execute_script(args: &RosMap, ctx: &ToolExecContext) -> AppResul
             .await?;
 
         if ctx.deny_power_actions {
-            let source = found
-                .items
-                .first()
-                .map(|m| m.str_field("source"))
-                .unwrap_or("");
+            if found.items.len() != 1 {
+                return Ok(tool_error_result(
+                    "Access denied: saved script could not be uniquely resolved for deny-power inspection (MCP_DENY_POWER_ACTIONS=true).",
+                ));
+            }
+            let source = found.items[0].str_field("source");
             if POWER_CMD_RE.is_match(source) {
                 return Ok(tool_error_result(
                     "Access denied: saved script contains reboot/shutdown/reset-configuration commands blocked by gateway policy (MCP_DENY_POWER_ACTIONS=true).",

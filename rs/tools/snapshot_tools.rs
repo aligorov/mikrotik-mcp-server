@@ -63,14 +63,24 @@ async fn handle(args: &RosMap, ctx: &ToolExecContext) -> AppResult<CallToolResul
             .registry
             .resolve(resolve_router_param(args).as_deref())?;
         let target_id = args.opt_str("snapshot_id").unwrap_or("latest");
-        let offset_bytes = args.u64_field("offset_bytes").unwrap_or(0) as usize;
-        let max_bytes = args.u64_field("max_bytes").unwrap_or(20_480) as usize;
+        let offset_bytes =
+            usize::try_from(args.u64_field("offset_bytes").unwrap_or(0)).unwrap_or(usize::MAX);
+        const MAX_SNAPSHOT_CHUNK_BYTES: usize = 256 * 1024;
+        let max_bytes = usize::try_from(args.u64_field("max_bytes").unwrap_or(20_480))
+            .unwrap_or(MAX_SNAPSHOT_CHUNK_BYTES)
+            .clamp(1, MAX_SNAPSHOT_CHUNK_BYTES);
         let chunk = ctx.manager.snapshot_store.read_snapshot_chunk(
             &profile.id,
             target_id,
             offset_bytes,
             max_bytes,
         )?;
+        if ctx.access_mode == "readonly" && chunk.meta.show_sensitive {
+            return Ok(tool_error_result(format!(
+                "Access denied: snapshot '{}' contains sensitive secrets (showSensitive=true) and requires admin scope.",
+                chunk.meta.id
+            )));
+        }
 
         if fmt == ResponseFormat::Json {
             let val = serde_json::to_value(&chunk).unwrap_or(Value::Null);
@@ -150,8 +160,19 @@ async fn handle(args: &RosMap, ctx: &ToolExecContext) -> AppResult<CallToolResul
             .manager
             .snapshot_store
             .read_snapshot_full(&profile.id, from_id)?;
+        if ctx.access_mode == "readonly" && from_meta.show_sensitive {
+            return Ok(tool_error_result(format!(
+                "Access denied: snapshot '{}' contains sensitive secrets (showSensitive=true) and requires admin scope.",
+                from_meta.id
+            )));
+        }
 
         let (to_rsc, to_label, to_meta) = if to_id == "live" {
+            if ctx.access_mode == "readonly" && show_sensitive {
+                return Ok(tool_error_result(
+                    "Access denied: 'show_sensitive=true' requires admin scope.",
+                ));
+            }
             let exported = export_full_router_config(
                 &ctx.manager,
                 ExportRouterConfigOptions {
@@ -193,6 +214,12 @@ async fn handle(args: &RosMap, ctx: &ToolExecContext) -> AppResult<CallToolResul
                 .manager
                 .snapshot_store
                 .read_snapshot_full(&profile.id, to_id)?;
+            if ctx.access_mode == "readonly" && to_meta_s.show_sensitive {
+                return Ok(tool_error_result(format!(
+                    "Access denied: snapshot '{}' contains sensitive secrets (showSensitive=true) and requires admin scope.",
+                    to_meta_s.id
+                )));
+            }
             let lbl = format!("{}/{}", profile.id, to_meta_s.id);
             let meta_v = serde_json::json!({
                 "source": "snapshot",

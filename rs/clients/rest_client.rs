@@ -17,7 +17,8 @@ static ACCOUNT_QUEUES: LazyLock<Mutex<HashMap<String, Arc<Semaphore>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn build_rest_path(base_path: &str, raw_path: &str) -> Result<String, MikroTikError> {
-    let clean_base = format!("/{}", base_path.trim_matches('/'));
+    let clean_base = crate::net_safety::validate_rest_base_path(base_path)
+        .map_err(|e| MikroTikError::new(e.to_string(), MikroTikProtocol::Rest))?;
     let mut clean = raw_path.trim().trim_start_matches('/').to_string();
     if clean.contains('?') || clean.contains('#') || clean.contains('\0') || clean.contains('\\') {
         return Err(MikroTikError::new(
@@ -148,24 +149,40 @@ impl RouterOsRestClient {
             .no_proxy();
 
         if rest.protocol == "https" {
+            let trimmed_root_ca = root_ca_pem.map(str::trim).filter(|s| !s.is_empty());
             if !rest.tls_verify {
                 builder = builder.danger_accept_invalid_certs(true);
-            } else if root_ca_pem.is_some() || rest.ca_cert_path.is_some() {
+            } else if trimmed_root_ca.is_some() || rest.ca_cert_path.is_some() {
                 let pem = if let Some(ca_path) = &rest.ca_cert_path {
+                    let meta = fs::symlink_metadata(ca_path).map_err(|_| {
+                        MikroTikError::new(
+                            "Unable to read configured REST CA certificate.",
+                            MikroTikProtocol::Rest,
+                        )
+                        .with_router(&profile.id)
+                    })?;
+                    if !meta.file_type().is_file() || meta.len() > 1024 * 1024 {
+                        return Err(MikroTikError::new(
+                            "Configured REST CA certificate path must be a regular file <= 1 MiB.",
+                            MikroTikProtocol::Rest,
+                        )
+                        .with_router(&profile.id)
+                        .into());
+                    }
                     fs::read(ca_path).map_err(|_| {
-                    MikroTikError::new(
-                        "Unable to read configured REST CA certificate.",
-                        MikroTikProtocol::Rest,
-                    )
-                    .with_router(&profile.id)
-                    .with_hint("Check rest.caCertPath points to a readable CA certificate file.")
+                        MikroTikError::new(
+                            "Unable to read configured REST CA certificate.",
+                            MikroTikProtocol::Rest,
+                        )
+                        .with_router(&profile.id)
+                        .with_hint("Check rest.caCertPath points to a readable CA certificate file.")
                     })?
                 } else {
-                    root_ca_pem.unwrap_or_default().as_bytes().to_vec()
+                    trimmed_root_ca.unwrap_or_default().as_bytes().to_vec()
                 };
-                let certs = Certificate::from_pem_bundle(&pem).map_err(|e| {
+                let certs = Certificate::from_pem_bundle(&pem).map_err(|_| {
                     MikroTikError::new(
-                        format!("Invalid REST CA certificate bundle: {e}"),
+                        "Invalid REST CA certificate bundle.",
                         MikroTikProtocol::Rest,
                     )
                     .with_router(&profile.id)
@@ -243,7 +260,7 @@ impl RouterOsRestClient {
         let has_file_side_effect = effective_body
             .as_ref()
             .and_then(|v| v.as_object())
-            .is_some_and(|o| o.contains_key("file"));
+            .is_some_and(|o| o.contains_key("file") || o.contains_key("append"));
         let is_idempotent_read = method == Method::GET
             || (method == Method::POST && rest_path.ends_with("/print") && !has_file_side_effect);
 
@@ -308,15 +325,14 @@ impl RouterOsRestClient {
         };
 
         let status = resp.status().as_u16();
-        let bytes = resp.bytes().await.map_err(|e| {
-            self.normalize_reqwest_error(
-                e,
-                &method_upper,
-                &rest_path,
-                is_idempotent_read,
-                effective_timeout_ms,
-            )
-        })?;
+        const MAX_REST_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+        let bytes = crate::net_safety::read_response_bytes_capped(resp, MAX_REST_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                MikroTikError::new(e.to_string(), MikroTikProtocol::Rest)
+                    .with_router(&self.profile.id)
+                    .with_status(status)
+            })?;
 
         if (200..300).contains(&status) {
             if bytes.is_empty() {
@@ -328,14 +344,17 @@ impl RouterOsRestClient {
             return Ok(Value::String(String::from_utf8_lossy(&bytes).into_owned()));
         }
 
-        let raw_text = String::from_utf8_lossy(&bytes).trim().to_string();
+        let raw_text = crate::net_safety::sanitize_error_snippet(
+            String::from_utf8_lossy(&bytes).trim(),
+            1024,
+        );
         let parsed_err = serde_json::from_slice::<Value>(&bytes).ok();
         let msg_text = parsed_err
             .as_ref()
             .and_then(|v| v.get("message"))
             .and_then(|m| m.as_str())
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
+            .map(|s| crate::net_safety::sanitize_error_snippet(s, 512))
             .or_else(|| (!raw_text.is_empty()).then(|| raw_text.clone()))
             .unwrap_or_else(|| format!("HTTP {status}"));
         let detail = parsed_err
@@ -343,7 +362,7 @@ impl RouterOsRestClient {
             .and_then(|v| v.get("detail"))
             .and_then(|d| d.as_str())
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+            .map(|s| crate::net_safety::sanitize_error_snippet(s, 512));
         let hint = hint_for_rest_status(status, detail.as_deref(), Some(&msg_text));
 
         Err(MikroTikError::new(

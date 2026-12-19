@@ -3,6 +3,7 @@ pub mod config;
 pub mod errors;
 pub mod logging;
 pub mod monitoring;
+pub mod net_safety;
 pub mod ros_val;
 pub mod server;
 pub mod snapshots;
@@ -21,7 +22,10 @@ pub fn ensure_rustls_crypto_provider() {
 }
 
 pub fn server_version() -> String {
-    if let Ok(v) = std::env::var("MIKROTIK_MCP_VERSION") {
+    if let Some(v) = (!cfg!(feature = "container"))
+        .then(|| std::env::var("MIKROTIK_MCP_VERSION").ok())
+        .flatten()
+    {
         let t = v.trim();
         if !t.is_empty() {
             return t.to_string();

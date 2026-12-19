@@ -71,9 +71,9 @@ fn strip_ip_and_mask(raw: &str) -> Option<String> {
         }
     }
     let canonical = if parsed.version == 4 {
-        ip_raw.to_string()
+        std::net::Ipv4Addr::from(parsed.value as u32).to_string()
     } else {
-        ip_raw.trim_start_matches('[').trim_end_matches(']').to_string()
+        std::net::Ipv6Addr::from(parsed.value).to_string()
     };
     Some(canonical)
 }

@@ -460,23 +460,42 @@ impl ConfigSnapshotStore {
 
         let (rsc_path, meta_path) = self.snapshot_paths(&safe_router, &id)?;
         let write_atomic = |target: &Path, content: &str| -> AppResult<()> {
-            let tmp = target.with_extension(format!("tmp.{}.{next_seq}", std::process::id()));
-            fs::write(&tmp, content.as_bytes()).map_err(|e| AppError::msg(e.to_string()))?;
+            use rand::RngCore;
+            use std::io::Write;
+            let mut nonce = [0u8; 8];
+            rand::thread_rng().fill_bytes(&mut nonce);
+            let tmp = target.with_extension(format!("tmp.{next_seq}.{}", hex::encode(nonce)));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
             }
-            fs::rename(&tmp, target).map_err(|e| AppError::msg(e.to_string()))?;
+            let mut file = opts.open(&tmp).map_err(|e| AppError::msg(e.to_string()))?;
+            let res = file
+                .write_all(content.as_bytes())
+                .and_then(|_| file.sync_all())
+                .and_then(|_| fs::rename(&tmp, target));
+            if let Err(e) = res {
+                let _ = fs::remove_file(&tmp);
+                return Err(AppError::msg(e.to_string()));
+            }
             Ok(())
         };
 
+        const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+        if input.rsc.len() > MAX_SNAPSHOT_BYTES {
+            return Err(AppError::validation(format!(
+                "Snapshot exceeds {MAX_SNAPSHOT_BYTES} byte safety limit"
+            )));
+        }
         write_atomic(&rsc_path, &input.rsc)?;
         let meta_json =
             serde_json::to_string_pretty(&meta).map_err(|e| AppError::msg(e.to_string()))?;
         write_atomic(&meta_path, &meta_json)?;
 
-        let retention = input.retention.unwrap_or(self.default_retention).max(1);
+        let retention = input.retention.unwrap_or(self.default_retention).clamp(1, 200);
         let all = self.list_snapshots(Some(&safe_router))?;
         if all.len() > retention {
             for stale in &all[retention..] {
@@ -595,7 +614,7 @@ impl ConfigSnapshotStore {
         while start > 0 && !rsc.is_char_boundary(start) {
             start -= 1;
         }
-        let mut end = (start + max_bytes).min(total_bytes);
+        let mut end = start.saturating_add(max_bytes).min(total_bytes);
         while end > start && !rsc.is_char_boundary(end) {
             end -= 1;
         }

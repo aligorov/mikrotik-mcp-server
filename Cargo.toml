@@ -1,6 +1,6 @@
 [package]
 name = "mikrotik-mcp-gateway"
-version = "3.0.2"
+version = "3.0.3"
 edition = "2021"
 description = "Ultra-lightweight Multi-Router MCP Gateway for MikroTik RouterOS 7.24+ (Rust v3.0 Edition)"
 license = "MIT"
@@ -16,6 +16,9 @@ path = "rs/main.rs"
 [[test]]
 name = "parity"
 path = "rs/tests/parity.rs"
+
+[features]
+container = []
 
 [dependencies]
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "sync", "signal", "fs"] }

@@ -1,5 +1,5 @@
 use crate::clients::{QueryMenuOptions, RequestedProtocol, RouterManager, RunCommandOptions};
-use crate::errors::AppResult;
+use crate::errors::{AppError, AppResult};
 use crate::ros_val::{val_to_str, RosMapExt};
 use rand::RngCore;
 use regex::Regex;
@@ -485,6 +485,7 @@ pub struct ValidateScriptInput<'a> {
     pub import_dry_run: Option<bool>,
     pub protocol: RequestedProtocol,
     pub prefer_read_account: bool,
+    pub allow_import_dry_run: bool,
 }
 
 pub async fn validate_router_os_script(
@@ -535,8 +536,14 @@ pub async fn validate_router_os_script(
         },
     };
 
-    let should_run_import =
-        opts.import_dry_run == Some(true) || (detected_format == "rsc" && opts.import_dry_run != Some(false));
+    if !opts.allow_import_dry_run && opts.import_dry_run == Some(true) {
+        return Err(AppError::validation(
+            "Access denied: 'import_dry_run=true' writes a temporary file to the router and requires admin scope.",
+        ));
+    }
+    let should_run_import = opts.allow_import_dry_run
+        && (opts.import_dry_run == Some(true)
+            || (detected_format == "rsc" && opts.import_dry_run != Some(false)));
     let import_dry_run = if should_run_import {
         Some(run_import_dry_run(manager, &profile.id, script_for_detection, proto).await)
     } else {
