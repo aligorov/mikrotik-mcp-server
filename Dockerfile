@@ -8,8 +8,8 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY rs ./rs
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
+RUN --mount=type=cache,id=cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git,sharing=locked,target=/usr/local/cargo/git \
     CRATE_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)" && \
     if [ -n "$APP_VERSION" ] && [ "$APP_VERSION" != "$CRATE_VER" ]; then \
       echo "ERROR: APP_VERSION ($APP_VERSION) != Cargo.toml version ($CRATE_VER)" >&2; \
