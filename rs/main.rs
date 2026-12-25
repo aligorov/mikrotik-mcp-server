@@ -2,7 +2,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use mikrotik_mcp_gateway::clients::{RouterManager, RouterManagerOptions};
+use mikrotik_mcp_gateway::clients::{RouterManager, RouterManagerOptions, StartupGuards};
 use mikrotik_mcp_gateway::config::{
     detect_linux_gateway_ip, initialize_gateway_from_database, load_gateway_runtime_config,
     parse_boolean_env, read_secret_env_or_file, split_env_host_entries, GatewayRuntimeConfig,
@@ -490,7 +490,6 @@ fn main() {
         }
     }
 
-    let db_only_container = cfg!(feature = "container");
     let initial_runtime = match initial_runtime(&args) {
         Ok(rt) => rt,
         Err(err) => {
@@ -539,6 +538,10 @@ fn main() {
             }
         }
     }
+    let startup_guards = StartupGuards {
+        read_only: initial_runtime.read_only_mode,
+        deny_power: initial_runtime.deny_power_actions,
+    };
     let (db, runtime, registry, bootstrapped_now) =
         match initialize_gateway_from_database(initial_runtime, &db_path, is_container_run) {
             Ok(res) => res,
@@ -576,7 +579,7 @@ fn main() {
         runtime,
         registry,
         bootstrapped_now,
-        db_only_container,
+        startup_guards,
     )) {
         eprintln!("[mikrotik-mcp-gateway] Fatal startup error: {err}");
         std::process::exit(1);
@@ -596,12 +599,13 @@ async fn async_main(
     runtime: GatewayRuntimeConfig,
     registry: std::sync::Arc<mikrotik_mcp_gateway::config::RouterRegistry>,
     bootstrapped_now: bool,
-    db_only_container: bool,
+    startup_guards: StartupGuards,
 ) -> mikrotik_mcp_gateway::errors::AppResult<()> {
-
+    let db_only_container = cfg!(feature = "container");
     let manager = RouterManager::new(
         std::sync::Arc::clone(&registry),
         RouterManagerOptions {
+            startup_guards,
             db: Some(std::sync::Arc::clone(&db)),
             incidents_db_path: runtime.incidents_db_path.clone(),
             incidents_db: None,

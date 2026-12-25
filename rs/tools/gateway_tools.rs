@@ -754,7 +754,11 @@ async fn manage_gateway_policy(
             "bootstrap_completed": db.get_schema_meta("bootstrap_completed"),
             "default_router": db.get_default_router_id(),
             "routers_count": profiles.len(),
-            "settings": db.get_persisted_settings().map(|s| s.sanitized_for_output()),
+            "settings": db.get_persisted_settings_checked()?.map(|mut s| {
+                s.read_only_mode |= ctx.manager.startup_guards.read_only;
+                s.deny_power_actions |= ctx.manager.startup_guards.deny_power;
+                s.sanitized_for_output()
+            }),
             "access_policies": policies,
         });
         if !is_readonly {

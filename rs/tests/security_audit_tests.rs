@@ -940,9 +940,14 @@ async fn test_openspec_group2_async_storage_resilience() {
         duration_ms: 0,
         args: None,
         error: None,
-    });
-    sym_logger.flush();
+    }).await;
+    sym_logger.flush().await;
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+    assert_eq!(sym_logger.writer_status()["pendingRetries"], 1);
+    std::fs::remove_file(&sym_log).unwrap();
+    sym_logger.flush().await;
+    assert_eq!(sym_logger.writer_status()["pendingRetries"], 0);
+    assert_eq!(std::fs::read_to_string(&sym_log).unwrap().lines().count(), 1);
 
     // 2.3a: Tail-based audit read returns latest entries from >2.5 MiB log file.
     let big_log = base.join("big-audit.jsonl");
@@ -1229,7 +1234,7 @@ async fn test_openspec_group3_ids_defense_hardening() {
     };
     let prov_res = mikrotik_mcp_gateway::tools::ids_remediation_tools::call(
         "mikrotik_ids_remediate",
-        &serde_json::json!({ "action": "provision_guard_rules", "router": "r-err" })
+        &serde_json::json!({ "action": "provision_rules", "router": "r-err" })
             .as_object()
             .unwrap()
             .clone(),
@@ -1237,7 +1242,8 @@ async fn test_openspec_group3_ids_defense_hardening() {
     )
     .await
     .unwrap();
-    assert_eq!(prov_res.is_error, Some(true), "provision_guard_rules must fail closed on read error");
+    assert_eq!(prov_res.is_error, Some(true), "provision_rules must fail closed on read error");
+    assert!(prov_res.content[0].text.contains("500"), "{prov_res:?}");
 
     manager.close_all().await;
     mock_task.abort();

@@ -8,7 +8,7 @@ use crate::tools::helpers::{
     build_single_result, build_url_path_with_id, resolve_protocol_param, resolve_router_param,
     run_tool_safely, CallToolResult, ResponseFormat, ToolExecContext,
 };
-use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use url::Url;
@@ -517,7 +517,7 @@ pub async fn evaluate_ids_guardrails(
     let is_udp_alert = input
         .proto_hint
         .as_deref()
-        .is_some_and(|p| p.trim().eq_ignore_ascii_case("udp"));
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("udp") || p.trim() == "17");
     if is_udp_alert && !input.flow_established && !input.crowdsec_verified && !input.allow_stateless_udp
     {
         reasons.push(
@@ -712,7 +712,7 @@ async fn provision_static_guard_rules(
             StrictQueryOpts {
                 router_id,
                 menu_path: &raw_menu,
-                proplist: Some(".id,chain,action,src-address-list,dst-address-list,jump-target,comment"),
+                proplist: Some(".id,chain,action,src-address-list,dst-address-list,jump-target,comment,disabled,invalid"),
                 protocol: proto,
                 rest_query: None,
                 api_queries: None,
@@ -724,7 +724,7 @@ async fn provision_static_guard_rules(
             StrictQueryOpts {
                 router_id,
                 menu_path: &filter_menu,
-                proplist: Some(".id,chain,action,src-address-list,in-interface-list,out-interface-list,comment,disabled"),
+                proplist: Some(".id,chain,action,src-address-list,in-interface-list,out-interface-list,comment,disabled,invalid"),
                 protocol: proto,
                 rest_query: None,
                 api_queries: None,
@@ -802,23 +802,33 @@ async fn provision_static_guard_rules(
     ];
 
     let mut planned: Vec<(String, RosMap)> = Vec::new();
+    let active = |r: &RosMap| !r.bool_field("disabled") && !r.bool_field("invalid");
+    let mut inactive = Vec::new();
     for (key, val) in raw_specs {
-        let exists = raw_rules
-            .iter()
-            .any(|r| r.str_field("chain") == RAW_SUBCHAIN && r.str_field("comment") == key);
-        if !exists {
-            if let Some(m) = val.as_object() {
-                planned.push((format!("{family}/firewall/raw"), m.clone()));
-            }
+        let matching = |r: &RosMap| r.str_field("chain") == RAW_SUBCHAIN && r.str_field("comment") == key;
+        if raw_rules.iter().any(|r| {
+            matching(r) && active(r) && ["action", "src-address-list", "dst-address-list"]
+                .iter().all(|field| r.opt_str(field) == val.get(*field).and_then(Value::as_str))
+        }) {
+            continue;
+        }
+        if raw_rules.iter().any(matching) {
+            inactive.push(key);
+        }
+        if let Some(m) = val.as_object() {
+            planned.push((raw_menu.clone(), m.clone()));
         }
     }
 
-    let jump_exists = raw_rules.iter().any(|r| {
+    let jump = |r: &RosMap| {
         r.str_field("chain") == "prerouting"
             && r.str_field("action") == "jump"
             && r.str_field("jump-target") == RAW_SUBCHAIN
-    });
-    if !jump_exists {
+    };
+    if !raw_rules.iter().any(|r| jump(r) && active(r)) {
+        if raw_rules.iter().any(jump) {
+            inactive.push("prerouting jump".to_string());
+        }
         let mut p = Map::new();
         p.insert("chain".to_string(), Value::String("prerouting".to_string()));
         p.insert("action".to_string(), Value::String("jump".to_string()));
@@ -842,11 +852,15 @@ async fn provision_static_guard_rules(
         planned.push((format!("{family}/firewall/raw"), p));
     }
 
-    let quarantine_exists = filter_rules.iter().any(|r| {
+    let quarantine = |r: &RosMap| {
         r.str_field("chain") == "forward"
             && r.str_field("src-address-list") == SURICATA_QUARANTINE_LIST
             && r.str_field("action") == "drop"
-    });
+    };
+    let quarantine_exists = filter_rules.iter().any(|r| quarantine(r) && active(r));
+    if !quarantine_exists && filter_rules.iter().any(quarantine) {
+        inactive.push(SURICATA_QUARANTINE_LIST.to_string());
+    }
     if !quarantine_exists && missing_if_lists.is_empty() {
         let fasttrack_anchor = filter_rules
             .iter()
@@ -885,6 +899,15 @@ async fn provision_static_guard_rules(
         planned.push((format!("{family}/firewall/filter"), p));
     }
 
+    if !inactive.is_empty() {
+        let message = format!("Review disabled, invalid or mismatched IDS rules before provisioning: {}", inactive.join(", "));
+        if !dry_run {
+            // Do not duplicate a disabled exemption after a live drop rule, or
+            // silently re-enable a rule the operator may have disabled intentionally.
+            return Err(AppError::validation(message));
+        }
+        warnings.push(message);
+    }
     if !dry_run {
         for (table, params) in &planned {
             crud_add(manager, router_id, table, params.clone(), proto_str).await?;
@@ -902,7 +925,7 @@ async fn provision_static_guard_rules(
     );
     out.insert("family".to_string(), Value::String(family.to_string()));
     out.insert("dry_run".to_string(), Value::Bool(dry_run));
-    out.insert("already_present".to_string(), Value::Bool(planned.is_empty()));
+    out.insert("already_present".to_string(), Value::Bool(planned.is_empty() && quarantine_exists));
     out.insert(
         "rules_added".to_string(),
         Value::Number(if dry_run { 0 } else { planned.len() }.into()),
@@ -1283,8 +1306,7 @@ pub async fn call(name: &str, args: &RosMap, ctx: &ToolExecContext) -> Option<Ca
                 }
             }
 
-            let ban_expires_at = (Utc::now() + ChronoDuration::seconds(timeout_sec as i64))
-                .to_rfc3339_opts(SecondsFormat::Millis, true);
+            let ban_expires_at = format!("{:.3}", Timestamp::now() + SignedDuration::from_secs(timeout_sec as i64));
             if let Some(inc_id) = incident_id {
                 if ctx.manager.fleet_watcher.get_incident(inc_id).is_some() {
                     let _ = ctx.manager.fleet_watcher.update_incident_remediation(

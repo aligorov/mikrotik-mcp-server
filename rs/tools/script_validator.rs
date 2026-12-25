@@ -331,7 +331,7 @@ pub async fn run_import_dry_run(
     rand::thread_rng().fill_bytes(&mut rb);
     let temp_name = format!(
         "mcp-dryrun-{}-{}.rsc",
-        chrono::Utc::now().timestamp_millis(),
+        jiff::Timestamp::now().as_millisecond(),
         hex::encode(rb)
     );
     let mut file_created = false;

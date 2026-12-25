@@ -1,6 +1,6 @@
 use crate::errors::{AppError, AppResult};
 use crate::storage::sha256_hex;
-use chrono::{SecondsFormat, Utc};
+use jiff::Timestamp;
 use rand::RngCore;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -412,8 +412,8 @@ impl ConfigSnapshotStore {
         }
 
         let existing = self.list_snapshots(Some(&safe_router))?;
-        let now = Utc::now();
-        let stamp = now.format("%Y%m%d-%H%M%SZ").to_string();
+        let now = Timestamp::now();
+        let stamp = now.strftime("%Y%m%d-%H%M%SZ");
         let mut rand_bytes = [0u8; 3];
         rand::thread_rng().fill_bytes(&mut rand_bytes);
         let rand_hex = hex::encode(rand_bytes);
@@ -442,7 +442,7 @@ impl ConfigSnapshotStore {
         let meta = SnapshotMeta {
             id: id.clone(),
             router_id: safe_router.clone(),
-            created_at: now.to_rfc3339_opts(SecondsFormat::Millis, true),
+            created_at: format!("{now:.3}"),
             seq: Some(next_seq),
             label: clean_label,
             menu_path: input.menu_path.filter(|s| !s.is_empty()),

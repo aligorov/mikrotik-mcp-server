@@ -108,7 +108,8 @@ impl PersistedGatewaySettings {
         Self {
             read_only_mode: rt.read_only_mode,
             deny_power_actions: rt.deny_power_actions,
-            allow_insecure_no_auth: rt.allow_insecure_no_auth,
+            // The local testing opt-out is valid for one process only.
+            allow_insecure_no_auth: false,
             allowed_hosts: rt.allowed_hosts.clone(),
             allowed_origins: rt.allowed_origins.clone(),
             allowed_client_ips: rt.allowed_client_ips.clone(),
@@ -427,9 +428,7 @@ impl GatewayDatabase {
     }
 
     fn setup_pending(&self, conn: &Connection) -> AppResult<bool> {
-        if Self::read_schema_meta(conn, "setup_completed")?.is_some()
-            || Self::read_persisted_settings(conn)?.is_some_and(|s| s.allow_insecure_no_auth)
-        {
+        if Self::read_schema_meta(conn, "setup_completed")?.is_some() {
             return Ok(false);
         }
         let has_router: bool = conn
@@ -1237,9 +1236,16 @@ impl GatewayDatabase {
                 merged.persist_path = db_settings.persist_path;
             }
         }
-        merged.read_only_mode = db_settings.read_only_mode;
-        merged.deny_power_actions = db_settings.deny_power_actions;
-        merged.allow_insecure_no_auth = db_settings.allow_insecure_no_auth;
+        if db_settings.allow_insecure_no_auth {
+            eprintln!("[mikrotik-mcp-gateway] Ignoring legacy allowInsecureNoAuth in SQLite; authentication is controlled at startup.");
+        }
+        if (runtime.read_only_mode && !db_settings.read_only_mode)
+            || (runtime.deny_power_actions && !db_settings.deny_power_actions)
+        {
+            eprintln!("[mikrotik-mcp-gateway] Enforcing stricter startup restrictions over SQLite settings.");
+        }
+        merged.read_only_mode |= db_settings.read_only_mode;
+        merged.deny_power_actions |= db_settings.deny_power_actions;
         merged.allowed_hosts = db_settings.allowed_hosts;
         merged.allowed_origins = db_settings.allowed_origins;
         merged.allowed_client_ips = db_settings.allowed_client_ips;
@@ -1499,8 +1505,10 @@ impl IncidentsDatabase {
                 direction, remediation_state, ban_list, ban_expires_at, title, details,
                 status, occurrences
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
-            ON CONFLICT(id) DO UPDATE SET
-                last_seen = excluded.last_seen,
+             ON CONFLICT(id) DO UPDATE SET
+                 last_seen = excluded.last_seen,
+                 flow_id = excluded.flow_id,
+                 ja4 = excluded.ja4,
                 resolved_at = excluded.resolved_at,
                 severity = excluded.severity,
                 remediation_state = excluded.remediation_state,
@@ -1542,32 +1550,28 @@ impl IncidentsDatabase {
         Ok(())
     }
 
-    fn prune_excess(conn: &Connection, max_incidents: usize) {
+    fn prune_excess(conn: &Connection, max_incidents: usize) -> AppResult<()> {
         let total: i64 = conn
             .query_row("SELECT COUNT(*) FROM incidents", [], |r| r.get(0))
-            .unwrap_or(0);
+            .map_err(|e| AppError::msg(e.to_string()))?;
         if total as usize > max_incidents {
             let excess = (total as usize - max_incidents) as i64;
-            let _ = conn.execute(
+            conn.execute(
                 "DELETE FROM incidents WHERE id IN (
                     SELECT id FROM incidents
-                    ORDER BY CASE WHEN status = 'resolved' THEN 0 ELSE 1 END ASC, last_seen ASC
+                    ORDER BY CASE WHEN source != 'watcher' AND status = 'resolved' THEN 0
+                                  WHEN source != 'watcher' THEN 1 WHEN status = 'resolved' THEN 2 ELSE 3 END,
+                             last_seen ASC
                     LIMIT ?1
                 )",
                 [excess],
-            );
+            ).map_err(|e| AppError::msg(e.to_string()))?;
         }
+        Ok(())
     }
 
-    pub fn upsert(&self, card: &IncidentCard) {
-        let Ok(guard) = self.conn.lock() else {
-            return;
-        };
-        let Some(conn) = guard.as_ref() else {
-            return;
-        };
-        let _ = Self::upsert_row(conn, card);
-        Self::prune_excess(conn, self.max_incidents);
+    pub fn upsert(&self, card: &IncidentCard) -> AppResult<usize> {
+        self.upsert_batch(std::slice::from_ref(card))
     }
 
     pub fn upsert_batch(&self, cards: &[IncidentCard]) -> AppResult<usize> {
@@ -1579,30 +1583,26 @@ impl IncidentsDatabase {
             .lock()
             .map_err(|_| AppError::msg("IncidentsDatabase mutex poisoned"))?;
         let Some(conn) = guard.as_ref() else {
-            return Ok(0);
+            return Err(AppError::msg("IncidentsDatabase is closed"));
         };
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
             .map_err(|e| AppError::msg(e.to_string()))?;
         for card in cards {
             Self::upsert_row(&tx, card)?;
         }
-        Self::prune_excess(&tx, self.max_incidents);
+        Self::prune_excess(&tx, self.max_incidents)?;
         tx.commit().map_err(|e| AppError::msg(e.to_string()))?;
         Ok(cards.len())
     }
 
-    pub fn delete_cleared(&self, only_resolved: bool) -> usize {
-        let Ok(guard) = self.conn.lock() else {
-            return 0;
-        };
-        let Some(conn) = guard.as_ref() else {
-            return 0;
-        };
-        let res = if only_resolved {
-            conn.execute("DELETE FROM incidents WHERE status = 'resolved'", [])
-        } else {
-            conn.execute("DELETE FROM incidents", [])
-        };
-        res.unwrap_or(0)
+    pub(crate) fn delete_incidents(&self, ids: &HashSet<String>) -> AppResult<()> {
+        let guard = self.conn.lock().map_err(|_| AppError::msg("IncidentsDatabase mutex poisoned"))?;
+        let conn = guard.as_ref().ok_or_else(|| AppError::msg("IncidentsDatabase is closed"))?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+            .map_err(|e| AppError::msg(e.to_string()))?;
+        for id in ids {
+            tx.execute("DELETE FROM incidents WHERE id = ?1", [id]).map_err(|e| AppError::msg(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| AppError::msg(e.to_string()))
     }
 }

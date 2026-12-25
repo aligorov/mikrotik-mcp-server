@@ -40,7 +40,7 @@ RUN mkdir -p /rootfs/app/config /rootfs/app/data/snapshots /rootfs/tmp /rootfs/e
 
 FROM scratch
 
-ARG APP_VERSION=3.0.4
+ARG APP_VERSION=3.0.5
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 

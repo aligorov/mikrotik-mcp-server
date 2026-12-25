@@ -1,6 +1,6 @@
 {
   "name": "mikrotik-mcp-gateway",
-  "version": "3.0.4",
+  "version": "3.0.5",
   "description": "Full-featured Multi-Router MCP Gateway for MikroTik RouterOS 7.24+ (REST API & Binary API over Streamable HTTP and stdio)",
   "type": "module",
   "main": "dist/index.js",
@@ -29,7 +29,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.27.0",
-    "axios": "^1.8.4",
+    "axios": "^1.23.0",
     "express": "^5.1.0",
     "js-yaml": "^4.1.0",
     "zod": "^4.6.7"

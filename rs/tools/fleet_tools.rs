@@ -279,13 +279,16 @@ async fn handle_fleet_diff(
     args: &RosMap,
     ctx: &ToolExecContext,
 ) -> crate::errors::AppResult<CallToolResult> {
+    let generate_sync = args.bool_field("generate_sync_script");
+    if generate_sync && ctx.access_mode == "readonly" {
+        return Err(AppError::msg("Access denied: read-only sessions cannot export fleet sync scripts."));
+    }
     let baseline_id = args
         .opt_str("baseline_router")
         .ok_or_else(|| AppError::validation("'baseline_router' is required"))?;
     let baseline = ctx.manager.registry.resolve(Some(baseline_id))?;
     let req_proto = resolve_protocol_param(args);
     let resp_fmt = ResponseFormat::from_args(args);
-    let generate_sync = args.bool_field("generate_sync_script");
     let tag_filter = args.opt_str("tag");
     let explicit_routers = args.str_vec("routers");
 

@@ -151,7 +151,8 @@ fn guard_dashboard_admin(
 ) -> Result<(), Response> {
     let is_ro = guard_dashboard(state, addr, method, path, headers, false)?;
     check_bearer_auth(state, headers, &["mikrotik:admin"], false)?;
-    let is_mutation = *method != Method::GET && !path.ends_with("/test");
+    let connection_test = *method == Method::POST && path.starts_with("/api/dashboard/routers/") && path.ends_with("/test");
+    let is_mutation = *method != Method::GET && !connection_test;
     if is_mutation && (is_ro || state.manager.get_effective_access_mode("admin") == "readonly") {
         return Err((
             StatusCode::FORBIDDEN,
@@ -292,6 +293,7 @@ async fn get_overview(
             "defaultRouter": default_id,
             "routers": routers,
             "watcher": state.manager.fleet_watcher.get_status(),
+            "auditWriter": state.manager.audit_logger.writer_status(),
             "snapshotsCount": snap_count,
         })),
     )
@@ -450,7 +452,7 @@ async fn post_capture_snapshot(
             duration_ms: started.elapsed().as_millis() as u64,
             args: None,
             error: Some("Read-only token cannot capture new snapshots.".to_string()),
-        });
+        }).await;
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": "Read-only token cannot capture new snapshots." })),
@@ -545,7 +547,7 @@ async fn post_capture_snapshot(
                 duration_ms: started.elapsed().as_millis() as u64,
                 args: Some(args_map),
                 error: None,
-            });
+            }).await;
             state
                 .manager
                 .audit_logger
@@ -581,7 +583,7 @@ async fn post_capture_snapshot(
                 duration_ms: started.elapsed().as_millis() as u64,
                 args: Some(args_map),
                 error: Some(err_str.clone()),
-            });
+            }).await;
             state
                 .manager
                 .audit_logger
@@ -646,7 +648,7 @@ async fn get_snapshot_view(
                     duration_ms: 0,
                     args: None,
                     error: Some("Read-only token denied showSensitive snapshot".to_string()),
-                });
+                }).await;
                 return (
                     StatusCode::FORBIDDEN,
                     Json(serde_json::json!({
@@ -667,7 +669,7 @@ async fn get_snapshot_view(
                 duration_ms: 0,
                 args: None,
                 error: None,
-            });
+            }).await;
             (StatusCode::OK, Json(serde_json::json!({ "meta": meta, "rsc": rsc }))).into_response()
         }
         Err(err) => {
@@ -683,7 +685,7 @@ async fn get_snapshot_view(
                 duration_ms: 0,
                 args: None,
                 error: Some(err.to_string()),
-            });
+            }).await;
             (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({ "error": err.to_string() })),
@@ -733,7 +735,7 @@ async fn get_snapshot_download(
                     duration_ms: 0,
                     args: None,
                     error: Some("Read-only token denied showSensitive snapshot".to_string()),
-                });
+                }).await;
                 return (
                     StatusCode::FORBIDDEN,
                     "Read-only token cannot download snapshots captured with showSensitive=true.",
@@ -752,7 +754,7 @@ async fn get_snapshot_download(
                 duration_ms: 0,
                 args: None,
                 error: None,
-            });
+            }).await;
             let disp = format!("attachment; filename=\"{}.rsc\"", meta.id);
             (
                 StatusCode::OK,
@@ -777,7 +779,7 @@ async fn get_snapshot_download(
                 duration_ms: 0,
                 args: None,
                 error: Some(err.to_string()),
-            });
+            }).await;
             (StatusCode::NOT_FOUND, err.to_string()).into_response()
         }
     }
@@ -881,7 +883,7 @@ async fn get_snapshot_diff(
                     duration_ms: started.elapsed().as_millis() as u64,
                     args: Some(args_m),
                     error: None,
-                });
+                }).await;
                 (
                     exported.rsc,
                     format!("live:{router_id}"),
@@ -902,7 +904,7 @@ async fn get_snapshot_diff(
                     duration_ms: started.elapsed().as_millis() as u64,
                     args: None,
                     error: Some(err_s.clone()),
-                });
+                }).await;
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(serde_json::json!({ "error": err_s })),
@@ -1004,7 +1006,7 @@ async fn delete_snapshot(
             duration_ms: started.elapsed().as_millis() as u64,
             args: None,
             error: Some("Read-only token cannot delete snapshots.".to_string()),
-        });
+        }).await;
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": "Read-only token cannot delete snapshots." })),
@@ -1053,7 +1055,7 @@ async fn delete_snapshot(
                 duration_ms: started.elapsed().as_millis() as u64,
                 args: Some(args_m),
                 error: None,
-            });
+            }).await;
             (
                 StatusCode::OK,
                 Json(serde_json::json!({ "ok": removed, "snapshotId": snapshot_id })),
@@ -1074,7 +1076,7 @@ async fn delete_snapshot(
                 duration_ms: started.elapsed().as_millis() as u64,
                 args: None,
                 error: Some(err_s.clone()),
-            });
+            }).await;
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": err_s })),
@@ -1149,7 +1151,7 @@ async fn post_incidents_sweep(
                 duration_ms: started.elapsed().as_millis() as u64,
                 args: None,
                 error: None,
-            });
+            }).await;
             (StatusCode::OK, Json(summary)).into_response()
         }
         Err(err) => {
@@ -1166,7 +1168,7 @@ async fn post_incidents_sweep(
                 duration_ms: started.elapsed().as_millis() as u64,
                 args: None,
                 error: Some(err_s.clone()),
-            });
+            }).await;
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": err_s })),
@@ -1705,7 +1707,7 @@ async fn post_setup_test(
                 duration_ms: started.elapsed().as_millis() as u64,
                 args: None,
                 error: None,
-            });
+            }).await;
             (
                 [(header::CACHE_CONTROL, "no-store")],
                 Json(serde_json::json!({
@@ -1730,7 +1732,7 @@ async fn post_setup_test(
                 duration_ms: started.elapsed().as_millis() as u64,
                 args: None,
                 error: Some(e.to_string()),
-            });
+            }).await;
             err_response(e)
         }
     }
@@ -1882,7 +1884,7 @@ async fn post_setup(
         duration_ms: 0,
         args: None,
         error: None,
-    });
+    }).await;
 
     (
         [(header::CACHE_CONTROL, "no-store")],
@@ -1980,7 +1982,7 @@ async fn post_router_upsert(
         duration_ms: 0,
         args: None,
         error: None,
-    });
+    }).await;
     let def_id = state.manager.registry.get_default_router_id();
     (
         StatusCode::OK,
@@ -2010,7 +2012,7 @@ async fn delete_router(
     match state.manager.registry.remove(&router_id) {
         Ok(true) => {
             state.manager.invalidate_router(&router_id).await;
-                    state.manager.audit_logger.record(McpAuditEntry {
+            state.manager.audit_logger.record(McpAuditEntry {
                 ts: now_iso(),
                 router: Some(router_id.clone()),
                 protocol: Some("dashboard".to_string()),
@@ -2022,7 +2024,7 @@ async fn delete_router(
                 duration_ms: 0,
                 args: None,
                 error: None,
-            });
+            }).await;
             (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
         }
         Ok(false) => (
@@ -2063,7 +2065,7 @@ async fn post_router_default(
                 duration_ms: 0,
                 args: None,
                 error: None,
-            });
+            }).await;
             (
                 StatusCode::OK,
                 Json(serde_json::json!({ "ok": true, "defaultRouter": router_id })),
@@ -2083,7 +2085,7 @@ async fn post_router_default(
                 duration_ms: 0,
                 args: None,
                 error: Some(e.to_string()),
-            });
+            }).await;
             err_response(e)
         }
     }
@@ -2351,7 +2353,7 @@ async fn post_policy_upsert(
                 duration_ms: 0,
                 args: None,
                 error: None,
-            });
+            }).await;
             (
                 StatusCode::OK,
                 [(header::CACHE_CONTROL, "no-store")],
@@ -2419,7 +2421,7 @@ async fn post_policy_toggle(
                 duration_ms: 0,
                 args: None,
                 error: None,
-            });
+            }).await;
             (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
         }
         Ok(false) => (
@@ -2470,7 +2472,7 @@ async fn delete_policy(
                 duration_ms: 0,
                 args: None,
                 error: None,
-            });
+            }).await;
             (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
         }
         Ok(false) => (
@@ -2496,16 +2498,18 @@ async fn get_settings(
     ) {
         return resp;
     }
-    let db_opt = state.manager.db.clone();
-    let (settings, detected_gw) = tokio::task::spawn_blocking(move || {
-        let s = db_opt
-            .and_then(|d| d.get_persisted_settings())
-            .unwrap_or_default();
-        let gw = detect_linux_gateway_ip();
-        (s, gw)
+    let manager = Arc::clone(&state.manager);
+    let loaded = tokio::task::spawn_blocking(move || {
+        let db = manager.db.as_ref().ok_or_else(|| AppError::msg("Gateway database unavailable"))?;
+        let mut s = db.get_persisted_settings_checked()?.unwrap_or_default();
+        s.read_only_mode |= manager.startup_guards.read_only;
+        s.deny_power_actions |= manager.startup_guards.deny_power;
+        Ok::<_, AppError>((s, detect_linux_gateway_ip()))
     })
-    .await
-    .unwrap_or_default();
+    .await;
+    let Ok(Ok((settings, detected_gw))) = loaded else {
+        return setup_error(StatusCode::SERVICE_UNAVAILABLE, "Gateway settings unavailable.");
+    };
     let ca_present = settings.root_ca_pem.is_some();
     (
         StatusCode::OK,
@@ -2598,7 +2602,7 @@ async fn post_settings(
                 duration_ms: 0,
                 args: None,
                 error: None,
-            });
+            }).await;
             (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
         }
         Err(e) => err_response(e),
@@ -2670,6 +2674,6 @@ async fn post_ca_cert(
         duration_ms: 0,
         args: None,
         error: None,
-    });
+    }).await;
     (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
 }

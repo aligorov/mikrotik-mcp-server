@@ -10,14 +10,14 @@ use crate::server::mcp_handler::{
     handle_jsonrpc_payload, is_initialize_request_payload, McpSessionContext,
 };
 use crate::{server_version, SERVER_NAME};
-use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
+use axum::body::{to_bytes, Body, Bytes};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, MatchedPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use futures_util::StreamExt;
 use rand::RngCore;
 use serde_json::Value;
@@ -29,14 +29,13 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Sleep;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -47,7 +46,8 @@ pub use crate::net_safety::HostValidationPolicy;
 const SESSION_IDLE: Duration = Duration::from_secs(30 * 60);
 const SESSION_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_SESSIONS: usize = 1000;
-const MAX_STATELESS_REQUESTS: usize = 100;
+const MAX_ACTIVE_OPERATIONS: usize = 100;
+const MAX_BODY_BYTES: usize = 256 * 1024;
 const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_RATE_LIMIT_IPS: usize = 4_096;
@@ -354,7 +354,7 @@ pub struct GatewayHttpState {
     pub stateless_mode: bool,
     pub enable_json_response: bool,
     sessions: Mutex<HashMap<String, ActiveSession>>,
-    active_stateless: AtomicUsize,
+    operations: Arc<Semaphore>,
     rate_limiter: Mutex<AuthRateLimiter>,
     request_timeout: Duration,
 }
@@ -412,8 +412,8 @@ impl GatewayHttpState {
             dashboard_allowed_ips: s.dashboard_allowed_ips,
             trusted_proxies: s.trusted_proxies,
             auth_required,
-            global_read_only: s.read_only_mode,
-            global_deny_power: s.deny_power_actions,
+            global_read_only: s.read_only_mode || self.manager.startup_guards.read_only,
+            global_deny_power: s.deny_power_actions || self.manager.startup_guards.deny_power,
             db_bootstrapped: db_bootstrapped || guard.db_bootstrapped,
             cached_policies,
         };
@@ -441,6 +441,9 @@ impl HttpGatewayHandle {
             let _ = tx.send(());
         }
         let _ = self.server_task.await;
+        // A response deadline or client disconnect can precede the final audit record.
+        // Drain admitted operations before the manager checkpoints and closes SQLite.
+        let _drained = self.state.operations.acquire_many(MAX_ACTIVE_OPERATIONS as u32).await;
     }
 }
 
@@ -844,15 +847,12 @@ async fn global_security_middleware(
         }
     }
 
-    let is_sse = req.method() == Method::GET
-        && headers
-            .get(header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream"));
-
-    let mut resp = if is_sse {
-        next.run(req).await
+    let mut resp = if matches!(*req.method(), Method::POST | Method::DELETE)
+        && req.extensions().get::<MatchedPath>().is_some()
+    {
+        run_http_operation(&state, &sec, sock_ip, req, next).await
     } else {
+        // Only wait for the response headers; streaming the SSE body has its own lifecycle.
         match tokio::time::timeout(state.request_timeout, next.run(req)).await {
             Ok(r) => r,
             Err(_) => (
@@ -881,6 +881,76 @@ async fn global_security_middleware(
     h.entry(header::CACHE_CONTROL)
         .or_insert_with(|| HeaderValue::from_static("no-store"));
     resp
+}
+
+async fn run_http_operation(
+    state: &GatewayHttpState,
+    security: &RuntimeHttpSecurity,
+    socket_ip: Option<IpAddr>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    let dashboard = path.starts_with("/api/dashboard/");
+    let ingest = path == "/api/ingest/alerts";
+    if dashboard || ingest {
+        let (allowed_rules, context_name, env_var_name) = if dashboard {
+            (&security.dashboard_allowed_ips, "Web Dashboard", "MCP_DASHBOARD_ALLOWED_IPS")
+        } else {
+            (&security.ingest_allowed_ips, "Alert Ingest API", "MCP_INGEST_ALLOWED_IPS")
+        };
+        if let Some(resp) = check_ip_whitelist(IpWhitelistCheck {
+            allowed_rules, trusted_proxies: &security.trusted_proxies, socket_ip,
+            method: req.method(), path, headers: req.headers(), context_name, env_var_name,
+        }) {
+            return resp;
+        }
+    }
+    // Axum runs Json extractors before entering the handler. Authorize first, then
+    // recheck in the handler in case permissions changed during a slow upload.
+    let setup = matches!(path, "/api/dashboard/setup" | "/api/dashboard/setup/test");
+    if !setup {
+        let scopes: &[&str] = if dashboard {
+            &["mikrotik:admin"]
+        } else if ingest {
+            &["mikrotik:ingest", "mikrotik:admin"]
+        } else {
+            &["mikrotik:admin", "mikrotik:read"]
+        };
+        if let Err(resp) = check_bearer_auth(state, req.headers(), scopes, !dashboard && !ingest) {
+            return resp;
+        }
+    }
+
+    let body = std::mem::take(req.body_mut());
+    let bytes = match tokio::time::timeout(state.request_timeout, to_bytes(body, MAX_BODY_BYTES)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
+    *req.body_mut() = Body::from(bytes);
+    let Ok(permit) = Arc::clone(&state.operations).try_acquire_owned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Too many active operations").into_response();
+    };
+    let permit = Arc::new(permit);
+    req.extensions_mut().insert(Arc::clone(&permit));
+    // A timed-out JoinHandle detaches the task. Its permit remains held through
+    // router cleanup, Safe Mode release/rollback and audit logging.
+    let task = tokio::spawn(async move {
+        let _permit = permit;
+        next.run(req).await
+    });
+    match tokio::time::timeout(state.request_timeout, task).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({
+                "error": "Response deadline exceeded. The operation may still complete. Check audit logs and router state before retrying.",
+                "outcome": "unknown"
+            })),
+        ).into_response(),
+    }
 }
 
 async fn get_healthz(State(state): State<Arc<GatewayHttpState>>) -> impl IntoResponse {
@@ -953,13 +1023,15 @@ async fn post_ingest_alerts(
     let router_override = query
         .get("router")
         .map(String::as_str)
-        .or_else(|| headers.get("x-mikrotik-router").and_then(|v| v.to_str().ok()));
-
-    match state
-        .manager
-        .alert_ingestor
-        .ingest_payload(&payload, router_override)
-    {
+        .or_else(|| headers.get("x-mikrotik-router").and_then(|v| v.to_str().ok()))
+        .map(str::to_owned);
+    let ingestor = Arc::clone(&state.manager.alert_ingestor);
+    let Ok(result) = tokio::task::spawn_blocking(move || {
+        ingestor.ingest_payload(&payload, router_override.as_deref())
+    }).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match result {
         Ok(summary) => (
             StatusCode::ACCEPTED,
             Json(serde_json::json!({
@@ -1006,13 +1078,6 @@ fn resolve_access_mode(state: &GatewayHttpState, auth: &AuthContext) -> String {
     "readonly".to_string()
 }
 
-struct StatelessGuard<'a>(&'a AtomicUsize);
-impl Drop for StatelessGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 fn has_json_content_type(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
@@ -1026,6 +1091,7 @@ fn has_json_content_type(headers: &HeaderMap) -> bool {
 
 async fn post_mcp(
     State(state): State<Arc<GatewayHttpState>>,
+    Extension(permit): Extension<Arc<OwnedSemaphorePermit>>,
     headers: HeaderMap,
     body_bytes: Bytes,
 ) -> Response {
@@ -1094,21 +1160,6 @@ async fn post_mcp(
         .get_effective_deny_power_actions(global_dp || auth.deny_power_actions);
     let use_sse_reply = !state.enable_json_response && accepts_sse;
 
-    let prev = state.active_stateless.fetch_add(1, Ordering::AcqRel);
-    if prev >= MAX_STATELESS_REQUESTS {
-        state.active_stateless.fetch_sub(1, Ordering::AcqRel);
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "jsonrpc": "2.0",
-                "error": { "code": -32000, "message": "Too many active MCP requests" },
-                "id": null,
-            })),
-        )
-            .into_response();
-    }
-    let _active_guard = StatelessGuard(&state.active_stateless);
-
     if state.stateless_mode {
         return dispatch_mcp_response(
             Arc::clone(&state.manager),
@@ -1117,6 +1168,7 @@ async fn post_mcp(
             payload,
             None,
             use_sse_reply,
+            permit,
         )
         .await;
     }
@@ -1169,6 +1221,7 @@ async fn post_mcp(
             payload,
             Some(sid),
             use_sse_reply,
+            permit,
         )
         .await;
     }
@@ -1245,6 +1298,7 @@ async fn post_mcp(
             payload,
             Some(new_sid),
             use_sse_reply,
+            permit,
         )
         .await;
     }
@@ -1267,6 +1321,7 @@ async fn dispatch_mcp_response(
     payload: Value,
     session_id: Option<String>,
     use_sse_reply: bool,
+    permit: Arc<OwnedSemaphorePermit>,
 ) -> Response {
     if !use_sse_reply {
         let session = McpSessionContext {
@@ -1313,7 +1368,8 @@ async fn dispatch_mcp_response(
 
     let (tx, rx) = mpsc::unbounded_channel::<Value>();
     let tx_final = tx.clone();
-    let task_handle = tokio::spawn(async move {
+    tokio::spawn(async move {
+        let _permit = permit;
         let session = McpSessionContext {
             access_mode,
             deny_power_actions,
@@ -1323,16 +1379,7 @@ async fn dispatch_mcp_response(
             let _ = tx_final.send(reply);
         }
     });
-    struct AbortOnDrop(JoinHandle<()>);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let abort_guard = Arc::new(AbortOnDrop(task_handle));
-
-    let stream = UnboundedReceiverStream::new(rx).map(move |val| {
-        let _keep = &abort_guard;
+    let stream = UnboundedReceiverStream::new(rx).map(|val| {
         let data = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
         Ok::<Event, Infallible>(Event::default().event("message").data(data))
     });
@@ -1582,12 +1629,7 @@ pub async fn start_http_gateway_with_timeouts(
         .map(|t| sha256_digest(t))
         .collect();
 
-    let auth_required = !runtime.allow_insecure_no_auth
-        && (db_bootstrapped
-            || db_setup_required
-            || !admin_digests.is_empty()
-            || !readonly_digests.is_empty()
-            || !ingest_digests.is_empty());
+    let auth_required = !runtime.allow_insecure_no_auth;
 
     let stateless_mode = runtime.session_mode.as_deref() == Some("stateless");
     let enable_json_response = runtime.json_response == Some(true);
@@ -1595,7 +1637,8 @@ pub async fn start_http_gateway_with_timeouts(
     let initial_policies: Vec<CachedPolicyDigest> = manager
         .db
         .as_ref()
-        .and_then(|d| d.list_enabled_policy_digests().ok())
+        .map(|d| d.list_enabled_policy_digests())
+        .transpose()?
         .unwrap_or_default()
         .into_iter()
         .map(|(id, role, deny_power_actions, digest)| CachedPolicyDigest {
@@ -1630,7 +1673,7 @@ pub async fn start_http_gateway_with_timeouts(
         stateless_mode,
         enable_json_response,
         sessions: Mutex::new(HashMap::new()),
-        active_stateless: AtomicUsize::new(0),
+        operations: Arc::new(Semaphore::new(MAX_ACTIVE_OPERATIONS)),
         rate_limiter: Mutex::new(AuthRateLimiter::new()),
         request_timeout: timeouts.request_timeout,
     });
@@ -1664,7 +1707,7 @@ pub async fn start_http_gateway_with_timeouts(
     }
 
     let app = app
-        .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             global_security_middleware,

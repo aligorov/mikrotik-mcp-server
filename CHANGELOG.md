@@ -2,6 +2,18 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [3.0.5] - Unreleased
+
+### Security
+- Updated `serde_json` to 1.0.157 and authorized protected requests before JSON extraction. Replaced `chrono` with `jiff`, preserving UTC millisecond timestamps and RouterOS certificate date parsing. Updated legacy Node dependencies `axios` and `hono`.
+- Enforced native startup restrictions across restarts and live reloads. Ignored persisted authentication opt-outs. Hardened `denyPowerActions` for normalized command paths, arbitrary scripts and deferred execution. Restricted fleet sync generation to write-capable sessions.
+- Required bidirectional UDP evidence or an explicitly verified CrowdSec ban for automatic remediation. Flagged disabled or incorrect IDS guard rules before making changes.
+
+### Reliability
+- Kept admitted operations alive through HTTP response timeouts and client disconnects. Marked uncertain Binary API writes for reconciliation and retired stalled connections.
+- Moved watcher writes off async workers, retained failed incident batches, and added audit backpressure, retries and loss counters. Added bounded webhook delivery retries with per-occurrence idempotency keys and notifications for severity escalation and repeated VRRP failover.
+- Added default and container tests and strict Clippy checks to `scripts/release.sh`.
+
 ## [3.0.4] - 2026-12-19
 
 ### Changed

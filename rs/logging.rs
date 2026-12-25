@@ -3,10 +3,11 @@ use crate::ros_val::{RosMap, RosMapExt};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
@@ -65,22 +66,19 @@ pub static POWER_CMD_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("power cmd re")
 });
 
-fn is_power_inducing_endpoint(raw_path: &str) -> bool {
-    let norm = raw_path
-        .trim()
-        .trim_matches('/')
-        .to_ascii_lowercase();
-    let norm = norm.strip_prefix("rest/").unwrap_or(&norm);
-    matches!(
-        norm,
-        "system/reboot"
-            | "system/shutdown"
-            | "system/reset-configuration"
-            | "system/backup/load"
-            | "system/package/update/install"
-            | "system/script/run"
-            | "import"
-    )
+fn is_power_inducing_endpoint(raw_path: &str, mutating: bool) -> bool {
+    // Match the slash folding used by both RouterOS transports before authorization.
+    let normalized = crate::clients::binary_protocol::normalize_api_command(raw_path).to_ascii_lowercase();
+    let path = normalized.trim_matches('/');
+    let path = path.strip_prefix("rest/").unwrap_or(path);
+    if POWER_CMD_RE.is_match(path) || matches!(path,
+        "system/backup/load" | "system/package/update/install" | "system/script/run" | "import" | "execute"
+    ) {
+        return true;
+    }
+    mutating && (path.contains('%') || path.chars().any(char::is_whitespace)
+        || ["system/script", "system/scheduler", "tool/netwatch", "file"]
+            .iter().any(|menu| path == *menu || path.strip_prefix(menu).is_some_and(|s| s.starts_with('/'))))
 }
 
 static ROS_DISK_LOG_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -770,84 +768,37 @@ pub fn is_power_action_invocation(tool_name: &str, raw_args: Option<&RosMap>) ->
     let Some(args) = raw_args else {
         return false;
     };
+    // Arbitrary RouterOS code may construct commands at execution time, or call a
+    // stored script whose source changes between inspection and execution.
     match tool_name {
-        "mikrotik_manage_files_and_backups" => {
-            let action = args.str_field("action").to_ascii_lowercase();
-            if action == "reboot" || action == "shutdown" {
+        "mikrotik_execute_script" => return true,
+        "mikrotik_fleet_execute" => return !args.bool_field("dry_run"),
+        "mikrotik_manage_files_and_backups" if matches!(args.str_field("action"),
+            "reboot" | "shutdown" | "upsert_script" | "upsert_scheduler" | "write_file") => return true,
+        "mikrotik_diagnostics" if matches!(args.str_field("tool"), "netwatch_enable" | "netwatch_set") => return true,
+        "mikrotik_item_action" if args.str_field("action") == "enable" => {
+            return is_power_inducing_endpoint(args.str_field("menu_path"), true);
+        }
+        "mikrotik_rest_request" | "mikrotik_api_command" => {
+            let path = if tool_name == "mikrotik_rest_request" { "path" } else { "command" };
+            let mutating = classify_tool_execution(tool_name, Some(args)).mutating;
+            if is_power_inducing_endpoint(args.str_field(path), mutating)
+                || args.arr_field("queries").is_some_and(|qs| qs.iter().filter_map(Value::as_str).any(|q| POWER_CMD_RE.is_match(q)))
+            {
                 return true;
             }
-            if matches!(action.as_str(), "upsert_script" | "upsert_scheduler" | "write_file") {
-                if POWER_CMD_RE.is_match(args.str_field("contents")) {
-                    return true;
-                }
-                if let Some(p) = args.get("params") {
-                    if POWER_CMD_RE.is_match(&serde_json::to_string(p).unwrap_or_default()) {
-                        return true;
-                    }
-                }
-            }
-            false
         }
-        "mikrotik_rest_request" => {
-            let path = args.str_field("path");
-            if POWER_CMD_RE.is_match(path) || is_power_inducing_endpoint(path) {
-                return true;
-            }
-            if let Some(b) = args.get("body") {
-                if POWER_CMD_RE.is_match(&serde_json::to_string(b).unwrap_or_default()) {
-                    return true;
-                }
-            }
-            false
-        }
-        "mikrotik_api_command" => {
-            let cmd = args.str_field("command");
-            if POWER_CMD_RE.is_match(cmd) || is_power_inducing_endpoint(cmd) {
-                return true;
-            }
-            if let Some(p) = args.get("params") {
-                if POWER_CMD_RE.is_match(&serde_json::to_string(p).unwrap_or_default()) {
-                    return true;
-                }
-            }
-            if let Some(qs) = args.arr_field("queries") {
-                let joined = qs
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if POWER_CMD_RE.is_match(&joined) {
-                    return true;
-                }
-            }
-            false
-        }
-        "mikrotik_execute_script" => POWER_CMD_RE.is_match(args.str_field("script")),
-        "mikrotik_fleet_execute" => {
-            if args.bool_field("dry_run") {
-                return false;
-            }
-            if POWER_CMD_RE.is_match(args.str_field("script")) {
-                return true;
-            }
-            if let Some(per_router) = args.obj_field("per_router_scripts") {
-                for v in per_router.values() {
-                    if let Some(s) = v.as_str() {
-                        if POWER_CMD_RE.is_match(s) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            if let Some(vars) = args.get("per_router_vars") {
-                if POWER_CMD_RE.is_match(&serde_json::to_string(vars).unwrap_or_default()) {
-                    return true;
-                }
-            }
-            false
-        }
-        _ => false,
+        _ => {}
     }
+    // Script-valued RouterOS properties are also exposed by typed CRUD tools.
+    ["params", "body", "query_params"].iter().filter_map(|k| args.obj_field(k)).any(|params| {
+        params.iter().any(|(key, value)| {
+            let key = key.trim().trim_start_matches(['=', '?']).to_ascii_lowercase();
+            let key = key.split('=').next().unwrap_or_default();
+            key == "source" || key == "script" || key.ends_with("-script") || key.starts_with("on-")
+                || POWER_CMD_RE.is_match(&value.to_string())
+        })
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1002,14 +953,20 @@ const AUDIT_WRITER_QUEUE_CAP: usize = 1024;
 
 enum AuditWriteCmd {
     Line(String),
-    Flush(std::sync::mpsc::SyncSender<()>),
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+#[derive(Default)]
+struct WriterStats {
+    failed_writes: AtomicU64,
+    pending_retries: AtomicU64,
+    dropped: AtomicU64,
 }
 
 struct LoggerInner {
     memory_entries: Vec<McpAuditEntry>,
     ensured_routers: HashSet<String>,
     failed_cooldown_until: HashMap<String, Instant>,
-    writer_warned: bool,
 }
 
 pub struct RouterLogMarker<'a> {
@@ -1027,27 +984,56 @@ pub struct McpAuditLogger {
     router_log_markers: std::sync::atomic::AtomicBool,
     inner: Mutex<LoggerInner>,
     ensure_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    writer_tx: Option<std::sync::mpsc::SyncSender<AuditWriteCmd>>,
+    writer_tx: Option<tokio::sync::mpsc::Sender<AuditWriteCmd>>,
+    writer_stats: Arc<WriterStats>,
 }
 
 impl McpAuditLogger {
     pub fn new(cfg: McpAuditLoggerConfig) -> Self {
+        let writer_stats = Arc::new(WriterStats::default());
         let writer_tx = cfg.audit_log_path.clone().map(|log_path| {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<AuditWriteCmd>(AUDIT_WRITER_QUEUE_CAP);
-            let _ = std::thread::Builder::new()
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<AuditWriteCmd>(AUDIT_WRITER_QUEUE_CAP);
+            let stats = Arc::clone(&writer_stats);
+            let writer = std::thread::Builder::new()
                 .name("mtk-audit-writer".to_string())
                 .spawn(move || {
-                    while let Ok(cmd) = rx.recv() {
-                        match cmd {
-                            AuditWriteCmd::Line(line) => {
-                                Self::append_line_safe(&log_path, &line);
+                    let mut pending = VecDeque::new();
+                    while let Some(cmd) = rx.blocking_recv() {
+                        let ack = match cmd {
+                            AuditWriteCmd::Line(line) => { pending.push_back(line); None }
+                            AuditWriteCmd::Flush(ack) => Some(ack),
+                        };
+                        // Keep failed lines in order. Retry on the next write or flush,
+                        // without spinning on a full disk or following a symlink.
+                        while let Some(line) = pending.front() {
+                            if let Err(err) = Self::append_line_safe(&log_path, line) {
+                                let failures = stats.failed_writes.fetch_add(1, Ordering::Relaxed) + 1;
+                                if failures.is_power_of_two() {
+                                    eprintln!("[mikrotik-mcp-gateway] Audit write failed ({failures}): {err}");
+                                }
+                                if pending.len() > AUDIT_WRITER_QUEUE_CAP {
+                                    pending.pop_front();
+                                    let lost = stats.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                                    if lost.is_power_of_two() {
+                                        eprintln!("[mikrotik-mcp-gateway] Audit retry buffer full; {lost} records lost");
+                                    }
+                                }
+                                break;
                             }
-                            AuditWriteCmd::Flush(ack) => {
-                                let _ = ack.send(());
-                            }
+                            pending.pop_front();
+                        }
+                        stats.pending_retries.store(pending.len() as u64, Ordering::Release);
+                        if let Some(ack) = ack {
+                            let _ = ack.send(());
                         }
                     }
+                    if !pending.is_empty() {
+                        eprintln!("[mikrotik-mcp-gateway] {} audit records still unwritten at shutdown", pending.len());
+                    }
                 });
+            if let Err(e) = writer {
+                eprintln!("[mikrotik-mcp-gateway] Failed to start audit writer: {e}");
+            }
             tx
         });
         Self {
@@ -1058,32 +1044,38 @@ impl McpAuditLogger {
                 memory_entries: Vec::new(),
                 ensured_routers: HashSet::new(),
                 failed_cooldown_until: HashMap::new(),
-                writer_warned: false,
             }),
             ensure_locks: Mutex::new(HashMap::new()),
             writer_tx,
+            writer_stats,
         }
     }
 
-    /// Blocks until all previously queued audit lines have been written to disk.
-    pub fn flush(&self) {
+    pub fn writer_status(&self) -> Value {
+        serde_json::json!({
+            "configured": self.writer_tx.is_some(),
+            "failedWrites": self.writer_stats.failed_writes.load(Ordering::Relaxed),
+            "pendingRetries": self.writer_stats.pending_retries.load(Ordering::Acquire),
+            "dropped": self.writer_stats.dropped.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Wait for all earlier entries and one last retry of failed writes.
+    pub async fn flush(&self) {
         if let Some(tx) = &self.writer_tx {
-            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
-            if tx.send(AuditWriteCmd::Flush(ack_tx)).is_ok() {
-                let _ = ack_rx.recv();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            if tx.send(AuditWriteCmd::Flush(ack_tx)).await.is_err() || ack_rx.await.is_err() {
+                eprintln!("[mikrotik-mcp-gateway] Audit writer unavailable during flush");
             }
         }
     }
 
-    fn append_line_safe(log_path: &str, line: &str) {
+    fn append_line_safe(log_path: &str, line: &str) -> crate::errors::AppResult<()> {
         let p = Path::new(log_path);
-        if crate::net_safety::reject_symlink(p).is_err() {
-            return;
-        }
+        crate::net_safety::reject_symlink(p)?;
         Self::rotate_if_oversized(log_path);
-        if let Ok(mut file) = crate::net_safety::open_private_append(p) {
-            let _ = writeln!(file, "{line}");
-        }
+        let mut file = crate::net_safety::open_private_append(p)?;
+        file.write_all(line.as_bytes()).map_err(|e| crate::errors::AppError::msg(e.to_string()))
     }
 
     pub fn invalidate_router(&self, router_id: &str) {
@@ -1110,7 +1102,7 @@ impl McpAuditLogger {
         }
     }
 
-    pub fn record(&self, mut entry: McpAuditEntry) -> McpAuditEntry {
+    pub async fn record(&self, mut entry: McpAuditEntry) -> McpAuditEntry {
         if entry.tool == "mikrotik_manage_telemetry_export" {
             if let Some(args) = &mut entry.args {
                 if args.str_field("target") == "snmp_community" {
@@ -1150,22 +1142,27 @@ impl McpAuditLogger {
             });
         safe_entry.status = trusted_status;
 
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.memory_entries.push(safe_entry.clone());
-        if guard.memory_entries.len() > MAX_MEMORY_ENTRIES {
-            let excess = guard.memory_entries.len() - MAX_MEMORY_ENTRIES;
-            guard.memory_entries.drain(..excess);
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.memory_entries.push(safe_entry.clone());
+            if guard.memory_entries.len() > MAX_MEMORY_ENTRIES {
+                let excess = guard.memory_entries.len() - MAX_MEMORY_ENTRIES;
+                guard.memory_entries.drain(..excess);
+            }
         }
-        let writer_warned = guard.writer_warned;
-        drop(guard);
 
         if let Some(tx) = &self.writer_tx {
-            if let Ok(line) = serde_json::to_string(&safe_entry) {
-                if let Err(err) = tx.try_send(AuditWriteCmd::Line(line)) {
-                    if !writer_warned {
-                        self.inner.lock().unwrap_or_else(|e| e.into_inner()).writer_warned = true;
-                        eprintln!("[mikrotik-mcp-gateway] Warning: audit writer queue unavailable: {err}");
-                    }
+            let queued = match serde_json::to_string(&safe_entry) {
+                Ok(mut line) => {
+                    line.push('\n');
+                    tx.send(AuditWriteCmd::Line(line)).await.is_ok()
+                }
+                Err(_) => false,
+            };
+            if !queued {
+                let lost = self.writer_stats.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if lost.is_power_of_two() {
+                    eprintln!("[mikrotik-mcp-gateway] Audit writer unavailable; {lost} records lost");
                 }
             }
         }
@@ -1243,9 +1240,7 @@ impl McpAuditLogger {
         manager: &RouterManager,
         router_id: Option<&str>,
     ) {
-        if !self
-            .router_audit_log
-            .load(std::sync::atomic::Ordering::Acquire)
+        if !self.is_router_audit_log_enabled() || manager.get_effective_access_mode("admin") == "readonly"
         {
             return;
         }
@@ -1539,6 +1534,7 @@ impl McpAuditLogger {
         if !self
             .router_log_markers
             .load(std::sync::atomic::Ordering::Acquire)
+            || manager.get_effective_access_mode("admin") == "readonly"
         {
             return;
         }

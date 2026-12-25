@@ -89,19 +89,29 @@ On each target MikroTik router:
 
 ```bash
 cargo build --release
-cargo test --test parity
+cargo test --locked
+cargo test --locked --features container
 ```
 
 ---
 
 ## Configuration
 
+### Security and recovery in 3.0.5
+
+- The native `--read-only` and `--deny-power` switches remain in force when SQLite settings are restored or reloaded. Restart without a switch to remove that process restriction. Check the stored policy as well: a stricter database setting still applies. A legacy `allowInsecureNoAuth` value in SQLite cannot disable authentication on restart. Check that configured gateways have an enabled Bearer policy before upgrading. An empty, unconfigured database uses the setup wizard.
+- `denyPowerActions` blocks direct power commands, arbitrary inline and saved script execution, fleet execution, script and scheduler writes, file writes, and executable hooks. It also restricts Netwatch edits and enabling existing probes. Fleet dry runs and ordinary read operations remain available. Use a least-privilege RouterOS account. Read-only sessions can compare fleet drift but cannot request `generate_sync_script=true`.
+- The gateway authenticates protected HTTP writes before parsing JSON. First-run setup still takes a setup code in its JSON body. The body limit is 256 KiB. Up to 100 POST/DELETE operations can run concurrently, including MCP calls returning SSE. A stalled upload gets HTTP 408. If a JSON response exceeds its 120-second deadline, HTTP 504 with `outcome: "unknown"` means the admitted operation can still finish. Check the audit log and router state before retrying. The same precaution applies to ambiguous Binary API writes. A timed-out Binary session is retired; the gateway never automatically replays the timed-out command.
+- Automatic UDP blocking requires evidence of packets in both directions (`flow.pkts_toserver` and `flow.pkts_toclient`), or a verified CrowdSec ban decision. `flow_id` is only a correlation identifier. Set positive auto-ban durations up to seven days. For `provision_rules`, inspect dry-run warnings and resolve disabled, invalid or mismatched rules on the router before applying changes.
+- `GET /api/dashboard/overview` exposes `auditWriter.failedWrites`, `pendingRetries`, `dropped`, and watcher counters `pending_incident_writes`, `incident_flush_failures`, `webhook_failures`. The audit writer waits for queue space and retries file failures on subsequent writes and flushes. The retry buffer holds 1,024 records. Fix disk or permission errors promptly. Failed incident transactions retain the latest in-memory changes for the next flush.
+- Webhooks use a 256-event queue. Transient errors receive up to three attempts with a stable `Idempotency-Key` per occurrence. Receivers should deduplicate by this header. Severity increases and VRRP transitions produce distinct events. Cooldown begins after successful delivery. Both the webhook queue and pending persistence retries are in memory; prolonged outages or process termination can lose pending events.
+
 ### 1. Legacy startup options
 
 The following startup options apply to the native CLI build. Container installations use the SQLite settings and dashboard setup described above.
 
-- `--http` / `MCP_TRANSPORT=http` (default), `--host` (`MCP_HOST=127.0.0.1`), `--port` (`MCP_PORT=3000`), `--path` (`MCP_PATH=/mcp`), `--config` (`MIKROTIK_CONFIG_PATH`)
-- `--stdio` / `MCP_TRANSPORT=stdio` for local stdio MCP hosts
+- `--http` / `MCP_TRANSPORT=http`, `--host` (`MCP_HOST=127.0.0.1`), `--port` (`MCP_PORT=3000`), `--path` (`MCP_PATH=/mcp`), `--config` (`MIKROTIK_CONFIG_PATH`)
+- `--stdio` / `MCP_TRANSPORT=stdio` for local stdio MCP hosts (native default)
 - **HTTP Security & Role-Based Access Control**:
   - `MCP_BEARER_TOKEN` or comma-separated `MCP_BEARER_TOKENS` (`mikrotik:admin` scope; required in HTTP mode unless `MCP_READONLY_TOKENS` is set or `MCP_ALLOW_INSECURE_NO_AUTH=true`)
   - `MCP_READONLY_TOKENS` (comma-separated `mikrotik:read` tokens that block all mutating tools, active discovery probes, Dashboard mutations, and sensitive secret/file reads)
@@ -109,7 +119,7 @@ The following startup options apply to the native CLI build. Container installat
   - `MCP_INGEST_ALLOWED_IPS` (optional IP/CIDR allowlist specifically for `/api/ingest/alerts`)
   - `MCP_READONLY_MODE=true` / `--read-only` (global read-only lock across all HTTP and stdio sessions)
   - `MCP_DENY_POWER_ACTIONS=true` / `--deny-power` (blocks router `reboot`, `shutdown`, and `reset-configuration` across all tools, scripts, and schedulers)
-  - `MCP_ALLOWED_HOSTS` (comma-separated, portless hostnames/IPs, subdomain wildcards like `*.routingthecloud.com`, or `*` when Bearer auth is enabled). Loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) are always permitted for healthchecks/local clients; binding `0.0.0.0`/`::` does **not** disable validation. In Docker with Bearer auth, unset `MCP_ALLOWED_HOSTS` defaults to loopback + container interface IPs + `*.routingthecloud.com`.
+  - `MCP_ALLOWED_HOSTS` (comma-separated, portless hostnames/IPs, subdomain wildcards like `*.example.org`, or `*` when Bearer auth is enabled). Loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) are always permitted for healthchecks/local clients. Binding `0.0.0.0`/`::` keeps validation enabled. A fresh container defaults to loopback and detected interface IPs.
   - `MCP_ALLOWED_ORIGINS` (allowed browser `Origin` headers)
   - `MCP_DASHBOARD_ALLOWED_IPS` (comma-separated client IP addresses or CIDR subnets, e.g. `192.168.200.0/24,10.0.0.5`, restricting access to `/dashboard` and `/api/dashboard/*`; direct loopback sockets are always permitted)
   - `MCP_ALLOWED_CLIENT_IPS` (comma-separated client IP addresses or CIDR subnets restricting access to the entire MCP gateway; `/healthz` remains accessible for healthchecks)
@@ -120,7 +130,7 @@ The following startup options apply to the native CLI build. Container installat
 - **Snapshots & Proactive Fleet Health Watcher**:
   - `MCP_SNAPSHOT_DIR` / `--snapshot-dir` (default `/app/data/snapshots` in container, `./.mikrotik-snapshots` locally)
   - `MCP_WATCH_ENABLED=true` / `--watch`, `MCP_WATCH_INTERVAL_SEC=60` / `--watch-interval`
-  - `MCP_ALERT_WEBHOOK_URL` and `MCP_ALERT_WEBHOOK_SECRET` (optional signed incident webhook; blocks cloud metadata/loopback targets unless `MCP_ALLOW_PRIVATE_WEBHOOKS=true`)
+  - `MCP_ALERT_WEBHOOK_URL` and `MCP_ALERT_WEBHOOK_SECRET` (optional Bearer-authenticated incident webhook; private targets are blocked by default)
 - **MCP Audit Logging** (enabled by default in the container image):
   - `MCP_AUDIT_LOG_PATH` (default `/app/data/mcp-audit.jsonl` in container): rotated structured JSONL audit trail with redacted credentials
   - `MIKROTIK_ROUTER_AUDIT_LOG=true`: idempotently provisions a dedicated `mcpdisk` target (`/system/logging/action` on mounted non-NAND disk when present, e.g. `file--volume/mcpaudit`) and `[MCP-LOG]` rules (`/system/logging` capturing config changes by the MCP user, warnings, and errors while excluding `!account` login noise)

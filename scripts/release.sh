@@ -19,8 +19,10 @@ VCS_REF="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 BUILD_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
 echo "==> Version: $VERSION (tags: :$VERSION, :$MINOR, :$MAJOR, commit: $VCS_REF)"
-cargo clippy --all-targets
-cargo test --test parity
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo clippy --locked --all-targets --features container -- -D warnings
+cargo test --locked --features container
 
 if [[ "${1:-}" == "--dry-run" ]]; then
   echo "==> Dry-run: building local image ($IMAGE:$VERSION) for host architecture..."

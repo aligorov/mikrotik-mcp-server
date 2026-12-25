@@ -28,12 +28,14 @@ static MD_LINE_KV_RE: LazyLock<Regex> = LazyLock::new(|| {
 fn is_readonly_secret_key(key: &str, scrub_name_field: bool) -> bool {
     let trimmed = key.trim();
     READONLY_SECRET_FIELD_RE.is_match(trimmed)
+        || trimmed.to_ascii_lowercase().ends_with("-script")
+        || trimmed.eq_ignore_ascii_case("per_router_scripts")
         || (scrub_name_field && trimmed.eq_ignore_ascii_case("name"))
 }
 
 fn scrub_readonly_value(node: &Value, depth: usize, scrub_name_field: bool) -> Value {
     if depth > 12 {
-        return node.clone();
+        return Value::String("[REDACTED]".into());
     }
     match node {
         Value::Array(arr) => Value::Array(
@@ -44,11 +46,9 @@ fn scrub_readonly_value(node: &Value, depth: usize, scrub_name_field: bool) -> V
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
-                if let Some(s) = v.as_str() {
-                    if !s.is_empty() && is_readonly_secret_key(k, scrub_name_field) {
-                        out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
-                        continue;
-                    }
+                if !v.is_null() && v.as_str() != Some("") && is_readonly_secret_key(k, scrub_name_field) {
+                    out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                    continue;
                 }
                 out.insert(
                     k.clone(),
@@ -389,7 +389,7 @@ async fn handle_single_jsonrpc(
                         duration_ms: started.elapsed().as_millis() as u64,
                         args: None,
                         error: None,
-                    });
+                    }).await;
                     Some(jsonrpc_ok(id, res))
                 }
                 Err(err) => {
@@ -405,7 +405,7 @@ async fn handle_single_jsonrpc(
                         duration_ms: started.elapsed().as_millis() as u64,
                         args: None,
                         error: Some(err.format_for_mcp()),
-                    });
+                    }).await;
                     Some(jsonrpc_err(id, -32602, err.format_for_mcp()))
                 }
             }
@@ -454,7 +454,7 @@ pub async fn execute_audited_tool_call(
                 duration_ms: started.elapsed().as_millis() as u64,
                 args: raw_map,
                 error: Some(msg.clone()),
-            });
+            }).await;
             return tool_error_result(msg);
         }
     };
@@ -491,14 +491,14 @@ pub async fn execute_audited_tool_call(
                 duration_ms: started.elapsed().as_millis() as u64,
                 args: Some(validated_args),
                 error: Some(deny_msg.clone()),
-            });
+            }).await;
             return tool_error_result(deny_msg);
         }
     }
 
     let eff_deny_power = manager.get_effective_deny_power_actions(session.deny_power_actions);
     if eff_deny_power && is_power_action_invocation(tool_name, Some(&validated_args)) {
-        let deny_msg = "Access denied: router reboot/shutdown power actions are blocked by gateway policy (MCP_DENY_POWER_ACTIONS=true).".to_string();
+        let deny_msg = "Access denied: denyPowerActions blocks power commands, arbitrary scripts, and executable hooks.".to_string();
         manager.audit_logger.record(McpAuditEntry {
             ts: now_iso(),
             router: resolved_router,
@@ -511,7 +511,7 @@ pub async fn execute_audited_tool_call(
             duration_ms: started.elapsed().as_millis() as u64,
             args: Some(validated_args),
             error: Some(deny_msg.clone()),
-        });
+        }).await;
         return tool_error_result(deny_msg);
     }
 
@@ -523,7 +523,7 @@ pub async fn execute_audited_tool_call(
             .is_some_and(|r| manager.registry.has(r));
 
     let run_inner = || async {
-        if !cls.skip_router_provisioning {
+        if eff_access != "readonly" && !cls.skip_router_provisioning {
             if let Some(ref rid) = resolved_router {
                 if manager.registry.has(rid) {
                     if cls.mutating {
@@ -557,12 +557,13 @@ pub async fn execute_audited_tool_call(
         let is_ro_now = manager.get_effective_access_mode(&session.access_mode) == "readonly";
         let scrub_name = (tool_name == "mikrotik_manage_telemetry_export"
             && validated_args.str_field("target") == "snmp_community")
-            || validated_args.str_field("path").contains("snmp/community")
-            || validated_args.str_field("command").contains("snmp/community")
-            || validated_args
-                .str_field("menu_path")
-                .contains("snmp/community");
-        let final_result = if is_ro_now {
+            || ["path", "command", "menu_path"].iter().any(|key| {
+                crate::clients::binary_protocol::normalize_api_command(validated_args.str_field(key))
+                    .to_ascii_lowercase().contains("/snmp/community")
+            });
+        let final_result = if is_ro_now && tool_name == "mikrotik_fleet_diff" && validated_args.bool_field("generate_sync_script") {
+            tool_error_result("Access denied: read-only sessions cannot export fleet sync scripts.")
+        } else if is_ro_now {
             redact_readonly_tool_result(raw_result, scrub_name)
         } else {
             raw_result
@@ -591,7 +592,7 @@ pub async fn execute_audited_tool_call(
             duration_ms: started.elapsed().as_millis() as u64,
             args: Some(validated_args.clone()),
             error: error_text,
-        });
+        }).await;
 
         if tool_name == "mikrotik_manage_router_profile"
             && status == "ok"

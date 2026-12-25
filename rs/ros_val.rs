@@ -1,4 +1,4 @@
-use chrono::{SecondsFormat, Utc};
+use jiff::Timestamp;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 pub type RosMap = Map<String, Value>;
 
 pub fn now_iso() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+    format!("{:.3}", Timestamp::now())
 }
 
 pub fn val_to_str(val: &Value) -> String {

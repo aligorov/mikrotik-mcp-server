@@ -1156,7 +1156,7 @@ pub async fn export_full_router_config(
     rand::thread_rng().fill_bytes(&mut rand_b);
     let temp_name = format!(
         "mcp-tmp-snap-{}-{}.rsc",
-        chrono::Utc::now().timestamp_millis(),
+        jiff::Timestamp::now().as_millisecond(),
         hex::encode(rand_b)
     );
 

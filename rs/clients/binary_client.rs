@@ -153,6 +153,34 @@ struct ActiveConnection {
     mux: Arc<Mutex<MultiplexState>>,
     alive: Arc<AtomicBool>,
     logged_in: AtomicBool,
+    reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        // The peer may never send EOF on a stale TCP connection. The writer
+        // drains queued cancellation frames when write_tx is dropped.
+        self.reader_task.abort();
+    }
+}
+
+struct PendingTagGuard<'a> {
+    conn: &'a ActiveConnection,
+    tag: String,
+    cancel_tag: String,
+    completed: bool,
+}
+
+impl Drop for PendingTagGuard<'_> {
+    fn drop(&mut self) {
+        self.conn.mux.lock().unwrap_or_else(|e| e.into_inner())
+            .pending_by_tag.remove(&self.tag);
+        if !self.completed && self.conn.alive.load(Ordering::Acquire) {
+            let _ = self.conn.send_bytes(encode_sentence(&[
+                "/cancel".to_string(), format!("=tag={}", self.tag), format!(".tag={}", self.cancel_tag),
+            ]));
+        }
+    }
 }
 
 impl ActiveConnection {
@@ -227,6 +255,17 @@ impl RouterOsBinaryClient {
         format!("t{n}")
     }
 
+    fn retire(&self, conn: &Arc<ActiveConnection>) {
+        // Existing tags keep their connection until they finish. A later command
+        // must log in again; never replay the command that timed out.
+        conn.logged_in.store(false, Ordering::Release);
+        if let Ok(mut cached) = self.conn_lock.try_lock() {
+            if cached.as_ref().is_some_and(|current| Arc::ptr_eq(current, conn)) {
+                cached.take();
+            }
+        }
+    }
+
     fn spawn_io<S>(router_id: String, stream: S) -> Arc<ActiveConnection>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -244,7 +283,11 @@ impl RouterOsBinaryClient {
         let router_id_w = router_id.clone();
         tokio::spawn(async move {
             while let Some(frame) = write_rx.recv().await {
-                if writer.write_all(&frame).await.is_err() || writer.flush().await.is_err() {
+                let write = async {
+                    writer.write_all(&frame).await?;
+                    writer.flush().await
+                };
+                if !matches!(tokio::time::timeout(Duration::from_secs(30), write).await, Ok(Ok(()))) {
                     alive_w.store(false, Ordering::Release);
                     let werr = MikroTikError::new(
                         "Binary API socket write failed",
@@ -261,12 +304,12 @@ impl RouterOsBinaryClient {
                     break;
                 }
             }
-            let _ = writer.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), writer.shutdown()).await;
         });
 
         let mux_r = Arc::clone(&mux);
         let alive_r = Arc::clone(&alive);
-        tokio::spawn(async move {
+        let reader_task = tokio::spawn(async move {
             let mut parser = SentenceStreamParser::new();
             let mut buf = [0u8; 8192];
             let disconnect_err = loop {
@@ -349,6 +392,7 @@ impl RouterOsBinaryClient {
             mux,
             alive,
             logged_in: AtomicBool::new(false),
+            reader_task,
         })
     }
 
@@ -582,6 +626,14 @@ impl RouterOsBinaryClient {
             tag: Some(tag.clone()),
         });
         let effective_timeout = opts.timeout_ms.unwrap_or(self.profile.api.timeout_ms);
+        // Only known read commands are unambiguous. /print may write a file.
+        let command = words[0].trim_end_matches('/');
+        let read_only = (command.ends_with("/print") || command.ends_with("/listen")
+            || matches!(command, "/console/inspect" | "/safe-mode/status"))
+            && !words.iter().skip(1).any(|word| {
+                let key = word.trim_start_matches(['?', '=']).split('=').next().unwrap_or("");
+                key.eq_ignore_ascii_case("file") || key.eq_ignore_ascii_case("append")
+            });
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         {
@@ -589,29 +641,6 @@ impl RouterOsBinaryClient {
             guard.pending_by_tag.insert(tag.clone(), tx);
         }
 
-        struct PendingTagGuard<'a> {
-            conn: &'a ActiveConnection,
-            tag: String,
-            cancel_tag: String,
-            completed: bool,
-        }
-        impl Drop for PendingTagGuard<'_> {
-            fn drop(&mut self) {
-                self.conn
-                    .mux
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .pending_by_tag
-                    .remove(&self.tag);
-                if !self.completed && self.conn.alive.load(Ordering::Acquire) {
-                    let _ = self.conn.send_bytes(encode_sentence(&[
-                        "/cancel".to_string(),
-                        format!("=tag={}", self.tag),
-                        format!(".tag={}", self.cancel_tag),
-                    ]));
-                }
-            }
-        }
         let mut pending_guard = PendingTagGuard {
             conn: &conn,
             tag: tag.clone(),
@@ -659,6 +688,7 @@ impl RouterOsBinaryClient {
                             .and_then(|c| c.parse::<u32>().ok());
                     }
                     ReplyType::Done => {
+                        pending_guard.completed = true;
                         let done_attributes = sentence.attributes;
                         if let Some(msg) = trap_msg {
                             return Err(MikroTikError::new(msg, MikroTikProtocol::Api)
@@ -683,15 +713,17 @@ impl RouterOsBinaryClient {
         })
         .await;
 
-        if outcome.is_ok() {
-            pending_guard.completed = true;
-        }
         drop(pending_guard);
 
         match outcome {
             Ok(Ok(res)) => Ok(res),
+            Ok(Err(e)) if !read_only && !conn.alive.load(Ordering::Acquire) => Err(e
+                .with_timeout(false, true)
+                .with_hint("Connection lost after dispatch. Reconcile router state before retrying this write.")
+                .into()),
             Ok(Err(e)) => Err(e.into()),
             Err(_) => {
+                self.retire(&conn);
                 Err(MikroTikError::new(
                     format!(
                         "Binary API command '{}' timed out after {effective_timeout}ms",
@@ -700,8 +732,12 @@ impl RouterOsBinaryClient {
                     MikroTikProtocol::Api,
                 )
                 .with_router(&self.profile.id)
-                .with_timeout(true, false)
-                .with_hint("Increase timeoutMs or use mikrotik_monitor_traffic / mikrotik_torch for streaming commands.")
+                .with_timeout(true, !read_only)
+                .with_hint(if read_only {
+                    "Check router reachability or use a streaming diagnostic for long-running reads."
+                } else {
+                    "The command may have completed. Reconcile router state before retrying this write."
+                })
                 .into())
             }
         }
@@ -730,21 +766,24 @@ impl RouterOsBinaryClient {
             return Err(e.with_router(&self.profile.id).into());
         }
 
+        let mut pending = PendingTagGuard {
+            conn: &conn, tag: tag.clone(), cancel_tag: self.next_tag(), completed: false,
+        };
         let mut items = Vec::new();
         let mut cancel_sent = false;
         let mut trap_error: Option<MikroTikError> = None;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(opts.duration_ms);
         let mut cancel_grace_deadline: Option<tokio::time::Instant> = None;
 
-        let send_cancel = |cancel_sent: &mut bool,
+        let mut send_cancel = |cancel_sent: &mut bool,
                            grace: &mut Option<tokio::time::Instant>| {
             if !*cancel_sent && conn.alive.load(Ordering::Acquire) {
                 *cancel_sent = true;
-                let cancel_tag = self.next_tag();
+                pending.completed = true;
                 let _ = conn.send_bytes(encode_sentence(&[
                     "/cancel".to_string(),
                     format!("=tag={tag}"),
-                    format!(".tag={cancel_tag}"),
+                    format!(".tag={}", pending.cancel_tag),
                 ]));
                 *grace = Some(tokio::time::Instant::now() + Duration::from_millis(1000));
             }
@@ -755,6 +794,7 @@ impl RouterOsBinaryClient {
             tokio::select! {
                 _ = tokio::time::sleep_until(next_wakeup) => {
                     if cancel_grace_deadline.is_some() {
+                        self.retire(&conn);
                         break;
                     }
                     send_cancel(&mut cancel_sent, &mut cancel_grace_deadline);
@@ -766,7 +806,9 @@ impl RouterOsBinaryClient {
                     match evt {
                         Ok(sentence) => match sentence.reply_type {
                             ReplyType::Re => {
-                                items.push(sentence.attributes);
+                                if items.len() < opts.max_items {
+                                    items.push(sentence.attributes);
+                                }
                                 if items.len() >= opts.max_items {
                                     send_cancel(&mut cancel_sent, &mut cancel_grace_deadline);
                                 }
@@ -789,16 +831,13 @@ impl RouterOsBinaryClient {
                             ReplyType::Done => break,
                             _ => {}
                         },
-                        Err(e) => {
-                            conn.mux.lock().unwrap().pending_by_tag.remove(&tag);
-                            return Err(e.into());
-                        }
+                        Err(e) => return Err(e.into()),
                     }
                 }
             }
         }
 
-        conn.mux.lock().unwrap().pending_by_tag.remove(&tag);
+        pending.completed = true;
 
         if let Some(terr) = trap_error {
             if items.is_empty() {

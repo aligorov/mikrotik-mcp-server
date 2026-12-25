@@ -2,7 +2,7 @@ services:
   mikrotik-mcp-gateway:
     build:
       context: .
-    image: mikrotik-mcp-gateway:3.0.4
+    image: mikrotik-mcp-gateway:3.0.5
     container_name: mikrotik-mcp-gateway
     restart: unless-stopped
     init: true

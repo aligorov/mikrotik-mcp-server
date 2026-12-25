@@ -307,9 +307,10 @@ pub fn validate_and_normalize_settings_patch(
                     }
                     "idsAutoBanTimeout" => {
                         let lower = trimmed.to_ascii_lowercase();
-                        if !ROS_DURATION_RE.is_match(&lower) {
+                        if !ROS_DURATION_RE.is_match(&lower) || (lower != "0" && !crate::ros_val::parse_duration_str_sec(&lower)
+                            .is_some_and(|secs| secs > 0.0 && secs <= 7.0 * 86_400.0)) {
                             return Err(AppError::validation(format!(
-                                "Invalid 'idsAutoBanTimeout': expected RouterOS duration (e.g. '1h', '1d', '15m') or '0', got '{trimmed}'."
+                                "Invalid 'idsAutoBanTimeout': expected a positive RouterOS duration up to 7d or '0', got '{trimmed}'."
                             )));
                         }
                         lower

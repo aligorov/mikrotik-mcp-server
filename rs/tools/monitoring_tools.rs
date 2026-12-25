@@ -112,7 +112,9 @@ async fn handle(args: &RosMap, ctx: &ToolExecContext) -> AppResult<CallToolResul
         }
         "clear" => {
             let only_res = args.bool_or("only_resolved", true);
-            let removed = ctx.manager.fleet_watcher.clear_incidents(only_res);
+            let watcher = ctx.manager.fleet_watcher.clone();
+            let removed = tokio::task::spawn_blocking(move || watcher.clear_incidents(only_res))
+                .await.map_err(|e| AppError::msg(e.to_string()))??;
             Ok(build_single_result(
                 &format!("Cleared {removed} Incident(s)"),
                 "fleet",

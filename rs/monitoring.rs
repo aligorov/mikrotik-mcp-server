@@ -8,16 +8,17 @@ use crate::ros_val::{
 };
 use crate::server::ip_filter::parse_ip;
 use crate::storage::{GatewayDatabase, IncidentCard, IncidentsDatabase};
-use chrono::{SecondsFormat, Utc};
+use jiff::{SignedDuration, Timestamp};
 use futures_util::future::join_all;
 use rand::RngCore;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +147,11 @@ pub struct RecordIncidentInput {
     pub defer_persist: bool,
 }
 
+enum WebhookJob {
+    Deliver { card: Box<IncidentCard>, urgent: bool, generation: u64 },
+    Flush(oneshot::Sender<()>),
+}
+
 struct WatcherState {
     running: bool,
     interval_sec: u64,
@@ -154,7 +160,11 @@ struct WatcherState {
     incidents: Vec<IncidentCard>,
     prev_states: HashMap<String, RouterObservedState>,
     webhook_sent_at: HashMap<String, Instant>,
+    webhook_tx: Option<mpsc::Sender<WebhookJob>>,
+    webhook_generation: u64,
+    webhook_failures: u64,
     dirty_incident_ids: HashSet<String>,
+    incident_flush_failures: u64,
     last_sweep_at: Option<String>,
     total_sweeps: u64,
     last_webhook_error: Option<String>,
@@ -163,15 +173,15 @@ struct WatcherState {
 
 pub struct FleetWatcher {
     manager_ref: Mutex<Weak<RouterManager>>,
-    db: Option<Arc<GatewayDatabase>>,
     incidents_db: Option<Arc<IncidentsDatabase>>,
-    allow_private_webhooks: Option<bool>,
+    allow_private_webhooks: bool,
     cooldown: Duration,
     max_incidents: usize,
     initial_enabled: bool,
     state: Mutex<WatcherState>,
     sweep_mutex: AsyncMutex<()>,
-    webhook_client: reqwest::Client,
+    persistence: Mutex<()>,
+    flush_scheduled: AtomicBool,
 }
 
 impl FleetWatcher {
@@ -197,18 +207,10 @@ impl FleetWatcher {
             .map(|idb| idb.load_all(max_inc))
             .unwrap_or_default();
 
-        let webhook_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(8))
-            .no_proxy()
-            .build()
-            .map_err(|e| AppError::msg(format!("Failed building webhook HTTP client: {e}")))?;
-
         Ok(Arc::new(Self {
             manager_ref: Mutex::new(Weak::new()),
-            db,
             incidents_db,
-            allow_private_webhooks: cfg.allow_private_webhooks,
+            allow_private_webhooks: allow_priv.unwrap_or(false),
             cooldown: Duration::from_millis(cfg.cooldown_ms),
             max_incidents: max_inc,
             initial_enabled: cfg.enabled,
@@ -220,14 +222,19 @@ impl FleetWatcher {
                 incidents: initial_incidents,
                 prev_states: HashMap::new(),
                 webhook_sent_at: HashMap::new(),
+                webhook_tx: None,
+                webhook_generation: 0,
+                webhook_failures: 0,
                 dirty_incident_ids: HashSet::new(),
+                incident_flush_failures: 0,
                 last_sweep_at: None,
                 total_sweeps: 0,
                 last_webhook_error: None,
                 timer_handle: None,
             }),
             sweep_mutex: AsyncMutex::new(()),
-            webhook_client,
+            persistence: Mutex::new(()),
+            flush_scheduled: AtomicBool::new(false),
         }))
     }
 
@@ -272,13 +279,33 @@ impl FleetWatcher {
         if let Some(h) = handle {
             h.abort();
         }
-        self.flush_persisted_incidents();
+    }
+
+    // Coalesce bursts into one blocking job. Periodic flush and shutdown also
+    // drain the dirty set, including changes made while SQLite was busy.
+    fn schedule_flush(self: &Arc<Self>) {
+        if self.incidents_db.is_none() || self.flush_scheduled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let watcher = Arc::clone(self);
+        let flush = move || {
+            watcher.flush_persisted_incidents();
+            watcher.flush_scheduled.store(false, Ordering::Release);
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(flush);
+        } else {
+            flush();
+        }
     }
 
     pub fn flush_persisted_incidents(&self) {
         let Some(idb) = &self.incidents_db else {
             return;
         };
+        // Serialize snapshot + commit with clear and shutdown. An older batch
+        // must never overwrite a newer remediation state after a slow write.
+        let _writer = self.persistence.lock().unwrap_or_else(|e| e.into_inner());
         let to_flush: Vec<IncidentCard> = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.dirty_incident_ids.is_empty() {
@@ -294,6 +321,12 @@ impl FleetWatcher {
         };
         // Lock ordering: watcher.state is dropped before acquiring incidents_db.conn inside upsert_batch.
         if let Err(err) = idb.upsert_batch(&to_flush) {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.incident_flush_failures += 1;
+            let failed: HashSet<_> = to_flush.iter().map(|card| &card.id).collect();
+            let WatcherState { incidents, dirty_incident_ids, .. } = &mut *state;
+            dirty_incident_ids.extend(incidents.iter().filter(|c| failed.contains(&c.id)).map(|c| c.id.clone()));
+            drop(state);
             eprintln!("[mikrotik-mcp-gateway] Warning: batched incident flush failed: {err}");
         }
     }
@@ -311,20 +344,17 @@ impl FleetWatcher {
                 guard.interval_sec = iv.clamp(15, 3600);
             }
             if let Some(url_opt) = webhook_url {
-                let allow_priv = self.allow_private_webhooks.or_else(|| {
-                    self.db
-                        .as_ref()
-                        .and_then(|d| d.get_persisted_settings())
-                        .and_then(|s| s.allow_private_webhooks)
-                });
                 guard.webhook_url = match url_opt {
                     None => None,
                     Some(ref s) if s.is_empty() => None,
-                    Some(ref s) => validate_webhook_url(Some(s), allow_priv)?,
+                    Some(ref s) => validate_webhook_url(Some(s), Some(self.allow_private_webhooks))?,
                 };
+                guard.webhook_sent_at.clear();
+                guard.webhook_generation += 1;
             }
             if let Some(sec_opt) = webhook_secret {
                 guard.webhook_secret = sec_opt.filter(|s| !s.is_empty());
+                guard.webhook_generation += 1;
             }
             guard.running
         };
@@ -361,8 +391,11 @@ impl FleetWatcher {
             "running": guard.running,
             "interval_sec": guard.interval_sec,
             "webhook_configured": guard.webhook_url.is_some(),
+            "webhook_failures": guard.webhook_failures,
             "last_sweep_at": guard.last_sweep_at,
             "total_sweeps": guard.total_sweeps,
+            "pending_incident_writes": guard.dirty_incident_ids.len(),
+            "incident_flush_failures": guard.incident_flush_failures,
             "incidents": {
                 "total": guard.incidents.len(),
                 "open": open,
@@ -434,7 +467,7 @@ impl FleetWatcher {
             .cloned()
     }
 
-    pub fn update_incident_status(&self, id: &str, status: &str) -> AppResult<IncidentCard> {
+    pub fn update_incident_status(self: &Arc<Self>, id: &str, status: &str) -> AppResult<IncidentCard> {
         let updated = {
             let mut guard = self.state.lock().unwrap();
             let found = guard
@@ -450,17 +483,17 @@ impl FleetWatcher {
                 }
             }
             let c = found.clone();
-            guard.dirty_incident_ids.remove(&c.id);
+            if self.incidents_db.is_some() {
+                guard.dirty_incident_ids.insert(c.id.clone());
+            }
             c
         };
-        if let Some(idb) = &self.incidents_db {
-            idb.upsert(&updated);
-        }
+        self.schedule_flush();
         Ok(updated)
     }
 
     pub fn update_incident_remediation(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         remediation_state: &str,
         ban_list: Option<String>,
@@ -488,53 +521,43 @@ impl FleetWatcher {
                 }
             }
             let c = found.clone();
-            guard.dirty_incident_ids.remove(&c.id);
+            if self.incidents_db.is_some() {
+                guard.dirty_incident_ids.insert(c.id.clone());
+            }
             c
         };
-        if let Some(idb) = &self.incidents_db {
-            idb.upsert(&updated);
-        }
+        self.schedule_flush();
         Ok(updated)
     }
 
-    pub fn clear_incidents(&self, only_resolved: bool) -> usize {
-        let removed = {
-            let mut guard = self.state.lock().unwrap();
-            let before = guard.incidents.len();
-            if only_resolved {
-                let resolved_ids: Vec<String> = guard
-                    .incidents
-                    .iter()
-                    .filter(|i| i.status == "resolved")
-                    .map(|i| i.id.clone())
-                    .collect();
-                for id in resolved_ids {
-                    guard.dirty_incident_ids.remove(&id);
-                }
-                guard.incidents.retain(|i| i.status != "resolved");
-            } else {
-                guard.incidents.clear();
-                guard.dirty_incident_ids.clear();
-            }
-            before - guard.incidents.len()
-        };
+    pub fn clear_incidents(&self, only_resolved: bool) -> AppResult<usize> {
+        let _writer = self.persistence.lock().unwrap_or_else(|e| e.into_inner());
+        let ids: HashSet<String> = self.state.lock().unwrap().incidents.iter()
+            .filter(|c| !only_resolved || c.status == "resolved").map(|c| c.id.clone()).collect();
         if let Some(idb) = &self.incidents_db {
-            idb.delete_cleared(only_resolved);
+            idb.delete_incidents(&ids)?;
         }
-        removed
+        let mut state = self.state.lock().unwrap();
+        state.incidents.retain(|card| !ids.contains(&card.id));
+        state.dirty_incident_ids.retain(|id| !ids.contains(id));
+        Ok(ids.len())
     }
 
     pub fn record_incident(self: &Arc<Self>, input: RecordIncidentInput) -> (IncidentCard, bool) {
         let now = now_iso();
-        let (card, is_new, defer) = {
+        let transition = input.category == "vrrp" && input.dedup_key.contains(":vrrp:transition:");
+        let (card, is_new, escalated) = {
             let mut guard = self.state.lock().unwrap();
             if let Some(existing) = guard
                 .incidents
                 .iter_mut()
                 .find(|i| i.dedup_key == input.dedup_key && i.status != "resolved")
             {
+                let rank = |s: &str| match s { "critical" => 2, "warning" => 1, _ => 0 };
+                let escalated = rank(&input.severity) > rank(&existing.severity);
                 existing.last_seen = now;
                 existing.occurrences += 1;
+                existing.title = input.title;
                 existing.details = input.details;
                 existing.severity = input.severity;
                 if input.flow_id.is_some() {
@@ -553,12 +576,10 @@ impl FleetWatcher {
                     existing.remediation_state = input.remediation_state;
                 }
                 let cloned = existing.clone();
-                if input.defer_persist {
+                if self.incidents_db.is_some() {
                     guard.dirty_incident_ids.insert(cloned.id.clone());
-                } else {
-                    guard.dirty_incident_ids.remove(&cloned.id);
                 }
-                (cloned, false, input.defer_persist)
+                (cloned, false, escalated)
             } else {
                 let mut rand_bytes = [0u8; 4];
                 rand::thread_rng().fill_bytes(&mut rand_bytes);
@@ -614,34 +635,26 @@ impl FleetWatcher {
                     let evicted = guard.incidents.remove(evict_idx);
                     guard.dirty_incident_ids.remove(&evicted.id);
                 }
-                if input.defer_persist {
+                if self.incidents_db.is_some() && guard.incidents.first().is_some_and(|c| c.id == id) {
                     guard.dirty_incident_ids.insert(id);
                 }
-                (card, true, input.defer_persist)
+                (card, true, false)
             }
         };
 
-        if !defer {
-            if let Some(idb) = &self.incidents_db {
-                idb.upsert(&card);
-            }
+        if !input.defer_persist {
+            self.schedule_flush();
         }
 
-        if is_new {
-            let watcher = Arc::clone(self);
-            let webhook_card = card.clone();
-            if tokio::runtime::Handle::try_current().is_ok() {
-                tokio::spawn(async move {
-                    watcher.dispatch_webhook(webhook_card).await;
-                });
-            }
+        if is_new || escalated || transition {
+            self.enqueue_webhook(&card, escalated || transition);
         }
 
         (card, is_new)
     }
 
-    pub fn auto_resolve(&self, dedup_key: &str) -> bool {
-        let resolved_card = {
+    pub fn auto_resolve(self: &Arc<Self>, dedup_key: &str) -> bool {
+        {
             let mut guard = self.state.lock().unwrap();
             let Some(existing) = guard
                 .incidents
@@ -652,105 +665,140 @@ impl FleetWatcher {
             };
             existing.status = "resolved".to_string();
             existing.resolved_at = Some(now_iso());
-            let c = existing.clone();
-            guard.dirty_incident_ids.remove(&c.id);
-            c
-        };
-        if let Some(idb) = &self.incidents_db {
-            idb.upsert(&resolved_card);
+            if self.incidents_db.is_some() {
+                let id = existing.id.clone();
+                guard.dirty_incident_ids.insert(id);
+            }
         }
+        self.schedule_flush();
         true
     }
 
-    async fn dispatch_webhook(&self, card: IncidentCard) {
+    fn enqueue_webhook(self: &Arc<Self>, card: &IncidentCard, bypass_cooldown: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.webhook_url.is_none() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            state.webhook_failures += 1;
+            state.last_webhook_error = Some("Webhook runtime unavailable".into());
+            return;
+        };
+        let generation = state.webhook_generation;
+        let tx = state.webhook_tx.get_or_insert_with(|| {
+            let (tx, mut rx) = mpsc::channel(256);
+            let weak = Arc::downgrade(self);
+            runtime.spawn(async move {
+                while let Some(job) = rx.recv().await {
+                    match job {
+                        WebhookJob::Deliver { card, urgent, generation } => {
+                            let Some(watcher) = weak.upgrade() else { break };
+                            watcher.dispatch_webhook(&card, urgent, generation).await;
+                        }
+                        WebhookJob::Flush(ack) => { let _ = ack.send(()); }
+                    }
+                }
+            });
+            tx
+        });
+        if tx.try_send(WebhookJob::Deliver {
+            card: Box::new(card.clone()), urgent: bypass_cooldown, generation,
+        }).is_err() {
+            state.webhook_failures += 1;
+            state.last_webhook_error = Some("Webhook queue unavailable or full".into());
+        }
+    }
+
+    pub async fn flush_webhooks(&self) {
+        let sender = self.state.lock().unwrap().webhook_tx.clone();
+        if let Some(tx) = sender {
+            let (ack, done) = oneshot::channel();
+            if tx.send(WebhookJob::Flush(ack)).await.is_err() || done.await.is_err() {
+                eprintln!("[mikrotik-mcp-gateway] Webhook delivery worker unavailable");
+            }
+        }
+    }
+
+    async fn dispatch_webhook(&self, card: &IncidentCard, bypass_cooldown: bool, generation: u64) {
         let (url, secret) = {
-            let mut guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap();
+            // A queued incident belongs to the endpoint configured when it occurred.
+            if guard.webhook_generation != generation {
+                return;
+            }
             let Some(url) = guard.webhook_url.clone() else {
                 return;
             };
-            let now = Instant::now();
-            if let Some(&last) = guard.webhook_sent_at.get(&card.dedup_key) {
-                if now.duration_since(last) < self.cooldown {
-                    return;
-                }
+            if !bypass_cooldown && guard.webhook_sent_at.get(&card.dedup_key).is_some_and(|last| last.elapsed() < self.cooldown) {
+                return;
             }
-            if guard.webhook_sent_at.len() >= 1024 {
-                let cutoff = self.cooldown;
-                guard
-                    .webhook_sent_at
-                    .retain(|_, ts| now.duration_since(*ts) < cutoff);
-                if guard.webhook_sent_at.len() >= 1024 {
-                    guard.webhook_sent_at.clear();
-                }
-            }
-            guard.webhook_sent_at.insert(card.dedup_key.clone(), now);
             (url, guard.webhook_secret.clone())
         };
 
-        let allow_priv = self.allow_private_webhooks.unwrap_or_else(|| {
-            self.db
-                .as_ref()
-                .and_then(|d| d.get_persisted_settings())
-                .and_then(|s| s.allow_private_webhooks)
-                .unwrap_or_else(|| {
-                    !cfg!(feature = "container")
-                        && std::env::var("MCP_ALLOW_PRIVATE_WEBHOOKS")
-                            .ok()
-                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-                })
-        });
-        let require_https = secret.is_some() && !allow_priv;
-        let (parsed_url, host, addrs) = match crate::net_safety::validate_and_resolve_external_url(
-            &url,
-            allow_priv,
-            require_https,
-            "Alert webhook URL",
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                self.state.lock().unwrap().last_webhook_error = Some(e.to_string());
-                return;
-            }
-        };
-        let pinned_client = match crate::net_safety::build_pinned_http_client(
-            &host,
-            &addrs,
-            Duration::from_secs(8),
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                self.state.lock().unwrap().last_webhook_error = Some(e.to_string());
-                return;
-            }
-        };
-        let _ = &self.webhook_client;
-
-        let mut req = pinned_client.post(parsed_url).json(&serde_json::json!({
+        let event_key = format!("{}-{}", card.id, card.occurrences);
+        let body = serde_json::json!({
             "event": "mikrotik_incident",
             "incident_id": card.id,
-            "ts": card.ts,
+            "occurrences": card.occurrences,
+            "ts": card.last_seen,
             "router": card.router,
             "severity": card.severity,
             "category": card.category,
             "title": card.title,
             "details": card.details,
-        }));
-        if let Some(sec) = secret {
-            req = req.bearer_auth(sec);
-        }
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => {
-                self.state.lock().unwrap().last_webhook_error = None;
+        });
+        let deadline = Duration::from_secs(8);
+        for attempt in 0..3 {
+            let send = async {
+                // Recheck the target and pin the resolved addresses on every attempt.
+                let (parsed, host, addrs) = crate::net_safety::validate_and_resolve_external_url(
+                    &url, self.allow_private_webhooks, secret.is_some() && !self.allow_private_webhooks,
+                    "Alert webhook URL",
+                ).await?;
+                let client = crate::net_safety::build_pinned_http_client(&host, &addrs, deadline)?;
+                let mut req = client.post(parsed).header("Idempotency-Key", &event_key).json(&body);
+                if let Some(sec) = &secret {
+                    req = req.bearer_auth(sec);
+                }
+                req.send().await.map_err(|e| AppError::msg(e.without_url().to_string()))
+            };
+            let mut delay = Duration::from_millis(250 << attempt);
+            let (message, retry) = match tokio::time::timeout(deadline, send).await {
+                Ok(Ok(resp)) if resp.status().is_success() => {
+                    let mut state = self.state.lock().unwrap();
+                    if state.webhook_generation != generation {
+                        return;
+                    }
+                    state.last_webhook_error = None;
+                    if state.webhook_sent_at.len() >= 1024 {
+                        state.webhook_sent_at.retain(|_, ts| ts.elapsed() < self.cooldown);
+                        if state.webhook_sent_at.len() >= 1024 {
+                            state.webhook_sent_at.clear();
+                        }
+                    }
+                    state.webhook_sent_at.insert(card.dedup_key.clone(), Instant::now());
+                    return;
+                }
+                Ok(Ok(resp)) => {
+                    let status = resp.status().as_u16();
+                    if let Some(seconds) = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|s| s.parse().ok()) {
+                        delay = delay.max(Duration::from_secs(seconds));
+                    }
+                    (format!("Webhook HTTP {status}"), matches!(status, 408 | 429 | 500..=599))
+                }
+                Ok(Err(err)) => (err.to_string(), !matches!(err, AppError::Validation(_))),
+                Err(_) => ("Webhook delivery timeout".into(), true),
+            };
+            if !retry || attempt == 2 || delay > deadline {
+                let mut state = self.state.lock().unwrap();
+                state.last_webhook_error = Some(message);
+                state.webhook_failures += 1;
+                return;
             }
-            Ok(resp) => {
-                self.state.lock().unwrap().last_webhook_error =
-                    Some(format!("Webhook HTTP {}", resp.status().as_u16()));
-            }
-            Err(e) => {
-                self.state.lock().unwrap().last_webhook_error =
-                    Some(e.without_url().to_string());
+            tokio::time::sleep(delay).await;
+            let state = self.state.lock().unwrap();
+            if state.webhook_generation != generation {
+                return;
             }
         }
     }
@@ -1251,6 +1299,7 @@ pub struct NormalizedNsmAlert {
     pub title: String,
     pub details: String,
     pub suggested_action: bool,
+    pub flow_established: bool,
     pub crowdsec_verified: bool,
 }
 
@@ -1415,7 +1464,8 @@ fn normalize_crowdsec_item(
         .or_else(|| extract_meta_value(root_meta, &["dest_port", "dst_port"]))
         .and_then(|s| s.parse::<i64>().ok());
     let proto = extract_meta_value(evt_meta, &["proto", "protocol"])
-        .or_else(|| extract_meta_value(root_meta, &["proto", "protocol"]));
+        .or_else(|| extract_meta_value(root_meta, &["proto", "protocol"]))
+        .or_else(|| to_opt_str(obj.get("proto").or_else(|| obj.get("protocol")), 32));
     let flow_id = extract_meta_value(evt_meta, &["flow_id"])
         .or_else(|| extract_meta_value(root_meta, &["flow_id"]));
     let sid = extract_meta_value(evt_meta, &["suricata_alert_signature_id", "sid"])
@@ -1538,6 +1588,7 @@ fn normalize_crowdsec_item(
         ja4,
         direction: None,
         suggested_action: has_ban_decision || severity == "critical",
+        flow_established: false,
         crowdsec_verified: has_ban_decision
             && obj.get("crowdsec_verified").and_then(Value::as_bool) == Some(true),
         severity,
@@ -1610,7 +1661,15 @@ fn normalize_suricata_item(
             .or_else(|| obj.get("dst_port"))
             .or_else(|| obj.get("dstPort")),
     );
-    let proto = to_opt_str(obj.get("proto"), 32).map(|p| p.to_ascii_uppercase());
+    let proto = to_opt_str(obj.get("proto").or_else(|| obj.get("protocol")), 32)
+        .map(|p| p.to_ascii_uppercase());
+    // A flow identifier is assigned even for a single datagram. Require evidence
+    // from both directions of the same sensor flow, never a caller-supplied flag.
+    let flow_established = obj.obj_field("flow").is_some_and(|flow| {
+        ["pkts_toserver", "pkts_toclient"].iter().all(|key| {
+            flow.get(*key).and_then(Value::as_u64).is_some_and(|count| count > 0)
+        })
+    });
     let flow_id = to_opt_str(obj.get("flow_id").or_else(|| obj.get("flowId")), 64);
     let ja4 = to_opt_str(
         tls_rec
@@ -1686,6 +1745,7 @@ fn normalize_suricata_item(
         ja4,
         direction,
         suggested_action: severity == "critical",
+        flow_established,
         crowdsec_verified: false,
         severity,
         title: format!(
@@ -2033,11 +2093,11 @@ pub struct AutoBanAttempt {
 }
 
 static VALID_TIMEOUT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^\d+[smhdw]$").expect("timeout re"));
+    LazyLock::new(|| Regex::new(r"(?i)^(?:\d+[smhdw])+$").expect("timeout re"));
 
 fn normalize_timeout(raw: Option<&str>) -> String {
     if let Some(cand) = raw.map(str::trim).filter(|s| VALID_TIMEOUT_RE.is_match(s)) {
-        if parse_duration_str_sec(cand).is_some_and(|s| s > 0.0) {
+        if parse_duration_str_sec(cand).is_some_and(|s| s > 0.0 && s <= 7.0 * 86_400.0) {
             return cand.to_string();
         }
     }
@@ -2309,7 +2369,7 @@ impl IdsAutoRemediator {
                         target_ip: target_ip.clone(),
                         protocol: proto,
                         proto_hint: alert.proto.clone(),
-                        flow_established: alert.flow_id.is_some(),
+                        flow_established: alert.flow_established,
                         crowdsec_verified: alert.crowdsec_verified,
                         allow_stateless_udp: false,
                     },
@@ -2352,7 +2412,7 @@ impl IdsAutoRemediator {
                         duration_ms: started.elapsed().as_millis() as u64,
                         args: Some(args_map),
                         error: Some(reason.clone()),
-                    });
+                    }).await;
                     return Ok(AutoBanAttempt {
                         incident_id,
                         router_id,
@@ -2527,8 +2587,7 @@ impl IdsAutoRemediator {
                 }
 
                 let dur_sec = parse_duration_str_sec(&cfg.timeout).unwrap_or(3600.0) as i64;
-                let expires_at = (Utc::now() + chrono::Duration::seconds(dur_sec))
-                    .to_rfc3339_opts(SecondsFormat::Millis, true);
+                let expires_at = format!("{:.3}", Timestamp::now() + SignedDuration::from_secs(dur_sec));
                 if manager.fleet_watcher.get_incident(&incident_id).is_some() {
                     let _ = manager.fleet_watcher.update_incident_remediation(
                         &incident_id,
@@ -2566,7 +2625,7 @@ impl IdsAutoRemediator {
                     duration_ms: started.elapsed().as_millis() as u64,
                     args: Some(args_map),
                     error: None,
-                });
+                }).await;
 
                 Ok(AutoBanAttempt {
                     incident_id,
@@ -2604,7 +2663,7 @@ impl IdsAutoRemediator {
                     duration_ms: started.elapsed().as_millis() as u64,
                     args: Some(args_map),
                     error: Some(err_text.clone()),
-                });
+                }).await;
                 AutoBanAttempt {
                     incident_id,
                     router_id,

@@ -1,7 +1,7 @@
 use crate::clients::binary_client::ApiStreamOptions;
 use crate::clients::{QueryMenuOptions, RequestedProtocol, RouterManager};
 use crate::errors::AppError;
-use crate::logging::{McpAuditEntry, POWER_CMD_RE};
+use crate::logging::McpAuditEntry;
 use crate::ros_val::{now_iso, val_to_str, RosMap, RosMapExt};
 use crate::snapshots::SaveSnapshotInput;
 use crate::tools::generic_tools::{
@@ -1396,6 +1396,9 @@ async fn handle_fleet_execute(
     let script_format = args.opt_str("script_format").unwrap_or("auto");
     let import_dry_run = args.get("import_dry_run").and_then(|v| v.as_bool());
     let dry_run = args.bool_field("dry_run");
+    if ctx.deny_power_actions && !dry_run {
+        return Err(AppError::msg("Fleet script execution is disabled by denyPowerActions."));
+    }
     let safe_mode = args.bool_or("safe_mode", true);
     let execution_mode = args.opt_str("execution_mode").unwrap_or("parallel");
     let stop_on_error = args.bool_field("stop_on_error");
@@ -1519,11 +1522,6 @@ async fn handle_fleet_execute(
 
         if let Some(err) = render_err {
             return Err(AppError::msg(err));
-        }
-        if ctx.deny_power_actions && !dry_run && POWER_CMD_RE.is_match(&script) {
-            return Err(AppError::msg(format!(
-                "Access denied: rendered script for router '{id}' contains reboot/shutdown/reset-configuration blocked by gateway policy (MCP_DENY_POWER_ACTIONS=true)."
-            )));
         }
         let final_script = if safe_mode {
             wrap_script_with_safe_mode(
@@ -1915,7 +1913,7 @@ async fn handle_fleet_execute(
                     duration_ms: dur_ms,
                     args: Some(audit_args),
                     error: error_text,
-                });
+                }).await;
 
                 mgr.audit_logger
                     .emit_router_marker(

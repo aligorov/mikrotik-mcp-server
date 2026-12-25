@@ -7,7 +7,7 @@ use crate::tools::helpers::{
     run_tool_safely, CallToolResult, CrudActionInput, PaginatedInput, ResponseFormat,
     ToolExecContext,
 };
-use chrono::{DateTime, NaiveDateTime, Utc};
+use jiff::{civil::DateTime, tz::Offset, Timestamp};
 use futures_util::future::join_all;
 use regex::Regex;
 use serde::Serialize;
@@ -27,15 +27,24 @@ fn parse_ros_timestamp_ms(raw: &str) -> Option<i64> {
     if s.is_empty() {
         return None;
     }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Some(dt.timestamp_millis());
+    if let Ok(dt) = s.parse::<Timestamp>() {
+        return Some(dt.as_millisecond());
     }
     for fmt in ["%Y-%m-%d %H:%M:%S", "%b/%d/%Y %H:%M:%S", "%Y/%m/%d %H:%M:%S"] {
-        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
-            return Some(ndt.and_utc().timestamp_millis());
+        if let Ok(ndt) = DateTime::strptime(fmt, s) {
+            return Some(Offset::UTC.to_timestamp(ndt).ok()?.as_millisecond());
         }
     }
     None
+}
+
+#[test]
+fn certificate_dates_accept_ros_and_rfc3339_timestamps() {
+    for date in ["1970-01-01T01:00:00+01:00", "1970-01-01 00:00:00", "jan/01/1970 00:00:00", "1970/01/01 00:00:00"] {
+        assert_eq!(parse_ros_timestamp_ms(date), Some(0), "{date}");
+    }
+    assert_eq!(parse_ros_timestamp_ms("1970-01-01T00:00:00.123Z"), Some(123));
+    assert_eq!(parse_ros_timestamp_ms("invalid"), None);
 }
 
 fn parse_days_remaining(cert: &RosMap, now_ms: i64) -> Option<f64> {
@@ -106,7 +115,7 @@ pub fn analyze_router_certificates(
         max_certificates,
     } = opts;
     let threshold = days_threshold.unwrap_or(30.0);
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = Timestamp::now().as_millisecond();
 
     let mut usage_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut record_use = |raw: Option<&str>, consumer: String| {

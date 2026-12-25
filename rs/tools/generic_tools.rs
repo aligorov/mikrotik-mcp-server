@@ -2,7 +2,6 @@ use crate::clients::binary_client::ApiCommandOptions;
 use crate::clients::rest_client::RestRequestOptions;
 use crate::clients::{QueryMenuOptions, RequestedProtocol, RouterAccountRole, RouterManager, RunCommandOptions};
 use crate::errors::{AppError, AppResult, MikroTikError, MikroTikProtocol};
-use crate::logging::POWER_CMD_RE;
 use crate::ros_val::{val_to_str, RosMap, RosMapExt};
 use crate::tools::helpers::{
     build_paginated_result, build_single_result, build_url_path_with_id, clean_menu_path,
@@ -418,7 +417,11 @@ pub async fn execute_script_with_managed_safe_mode(
             }),
             Err(err) => {
                 let msg = err.raw_message();
-                if msg.contains("safe-mode/release") || msg.to_ascii_lowercase().contains("while releasing") {
+                if msg.contains("safe-mode/release") || msg.to_ascii_lowercase().contains("while releasing")
+                    || err.as_mikrotik().is_some_and(|e| e.timed_out || e.ambiguous_write_outcome)
+                {
+                    // A new Binary session cannot undo changes from a retired one.
+                    manager.invalidate_router(&profile.id).await;
                     return Ok(ManagedSafeModeExecutionResult {
                         router: profile.id,
                         protocol: "api",
@@ -808,6 +811,9 @@ async fn handle_api_command(args: &RosMap, ctx: &ToolExecContext) -> AppResult<C
 }
 
 async fn handle_execute_script(args: &RosMap, ctx: &ToolExecContext) -> AppResult<CallToolResult> {
+    if ctx.deny_power_actions {
+        return Err(AppError::msg("Script execution is disabled by denyPowerActions."));
+    }
     let target_router = resolve_router_param(args);
     let mode = args.opt_str("mode").unwrap_or("inline");
     let script = args
@@ -839,11 +845,7 @@ async fn handle_execute_script(args: &RosMap, ctx: &ToolExecContext) -> AppResul
             .query_menu(QueryMenuOptions {
                 router_id: Some(profile.id.clone()),
                 menu_path: "system/script".to_string(),
-                proplist: Some(if ctx.deny_power_actions {
-                    ".id,name,source".to_string()
-                } else {
-                    ".id,name".to_string()
-                }),
+                proplist: Some(".id,name".to_string()),
                 filter_params: Some(filter),
                 protocol: proto,
                 read_only: Some(true),
@@ -851,19 +853,6 @@ async fn handle_execute_script(args: &RosMap, ctx: &ToolExecContext) -> AppResul
             })
             .await?;
 
-        if ctx.deny_power_actions {
-            if found.items.len() != 1 {
-                return Ok(tool_error_result(
-                    "Access denied: saved script could not be uniquely resolved for deny-power inspection (MCP_DENY_POWER_ACTIONS=true).",
-                ));
-            }
-            let source = found.items[0].str_field("source");
-            if POWER_CMD_RE.is_match(source) {
-                return Ok(tool_error_result(
-                    "Access denied: saved script contains reboot/shutdown/reset-configuration commands blocked by gateway policy (MCP_DENY_POWER_ACTIONS=true).",
-                ));
-            }
-        }
         if let Some(fid) = found.items.first().and_then(|m| m.opt_string(".id")) {
             script_target = fid;
         }
@@ -1099,7 +1088,7 @@ async fn handle_export_config(args: &RosMap, ctx: &ToolExecContext) -> AppResult
     let temp_name = keep_file.clone().unwrap_or_else(|| {
         format!(
             "mcp-tmp-export-{}-{}.rsc",
-            chrono::Utc::now().timestamp_millis(),
+            jiff::Timestamp::now().as_millisecond(),
             hex::encode(rand_b)
         )
     });

@@ -120,6 +120,7 @@ pub struct RunCommandResult {
 
 #[derive(Default)]
 pub struct RouterManagerOptions {
+    pub startup_guards: StartupGuards,
     pub audit: McpAuditLoggerConfig,
     pub snapshot_dir: Option<String>,
     pub watcher: FleetWatcherConfig,
@@ -128,6 +129,13 @@ pub struct RouterManagerOptions {
     pub incidents_db: Option<Arc<IncidentsDatabase>>,
     pub ingest: AlertIngestorOptions,
     pub auto_ban: IdsAutoBanDefaults,
+}
+
+/// Process-level restrictions survive live policy reloads and also apply to background work.
+#[derive(Default)]
+pub struct StartupGuards {
+    pub read_only: bool,
+    pub deny_power: bool,
 }
 
 pub type SecurityReloadHook = Arc<dyn Fn() -> AppResult<()> + Send + Sync>;
@@ -150,6 +158,7 @@ impl Default for RuntimeSecurityContext {
 }
 
 pub struct RouterManager {
+    pub(crate) startup_guards: StartupGuards,
     pub registry: Arc<RouterRegistry>,
     pub audit_logger: Arc<McpAuditLogger>,
     pub snapshot_store: Arc<ConfigSnapshotStore>,
@@ -202,6 +211,7 @@ impl RouterManager {
         );
 
         let mgr = Arc::new(Self {
+            startup_guards: opts.startup_guards,
             registry,
             audit_logger,
             snapshot_store,
@@ -281,6 +291,11 @@ impl RouterManager {
             ctx.allow_insecure_no_auth,
             ctx.has_auth_tokens,
         )?;
+        if (self.startup_guards.read_only && normalized.get("readOnlyMode") == Some(&Value::Bool(false)))
+            || (self.startup_guards.deny_power && normalized.get("denyPowerActions") == Some(&Value::Bool(false)))
+        {
+            return Err(AppError::validation("Cannot disable a restriction enforced at process startup."));
+        }
         let updated = db.update_persisted_settings_json(&normalized)?;
         if mark_setup_completed {
             let _ = db.set_setup_completed();
@@ -686,7 +701,7 @@ impl RouterManager {
     }
 
     pub fn get_effective_access_mode(&self, session_mode: &str) -> &'static str {
-        if session_mode == "readonly" {
+        if self.startup_guards.read_only || session_mode == "readonly" {
             return "readonly";
         }
         if let Some(db) = &self.db {
@@ -700,7 +715,7 @@ impl RouterManager {
     }
 
     pub fn get_effective_deny_power_actions(&self, default_deny: bool) -> bool {
-        if default_deny {
+        if self.startup_guards.deny_power || default_deny {
             return true;
         }
         if let Some(db) = &self.db {
@@ -714,9 +729,15 @@ impl RouterManager {
     }
 
     pub async fn close_all(&self) {
-        self.alert_ingestor.close();
-        let _ = self.ids_auto_remediator.flush_pending().await;
         self.fleet_watcher.stop();
+        let _ = self.ids_auto_remediator.flush_pending().await;
+        let ingestor = Arc::clone(&self.alert_ingestor);
+        if let Err(err) = tokio::task::spawn_blocking(move || ingestor.close()).await {
+            eprintln!("[mikrotik-mcp-gateway] Incident shutdown flush failed: {err}");
+        }
+        if tokio::time::timeout(std::time::Duration::from_secs(8), self.fleet_watcher.flush_webhooks()).await.is_err() {
+            eprintln!("[mikrotik-mcp-gateway] Pending webhook delivery exceeded shutdown deadline");
+        }
 
         let bins: Vec<Arc<RouterOsBinaryClient>> = {
             let mut guard = self.binary_clients.lock().unwrap();
@@ -731,13 +752,19 @@ impl RouterManager {
                 r.close();
             }
         }
-        if let Some(inc) = &self.incidents_db {
-            inc.close();
+        let incidents = self.incidents_db.clone();
+        let gateway = self.db.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            if let Some(db) = incidents {
+                db.close();
+            }
+            if let Some(db) = gateway {
+                db.close();
+            }
+        }).await {
+            eprintln!("[mikrotik-mcp-gateway] SQLite shutdown failed: {err}");
         }
-        if let Some(db) = &self.db {
-            db.close();
-        }
-        self.audit_logger.flush();
+        self.audit_logger.flush().await;
     }
 }
 
