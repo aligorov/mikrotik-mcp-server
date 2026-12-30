@@ -1,6 +1,6 @@
 # MikroTik RouterOS 7 MCP Gateway Plugin (`mikrotik-mcp-gateway`)
 
-Unified plugin bundle for connecting **`mikrotik-mcp-gateway` v3.0.5** (56 RouterOS 7.24+ MCP tools + `mikrotik-routeros` skill + RouterOS v7 safety rules) in **one command** across Claude Code, Codex, Google Antigravity, Cursor, and Gemini CLI.
+Unified plugin bundle for connecting **`mikrotik-mcp-gateway` v3.0.6** (56 RouterOS 7.24+ MCP tools + `mikrotik-routeros` skill + RouterOS v7 safety rules) in **one command** across Claude Code, Codex, Google Antigravity, Cursor, and Gemini CLI.
 
 ## One-Command Installation
 

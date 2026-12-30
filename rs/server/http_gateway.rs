@@ -370,12 +370,45 @@ pub struct GatewayHttpState {
     request_timeout: Duration,
 }
 
+fn is_unauthenticated_dashboard_flow(path: &str) -> bool {
+    path.starts_with("/api/dashboard/setup") || path == "/api/dashboard/reset-token"
+}
+
 impl GatewayHttpState {
+    pub async fn sync_security_if_db_changed(self: &Arc<Self>) {
+        let Some(db) = self.manager.db.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let this = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(dv) = db.external_data_version_if_changed() {
+                if this.reload_security_from_db().is_ok() {
+                    db.mark_data_version_synced(dv);
+                }
+            }
+        })
+        .await;
+    }
+
     pub fn reload_security_from_db(&self) -> AppResult<()> {
         let Some(db) = &self.manager.db else {
             return Ok(());
         };
+        let db_bootstrapped = db.is_bootstrapped() || db.has_any_access_policy();
+        let cached_policies: Vec<CachedPolicyDigest> = db
+            .list_enabled_policy_digests()?
+            .into_iter()
+            .map(|(id, role, deny_power_actions, digest)| CachedPolicyDigest {
+                id,
+                role,
+                deny_power_actions,
+                digest,
+            })
+            .collect();
         let Some(s) = db.get_persisted_settings_checked()? else {
+            let mut guard = self.security.write().unwrap_or_else(|e| e.into_inner());
+            guard.db_bootstrapped = db_bootstrapped || guard.db_bootstrapped;
+            guard.cached_policies = cached_policies;
             return Ok(());
         };
         let mut rt = GatewayRuntimeConfig {
@@ -399,17 +432,6 @@ impl GatewayHttpState {
             .iter()
             .map(|o| o.trim_end_matches('/').to_string())
             .filter(|v| !v.is_empty())
-            .collect();
-        let db_bootstrapped = db.is_bootstrapped();
-        let cached_policies = db
-            .list_enabled_policy_digests()?
-            .into_iter()
-            .map(|(id, role, deny_power_actions, digest)| CachedPolicyDigest {
-                id,
-                role,
-                deny_power_actions,
-                digest,
-            })
             .collect();
         let auth_required = !rt.allow_insecure_no_auth;
         self.manager.audit_logger.refresh_router_logging_from_db(db);
@@ -744,6 +766,9 @@ async fn global_security_middleware(
         }
     };
 
+    if req.uri().path() != "/healthz" {
+        state.sync_security_if_db_changed().await;
+    }
     let sec = state.security.read().unwrap().clone();
     let host_ok = sec.host_policy.allow_any
         || sec.host_policy.exact_hosts.contains(&parsed_host)
@@ -780,7 +805,7 @@ async fn global_security_middleware(
         let norm = origin.trim_end_matches('/');
         let allowed = if !sec.allowed_origins.is_empty() {
             sec.allowed_origins.contains(norm)
-        } else if !sec.auth_required || req.uri().path().starts_with("/api/dashboard/setup") {
+        } else if !sec.auth_required || is_unauthenticated_dashboard_flow(req.uri().path()) {
             let host_hdr = headers
                 .get(header::HOST)
                 .and_then(|v| v.to_str().ok())
@@ -824,7 +849,7 @@ async fn global_security_middleware(
         .ok()
         .or(sock_ip);
     let now = Instant::now();
-    if path.starts_with("/api/dashboard/setup") {
+    if is_unauthenticated_dashboard_flow(&path) {
         if let Some(ip) = client_ip {
             let allowed = state
                 .rate_limiter
@@ -938,7 +963,10 @@ async fn run_http_operation(
     }
     // Axum runs Json extractors before entering the handler. Authorize first, then
     // recheck in the handler in case permissions changed during a slow upload.
-    let setup = matches!(path, "/api/dashboard/setup" | "/api/dashboard/setup/test");
+    let setup = matches!(
+        path,
+        "/api/dashboard/setup" | "/api/dashboard/setup/test" | "/api/dashboard/reset-token"
+    );
     if !setup {
         let scopes: &[&str] = if dashboard {
             &["mikrotik:admin"]
@@ -1654,7 +1682,10 @@ pub async fn start_http_gateway_with_timeouts(
     manager: Arc<RouterManager>,
     timeouts: HttpTimeoutConfig,
 ) -> AppResult<HttpGatewayHandle> {
-    let db_bootstrapped = manager.db.as_ref().is_some_and(|d| d.is_bootstrapped());
+    let db_bootstrapped = manager
+        .db
+        .as_ref()
+        .is_some_and(|d| d.is_bootstrapped() || d.has_any_access_policy());
     let db_has_policies = manager
         .db
         .as_ref()

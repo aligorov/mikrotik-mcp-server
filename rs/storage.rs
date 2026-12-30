@@ -9,8 +9,15 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 use subtle::ConstantTimeEq;
+
+const SETUP_CODE_FILE: &str = "setup-code.txt";
+const SETUP_CODE_META_KEY: &str = "setup_code_sha256";
+const RESET_CODE_FILE: &str = "reset-code.txt";
+const RESET_TRIGGER_FILE: &str = "reset-admin-token";
+const RESET_CODE_META_KEY: &str = "reset_code_sha256";
 
 pub fn sha256_hex(raw: &str) -> String {
     let mut hasher = Sha256::new();
@@ -257,6 +264,29 @@ pub enum InitialSetupResult {
     InvalidCode,
 }
 
+#[derive(Debug, Clone)]
+pub struct CliResetTokenResult {
+    pub summary: AccessPolicySummary,
+    pub token: String,
+    pub revoked_other_admins: usize,
+}
+
+pub enum TokenResetResult {
+    Complete {
+        summary: AccessPolicySummary,
+        revoked_other_admins: usize,
+    },
+    NotPending,
+    InvalidCode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetTriggerOutcome {
+    NoTrigger,
+    ResetCodeIssued,
+    SetupCodeRefreshed,
+}
+
 fn harden_db_files(db_path: &Path) {
     #[cfg(unix)]
     {
@@ -278,6 +308,7 @@ pub type PolicyDigestRow = (String, String, bool, [u8; 32]);
 pub struct GatewayDatabase {
     pub db_path: String,
     conn: Mutex<Option<Connection>>,
+    last_data_version: AtomicI64,
 }
 
 impl GatewayDatabase {
@@ -313,8 +344,17 @@ impl GatewayDatabase {
         let db = Self {
             db_path: db_path.to_string(),
             conn: Mutex::new(Some(conn)),
+            last_data_version: AtomicI64::new(0),
         };
         db.init_schema()?;
+        if db_path != ":memory:" {
+            if let Ok(dv) = db.with_conn(|c| {
+                c.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+                    .map_err(|e| AppError::msg(e.to_string()))
+            }) {
+                db.last_data_version.store(dv, Ordering::Release);
+            }
+        }
         Ok(db)
     }
 
@@ -495,19 +535,65 @@ impl GatewayDatabase {
         }
     }
 
-    fn setup_code_path(&self) -> Option<PathBuf> {
+    pub fn external_data_version_if_changed(&self) -> Option<i64> {
         if self.db_path == ":memory:" {
             return None;
         }
-        Path::new(&self.db_path)
-            .parent()
-            .map(|parent| parent.join("setup-code.txt"))
+        self.with_conn(|conn| {
+            let dv: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0)).map_err(|e| AppError::msg(e.to_string()))?;
+            Ok((dv != self.last_data_version.load(Ordering::Acquire)).then_some(dv))
+        })
+        .ok()
+        .flatten()
     }
 
-    pub(crate) fn publish_setup_code(&self) -> AppResult<()> {
-        let path = self.setup_code_path().ok_or_else(|| {
-            AppError::validation("Initial setup requires a persistent gateway SQLite database.")
+    pub fn mark_data_version_synced(&self, dv: i64) {
+        self.last_data_version.store(dv, Ordering::Release);
+    }
+
+    pub fn validate_policy_id(id: &str) -> AppResult<()> {
+        let valid = !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        valid.then_some(()).ok_or_else(|| AppError::validation("Policy ID must match [A-Za-z0-9._-]{1,64}."))
+    }
+
+    pub fn validate_bearer_token(raw: &str) -> AppResult<()> {
+        let trimmed = raw.trim();
+        let valid = (12..=256).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_graphic());
+        valid.then_some(()).ok_or_else(|| AppError::validation("Bearer tokens must contain 12–256 visible ASCII characters."))
+    }
+
+    fn db_sibling_path(&self, file_name: &str) -> Option<PathBuf> {
+        (self.db_path != ":memory:")
+            .then(|| Path::new(&self.db_path).parent().map(|p| p.join(file_name)))
+            .flatten()
+    }
+
+    pub fn reset_trigger_path(&self) -> Option<PathBuf> {
+        self.db_sibling_path(RESET_TRIGGER_FILE)
+    }
+
+    pub fn reset_code_path(&self) -> Option<PathBuf> {
+        self.db_sibling_path(RESET_CODE_FILE)
+    }
+
+    fn remove_sibling_file(&self, file_name: &str, label: &str) {
+        if let Some(path) = self.db_sibling_path(file_name) {
+            if let Err(e) = fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("[mikrotik-mcp-gateway] Could not remove {label}: {e}");
+                }
+            }
+        }
+    }
+
+    fn write_private_code_file<F>(&self, file_name: &str, label: &str, record_in_db: F) -> AppResult<()>
+    where
+        F: FnOnce(&str) -> AppResult<()>,
+    {
+        let path = self.db_sibling_path(file_name).ok_or_else(|| {
+            AppError::validation("Operation requires a persistent gateway SQLite database.")
         })?;
+        crate::net_safety::reject_symlink(&path)?;
         let mut random = [0u8; 24];
         rand::thread_rng().fill_bytes(&mut random);
         let code = hex::encode(&random[..16]);
@@ -519,14 +605,12 @@ impl GatewayDatabase {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&staging)
-            .map_err(|e| AppError::msg(format!("Could not create temporary setup code file: {e}")))?;
+        let mut file = options.open(&staging).map_err(|e| AppError::msg(format!("Could not create temporary {label}: {e}")))?;
         let result = (|| {
             writeln!(file, "{code}").and_then(|_| file.sync_all())
-                .map_err(|e| AppError::msg(format!("Could not write setup code file: {e}")))?;
-            self.issue_setup_code(&code)?;
-            fs::rename(&staging, &path)
-                .map_err(|e| AppError::msg(format!("Could not publish setup code file: {e}")))
+                .map_err(|e| AppError::msg(format!("Could not write {label}: {e}")))?;
+            record_in_db(&code)?;
+            fs::rename(&staging, &path).map_err(|e| AppError::msg(format!("Could not publish {label}: {e}")))
         })();
         if result.is_err() {
             let _ = fs::remove_file(staging);
@@ -534,34 +618,50 @@ impl GatewayDatabase {
         result
     }
 
-    pub(crate) fn remove_setup_code_file(&self) {
-        if let Some(path) = self.setup_code_path() {
-            if let Err(e) = fs::remove_file(&path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("[mikrotik-mcp-gateway] Could not remove expired setup code file: {e}");
-                }
-            }
-        }
+    pub(crate) fn publish_setup_code(&self) -> AppResult<()> {
+        self.write_private_code_file(SETUP_CODE_FILE, "setup code file", |code| {
+            self.issue_meta_code(SETUP_CODE_META_KEY, true, code)
+        })
     }
 
-    fn issue_setup_code(&self, raw_code: &str) -> AppResult<()> {
+    pub(crate) fn remove_setup_code_file(&self) {
+        self.remove_sibling_file(SETUP_CODE_FILE, "expired setup code file");
+    }
+
+    pub fn publish_reset_code(&self) -> AppResult<()> {
+        self.write_private_code_file(RESET_CODE_FILE, "reset code file", |code| {
+            self.issue_meta_code(RESET_CODE_META_KEY, false, code)
+        })
+    }
+
+    pub fn remove_reset_code_file(&self) {
+        self.remove_sibling_file(RESET_CODE_FILE, "reset code file");
+    }
+
+    fn issue_meta_code(&self, meta_key: &str, expect_setup_pending: bool, raw_code: &str) -> AppResult<()> {
         let code = raw_code.trim();
         if code.len() < 24 {
-            return Err(AppError::validation("Setup code must be at least 24 characters."));
+            return Err(AppError::validation("Code must be at least 24 characters."));
         }
         self.with_conn(|conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
                 .map_err(|e| AppError::msg(e.to_string()))?;
-            if !self.setup_pending(&tx)? {
-                return Err(AppError::validation("Initial setup is already complete."));
+            let pending = self.setup_pending(&tx)?;
+            if pending != expect_setup_pending {
+                let msg = if expect_setup_pending {
+                    "Initial setup is already complete."
+                } else {
+                    "Initial setup is still pending; use setup-code.txt or --reset-admin-token."
+                };
+                return Err(AppError::validation(msg));
             }
-            Self::write_schema_meta(&tx, "setup_code_sha256", &sha256_hex(code))?;
+            Self::write_schema_meta(&tx, meta_key, &sha256_hex(code))?;
             tx.commit().map_err(|e| AppError::msg(e.to_string()))
         })
     }
 
-    fn check_setup_code(conn: &Connection, raw_code: &str) -> AppResult<bool> {
-        let Some(stored) = Self::read_schema_meta(conn, "setup_code_sha256")? else {
+    fn check_meta_code(conn: &Connection, meta_key: &str, raw_code: &str) -> AppResult<bool> {
+        let Some(stored) = Self::read_schema_meta(conn, meta_key)? else {
             return Ok(false);
         };
         let candidate = sha256_hex(raw_code.trim());
@@ -569,8 +669,143 @@ impl GatewayDatabase {
     }
 
     pub fn verify_setup_code(&self, raw_code: &str) -> bool {
-        self.with_conn(|conn| Ok(self.setup_pending(conn)? && Self::check_setup_code(conn, raw_code)?))
+        self.with_conn(|conn| Ok(self.setup_pending(conn)? && Self::check_meta_code(conn, SETUP_CODE_META_KEY, raw_code)?))
             .unwrap_or(false)
+    }
+
+    pub fn is_reset_required(&self, allow_insecure_no_auth: bool) -> bool {
+        !allow_insecure_no_auth
+            && self
+                .with_conn(|conn| Ok(!self.setup_pending(conn)? && Self::read_schema_meta(conn, RESET_CODE_META_KEY)?.is_some()))
+                .unwrap_or(false)
+    }
+
+    pub fn verify_reset_code(&self, raw_code: &str) -> bool {
+        self.with_conn(|conn| Ok(!self.setup_pending(conn)? && Self::check_meta_code(conn, RESET_CODE_META_KEY, raw_code)?))
+            .unwrap_or(false)
+    }
+
+    pub fn process_reset_trigger_file(&self) -> AppResult<ResetTriggerOutcome> {
+        let Some(trigger) = self.reset_trigger_path() else {
+            return Ok(ResetTriggerOutcome::NoTrigger);
+        };
+        let meta = match fs::symlink_metadata(&trigger) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ResetTriggerOutcome::NoTrigger),
+            Err(e) => return Err(AppError::msg(format!("Failed inspecting reset trigger: {e}"))),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(AppError::validation(format!("Refusing to follow symlink reset trigger '{}'", trigger.display())));
+        }
+        if !meta.is_file() {
+            return Err(AppError::validation(format!("Reset trigger '{}' must be a regular file.", trigger.display())));
+        }
+        let mut suffix = [0u8; 8];
+        rand::thread_rng().fill_bytes(&mut suffix);
+        let claimed = trigger.with_extension(format!("claimed.{}", hex::encode(suffix)));
+        match fs::rename(&trigger, &claimed) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ResetTriggerOutcome::NoTrigger),
+            Err(e) => return Err(AppError::msg(format!("Failed claiming reset trigger: {e}"))),
+        }
+        let _ = fs::remove_file(&claimed);
+
+        if self.with_conn(|conn| self.setup_pending(conn))? {
+            self.publish_setup_code()?;
+            return Ok(ResetTriggerOutcome::SetupCodeRefreshed);
+        }
+        self.publish_reset_code()?;
+        Ok(ResetTriggerOutcome::ResetCodeIssued)
+    }
+
+    fn apply_admin_token_reset(
+        tx: &Transaction<'_>,
+        policy_id: &str,
+        new_token: Option<&str>,
+        revoke_other_admins: bool,
+    ) -> AppResult<(AccessPolicySummary, String, usize)> {
+        Self::validate_policy_id(policy_id)?;
+        let effective_token = match new_token.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                Self::validate_bearer_token(raw)?;
+                raw.to_string()
+            }
+            None => {
+                let mut bytes = [0u8; 24];
+                rand::thread_rng().fill_bytes(&mut bytes);
+                hex::encode(bytes)
+            }
+        };
+        let existing: Option<(String, String, i64)> = tx
+            .query_row("SELECT role, label, deny_power_actions FROM access_policies WHERE id = ?1", [policy_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()
+            .map_err(|e| AppError::msg(e.to_string()))?;
+        if let Some((ref role, _, _)) = existing {
+            if role != "admin" {
+                return Err(AppError::validation(format!("Policy '{policy_id}' has role '{role}', not 'admin'.")));
+            }
+        }
+        let label = existing.as_ref().map(|(_, l, _)| l.as_str()).or_else(|| (policy_id == "admin-1").then_some("Admin Token"));
+        let deny_power = existing.as_ref().is_some_and(|(_, _, deny)| *deny == 1);
+        let (summary, _) = Self::write_access_policy(tx, policy_id, label, "admin", Some(&effective_token), deny_power, Some(true))?;
+        let revoked_other_admins = if revoke_other_admins {
+            tx.execute("UPDATE access_policies SET enabled = 0, updated_at = ?1 WHERE role = 'admin' AND id != ?2 AND enabled = 1", params![now_iso(), policy_id])
+                .map_err(|e| AppError::msg(e.to_string()))?
+        } else {
+            0
+        };
+        Self::write_schema_meta(tx, "setup_completed", &now_iso())?;
+        tx.execute("DELETE FROM schema_meta WHERE key IN (?1, ?2)", params![SETUP_CODE_META_KEY, RESET_CODE_META_KEY])
+            .map_err(|e| AppError::msg(e.to_string()))?;
+        Ok((summary, effective_token, revoked_other_admins))
+    }
+
+    pub fn cli_reset_admin_token(
+        &self,
+        policy_id: &str,
+        admin_token: Option<&str>,
+        revoke_other_admins: bool,
+    ) -> AppResult<CliResetTokenResult> {
+        let res = self.with_conn(|conn| {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(|e| AppError::msg(e.to_string()))?;
+            let (summary, token, revoked_other_admins) = Self::apply_admin_token_reset(&tx, policy_id, admin_token, revoke_other_admins)?;
+            tx.commit().map_err(|e| AppError::msg(e.to_string()))?;
+            Ok(CliResetTokenResult { summary, token, revoked_other_admins })
+        })?;
+        self.remove_reset_code_file();
+        self.remove_setup_code_file();
+        Ok(res)
+    }
+
+    pub fn complete_admin_token_reset(
+        &self,
+        reset_code: &str,
+        policy_id: &str,
+        admin_token: &str,
+        revoke_other_admins: bool,
+    ) -> AppResult<TokenResetResult> {
+        Self::validate_policy_id(policy_id)?;
+        Self::validate_bearer_token(admin_token)?;
+        if admin_token.trim() == reset_code.trim() {
+            return Err(AppError::validation("Use different values for the reset code and the new administrator token."));
+        }
+        let outcome = self.with_conn(|conn| {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(|e| AppError::msg(e.to_string()))?;
+            if self.setup_pending(&tx)? || Self::read_schema_meta(&tx, RESET_CODE_META_KEY)?.is_none() {
+                return Ok(TokenResetResult::NotPending);
+            }
+            if !Self::check_meta_code(&tx, RESET_CODE_META_KEY, reset_code)? {
+                return Ok(TokenResetResult::InvalidCode);
+            }
+            let (summary, _, revoked_other_admins) = Self::apply_admin_token_reset(&tx, policy_id, Some(admin_token), revoke_other_admins)?;
+            tx.commit().map_err(|e| AppError::msg(e.to_string()))?;
+            Ok(TokenResetResult::Complete { summary, revoked_other_admins })
+        })?;
+        if matches!(outcome, TokenResetResult::Complete { .. }) {
+            self.remove_reset_code_file();
+            self.remove_setup_code_file();
+        }
+        Ok(outcome)
     }
 
     pub fn complete_initial_setup(&self, setup: InitialGatewaySetup<'_>) -> AppResult<InitialSetupResult> {
@@ -580,7 +815,7 @@ impl GatewayDatabase {
             if !self.setup_pending(&tx)? {
                 return Ok(InitialSetupResult::AlreadyComplete);
             }
-            if !Self::check_setup_code(&tx, setup.setup_code)? {
+            if !Self::check_meta_code(&tx, SETUP_CODE_META_KEY, setup.setup_code)? {
                 return Ok(InitialSetupResult::InvalidCode);
             }
 
@@ -912,22 +1147,9 @@ impl GatewayDatabase {
         deny_power_actions: bool,
         enabled: Option<bool>,
     ) -> AppResult<(AccessPolicySummary, Option<String>)> {
-        if id.is_empty()
-            || id.len() > 64
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        {
-            return Err(AppError::validation(
-                "Policy ID must match [A-Za-z0-9._-]{1,64}.",
-            ));
-        }
+        Self::validate_policy_id(id)?;
         if let Some(raw) = token.map(str::trim).filter(|s| !s.is_empty()) {
-            if !(12..=256).contains(&raw.len()) || !raw.bytes().all(|b| b.is_ascii_graphic()) {
-                return Err(AppError::validation(
-                    "Token must be 12..=256 printable ASCII characters without spaces.",
-                ));
-            }
+            Self::validate_bearer_token(raw)?;
         }
         self.with_conn(|conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)

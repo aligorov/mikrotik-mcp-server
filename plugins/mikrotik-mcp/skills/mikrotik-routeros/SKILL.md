@@ -5,7 +5,7 @@ description: Operate, audit, troubleshoot, and harden MikroTik RouterOS 7.24+ ro
 
 # MikroTik RouterOS 7.24+ Network Engineer & Security Auditor
 
-Use `mikrotik-mcp-gateway` v3.0.5 (56 MCP tools over RouterOS REST `/rest` and Binary API `8728`/`8729`) to inspect, diagnose, and safely configure single MikroTik routers or multi-router fleets.
+Use `mikrotik-mcp-gateway` v3.0.6 (56 MCP tools over RouterOS REST `/rest` and Binary API `8728`/`8729`) to inspect, diagnose, and safely configure single MikroTik routers or multi-router fleets.
 
 ## 1. Connection & Role Preflight
 

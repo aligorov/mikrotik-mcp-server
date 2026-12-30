@@ -2,6 +2,14 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
+## [3.0.6] - 2026-12-30
+
+### Added
+- **Admin Token Recovery from Container / Data Volume**:
+  - **CLI Recovery (`--reset-admin-token`, `--reset-token-code`, `--policy-id`, `--revoke-other-admins`, `--token-stdin`, `--db-path`)**: Resets or rotates an administrator Bearer token directly in SQLite (`gateway.db`) while preserving configured router profiles and gateway settings, works both via `docker exec` on a running container (without touching `.mcp-gateway.health`) and on stopped containers, and blocks plaintext `--token` CLI flags to avoid exposing secrets in `ps`.
+  - **Live DB Auth Sync (`PRAGMA data_version`)**: Running HTTP gateways automatically reload external SQLite policy updates on the next request (`GatewayHttpState::sync_security_if_db_changed`) without requiring a container restart.
+  - **Zero-Shell WinBox Volume Trigger (`reset-admin-token` → `reset-code.txt` + `/dashboard`)**: Dropping a regular file named `reset-admin-token` in `/app/data` (`mcp-data` in WinBox → Files) consumes the trigger cleanly (rejecting symlinks), writes a `0600` one-time reset code to `reset-code.txt` (SHA-256 stored in `schema_meta`), and unlocks the `/dashboard` reset form (`POST /api/dashboard/reset-token`, protected by IP allowlists, `Origin == Host`, rate limiting, and `policy:reset_admin_token` audit logging).
+
 ## [3.0.5] - 2026-12-30
 
 ### Added

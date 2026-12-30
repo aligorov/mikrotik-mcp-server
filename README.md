@@ -26,6 +26,31 @@ Open [the local dashboard](http://127.0.0.1:3000/dashboard) from the Docker host
 
 The container loads settings, router profiles and Bearer token hashes from `/app/data/gateway.db`. A fresh volume starts the dashboard and MCP endpoint on port `3000`, and the gateway removes `setup-code.txt` after successful setup. Keep the existing `mcp-data` volume when upgrading. An unconfigured `3.0.0` installation with its original automatic token opens the wizard after upgrade. A configured gateway continues to use its current Admin Bearer token. If an existing Docker Compose router profile refers to a CA under `/app/config`, keep its previous config mount until switching that profile to the uploaded SQLite CA in Settings.
 
+### Resetting a lost Admin Bearer token (with container or data volume access)
+
+Configured routers and gateway settings stay preserved in `/app/data/gateway.db`.
+
+**Option A — Docker CLI (`docker exec` or stopped container):**
+
+```bash
+# Live container (reloads automatically, no restart needed; add --revoke-other-admins to disable old admins):
+docker exec -it mikrotik-mcp-gateway /mikrotik-mcp-gateway --reset-admin-token
+
+# Or read a chosen replacement token from stdin (avoids exposing tokens in ps):
+printf '%s\n' "your-new-admin-token" | docker exec -i mikrotik-mcp-gateway /mikrotik-mcp-gateway --reset-admin-token --token-stdin
+
+# Stopped container (same persistent /app/data volume):
+docker compose run --rm --no-deps mikrotik-mcp-gateway --reset-admin-token
+```
+
+**Option B — Zero-shell container / RouterOS `/app` (WinBox → Files):**
+
+Because the container image is `FROM scratch` without `/bin/sh`, you can also trigger recovery strictly through the `/app/data` volume (`mcp-data` in WinBox → Files):
+
+1. Upload/create an empty file named `reset-admin-token` inside the gateway data directory (`mcp-data/reset-admin-token` or `/app/data/reset-admin-token`).
+2. Within ~2 seconds (or immediately when opening `/dashboard`), the gateway consumes `reset-admin-token` and writes a single-use code to `reset-code.txt` (`0600`).
+3. Download/read `reset-code.txt`, open `/dashboard`, enter the one-time reset code to set or generate a new Admin Bearer token, and save. `reset-code.txt` is deleted automatically once redeemed.
+
 ## One-Command Plugin Install (Claude Code, Codex, Antigravity, Cursor & Gemini CLI)
 
 The repository ships a multi-client plugin bundle in `plugins/mikrotik-mcp/` (bundling the MCP server config, the `mikrotik-routeros` skill, and RouterOS 7.24+ safety guardrails):
@@ -117,7 +142,7 @@ cargo test --locked --features container
 
 ## Configuration
 
-### Security and recovery in 3.0.5
+### Security and recovery in 3.0.6
 
 - The native `--read-only` and `--deny-power` switches remain in force when SQLite settings are restored or reloaded. Restart without a switch to remove that process restriction. Check the stored policy as well: a stricter database setting still applies. A legacy `allowInsecureNoAuth` value in SQLite cannot disable authentication on restart. Check that configured gateways have an enabled Bearer policy before upgrading. An empty, unconfigured database uses the setup wizard.
 - `denyPowerActions` blocks direct power commands, arbitrary inline and saved script execution, fleet execution, script and scheduler writes, file writes, and executable hooks. It also restricts Netwatch edits and enabling existing probes. Fleet dry runs and ordinary read operations remain available. Use a least-privilege RouterOS account. Read-only sessions can compare fleet drift but cannot request `generate_sync_script=true`.

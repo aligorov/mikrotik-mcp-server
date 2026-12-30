@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "Cursor plugin marketplace for MikroTik RouterOS 7.24+ MCP Gateway",
-    "version": "3.0.5"
+    "version": "3.0.6"
   },
   "plugins": [
     {
       "name": "mikrotik-mcp-gateway",
       "source": "plugins/mikrotik-mcp",
       "description": "Multi-router MikroTik RouterOS 7.24+ MCP gateway (56 tools): security audits, firewall & IDS remediation, WireGuard/VRRP/BGP, Safe Mode fleet rollouts, RBAC, MCP Elicitation, and OTLP tracing.",
-      "version": "3.0.5",
+      "version": "3.0.6",
       "author": {
         "name": "Aleksey Ligorov",
         "url": "https://github.com/aligorov"

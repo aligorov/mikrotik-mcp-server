@@ -10,7 +10,7 @@
     {
       "name": "mikrotik-mcp-gateway",
       "description": "Multi-router MikroTik RouterOS 7.24+ MCP gateway (56 tools): security audits, firewall & IDS remediation, WireGuard/VRRP/BGP, Safe Mode fleet rollouts, RBAC, MCP Elicitation, and OTLP tracing.",
-      "version": "3.0.5",
+      "version": "3.0.6",
       "source": "./plugins/mikrotik-mcp",
       "author": {
         "name": "Aleksey Ligorov",

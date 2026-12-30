@@ -1104,3 +1104,394 @@ fn test_multi_client_plugin_manifests_valid() {
         .join("plugins/mikrotik-mcp/scripts/launch.sh")
         .is_file());
 }
+
+struct ResetTestDir(std::path::PathBuf);
+
+impl ResetTestDir {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for ResetTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn seed_bootstrapped_db(
+    db_path: &Path,
+    router_port: u16,
+    tokens: &[&str],
+) -> (Arc<GatewayDatabase>, GatewayRuntimeConfig, Arc<RouterManager>) {
+    let db_str = db_path.to_string_lossy().into_owned();
+    let db = Arc::new(GatewayDatabase::open(&db_str).unwrap());
+    let mut rt = GatewayRuntimeConfig {
+        transport: "http".to_string(),
+        http_host: "127.0.0.1".to_string(),
+        http_port: 0,
+        http_path: "/mcp".to_string(),
+        db_path: Some(db_str),
+        dashboard_enabled: true,
+        bearer_tokens: tokens.iter().map(|s| (*s).to_string()).collect(),
+        session_mode: Some("stateless".to_string()),
+        json_response: Some(true),
+        ..Default::default()
+    };
+    rt.allowed_hosts = vec!["127.0.0.1".to_string(), "localhost".to_string()];
+    let profile = mock_profile(router_port);
+    let (merged_rt, profiles, def_id, _) = db
+        .bootstrap_and_load(&rt, false, || Ok((vec![profile], Some("r1".to_string()))))
+        .unwrap();
+    let reg = Arc::new(
+        RouterRegistry::new(profiles, def_id, None, Map::new(), None, Some(Arc::clone(&db)))
+            .unwrap(),
+    );
+    let manager = RouterManager::new(
+        reg,
+        RouterManagerOptions {
+            db: Some(Arc::clone(&db)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    (db, merged_rt, manager)
+}
+
+#[tokio::test]
+async fn test_cli_token_reset_live_reload_and_revoke() {
+    let dir = ResetTestDir::new("mcp_cli_reset");
+    let db_path = dir.path("gateway.db");
+    let old_admin_1 = "old-admin-one-token-123";
+    let old_admin_2 = "old-admin-two-token-456";
+    let ro_tok = "readonly-token-keep-789";
+
+    let (db, merged_rt, manager) = seed_bootstrapped_db(&db_path, 65001, &[old_admin_1, old_admin_2]);
+    db.upsert_access_policy("readonly-1", Some("ReadOnly"), "readonly", Some(ro_tok), true, Some(true))
+        .unwrap();
+
+    let gw = start_http_gateway(&merged_rt, Arc::clone(&manager)).await.unwrap();
+    let base_url = format!("http://{}", gw.local_addr);
+    let client = reqwest::Client::new();
+
+    // Verify both admins work before reset
+    for tok in [old_admin_1, old_admin_2] {
+        let resp = client
+            .get(format!("{base_url}/api/dashboard/overview"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Simulate separate CLI process (`docker exec ... --reset-admin-token --revoke-other-admins`)
+    let db_path_str = db_path.to_string_lossy().into_owned();
+    let ext_db = GatewayDatabase::open(&db_path_str).unwrap();
+    let reset = ext_db.cli_reset_admin_token("admin-1", None, true).unwrap();
+    ext_db.close();
+    assert_eq!(reset.summary.id, "admin-1");
+    assert_eq!(reset.revoked_other_admins, 1);
+    assert_ne!(reset.token, old_admin_1);
+
+    // Without restarting or manually notifying `gw`, new token works immediately and old admins fail
+    for old_tok in [old_admin_1, old_admin_2] {
+        let denied = client
+            .get(format!("{base_url}/api/dashboard/overview"))
+            .bearer_auth(old_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let ro_ok = client
+        .get(format!("{base_url}/api/dashboard/overview"))
+        .bearer_auth(ro_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_ok.status(), StatusCode::OK);
+
+    let ov_resp = client
+        .get(format!("{base_url}/api/dashboard/overview"))
+        .bearer_auth(&reset.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ov_resp.status(), StatusCode::OK);
+    let ov_json: Value = ov_resp.json().await.unwrap();
+    assert_eq!(ov_json["defaultRouter"], "r1");
+    assert_eq!(ov_json["routers"].as_array().map(Vec::len), Some(1));
+
+    let mcp_ok = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(&reset.token)
+        .header("Accept", "application/json")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_ok.status(), StatusCode::OK);
+
+    gw.close().await;
+    manager.close_all().await;
+}
+
+#[tokio::test]
+async fn test_volume_trigger_reset_code_and_dashboard_endpoint() {
+    let dir = ResetTestDir::new("mcp_vol_reset");
+    let db_path = dir.path("gateway.db");
+    let old_tok = "old-admin-volume-reset-1";
+    let (db, merged_rt, manager) = seed_bootstrapped_db(&db_path, 65002, &[old_tok]);
+    let gw = start_http_gateway(&merged_rt, Arc::clone(&manager)).await.unwrap();
+    let base_url = format!("http://{}", gw.local_addr);
+    let client = reqwest::Client::new();
+
+    let st0: Value = client
+        .get(format!("{base_url}/api/dashboard/setup/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st0["setupRequired"], json!(false));
+    assert_eq!(st0["resetRequired"], json!(false));
+
+    // Symlink triggers must be rejected
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc/passwd", dir.path("reset-admin-token")).unwrap();
+        assert!(db.process_reset_trigger_file().is_err());
+        assert!(!dir.path("reset-code.txt").exists());
+        std::fs::remove_file(dir.path("reset-admin-token")).unwrap();
+    }
+
+    // Regular trigger file creates reset-code.txt (0600) and consumes trigger via status check
+    std::fs::write(dir.path("reset-admin-token"), b"").unwrap();
+    let st_resp = client
+        .get(format!("{base_url}/api/dashboard/setup/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(st_resp.status(), StatusCode::OK);
+    let st_text = st_resp.text().await.unwrap();
+    let st1: Value = serde_json::from_str(&st_text).unwrap();
+    assert_eq!(st1["setupRequired"], json!(false));
+    assert_eq!(st1["resetRequired"], json!(true));
+    assert!(!dir.path("reset-admin-token").exists());
+
+    let reset_code_path = dir.path("reset-code.txt");
+    let reset_code = std::fs::read_to_string(&reset_code_path).unwrap();
+    let reset_code = reset_code.trim();
+    assert_eq!(reset_code.len(), 32);
+    assert!(!st_text.contains(reset_code));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&reset_code_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // Cross-origin POST must be blocked before handling reset code
+    let csrf_resp = client
+        .post(format!("{base_url}/api/dashboard/reset-token"))
+        .header("Origin", "https://evil.example")
+        .json(&json!({ "resetCode": reset_code, "adminToken": "new-admin-token-123456" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
+
+    let same_origin = base_url.clone();
+    // Invalid reset code returns 403 and preserves reset-code.txt
+    let bad_code = client
+        .post(format!("{base_url}/api/dashboard/reset-token"))
+        .header("Origin", &same_origin)
+        .json(&json!({ "resetCode": "00000000000000000000000000000000" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_code.status(), StatusCode::FORBIDDEN);
+    assert!(reset_code_path.exists());
+
+    // Valid code cannot equal new adminToken
+    let same_tok = client
+        .post(format!("{base_url}/api/dashboard/reset-token"))
+        .header("Origin", &same_origin)
+        .json(&json!({ "resetCode": reset_code, "adminToken": reset_code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_tok.status(), StatusCode::BAD_REQUEST);
+
+    // Redeem one-time reset code with custom token
+    let new_tok = "recovered-admin-token-999";
+    let ok_resp = client
+        .post(format!("{base_url}/api/dashboard/reset-token"))
+        .header("Origin", &same_origin)
+        .json(&json!({ "resetCode": reset_code, "adminToken": new_tok }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_json: Value = ok_resp.json().await.unwrap();
+    assert_eq!(ok_json["ok"], json!(true));
+    assert_eq!(ok_json["adminToken"], json!(new_tok));
+    assert_eq!(ok_json["restartRequired"], json!(false));
+    assert!(!reset_code_path.exists());
+
+    // Replay returns 409 Conflict
+    let replay = client
+        .post(format!("{base_url}/api/dashboard/reset-token"))
+        .header("Origin", &same_origin)
+        .json(&json!({ "resetCode": reset_code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+
+    // Old token denied, new token works & routers preserved
+    let denied = client
+        .get(format!("{base_url}/api/dashboard/overview"))
+        .bearer_auth(old_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+    let ov: Value = client
+        .get(format!("{base_url}/api/dashboard/overview"))
+        .bearer_auth(new_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov["defaultRouter"], "r1");
+
+    manager.audit_logger.flush().await;
+    let logs: Value = client
+        .get(format!("{base_url}/api/dashboard/audit-log"))
+        .bearer_auth(new_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(logs["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["action"] == "policy:reset_admin_token"));
+
+    gw.close().await;
+    manager.close_all().await;
+}
+
+#[test]
+fn test_binary_cli_reset_admin_token_and_reset_code() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let dir = ResetTestDir::new("mcp_bin_reset");
+    let db_path = dir.path("gateway.db");
+    let bin = env!("CARGO_BIN_EXE_mikrotik-mcp-gateway");
+
+    // Seed initial router profile so DB is non-empty and ensure reset preserves it
+    {
+        let db = GatewayDatabase::open(db_path.to_str().unwrap()).unwrap();
+        let mut profile = mock_profile(65003);
+        profile.id = "keep-r1".to_string();
+        db.upsert_router_profile(&profile).unwrap();
+        db.upsert_access_policy("admin-1", Some("Admin"), "admin", Some("initial-secret-123"), false, Some(true))
+            .unwrap();
+        db.close();
+    }
+
+    // Passing secrets via CLI argv must be rejected
+    let bad_cli = Command::new(bin)
+        .args(["--db-path", db_path.to_str().unwrap(), "--reset-admin-token", "--token", "secret-on-argv"])
+        .output()
+        .unwrap();
+    assert!(!bad_cli.status.success());
+
+    // Reset via --token-stdin
+    let mut child = Command::new(bin)
+        .args(["--db-path", db_path.to_str().unwrap(), "--reset-admin-token", "--token-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"stdin-admin-token-456\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Issue one-time reset code file via --reset-token-code
+    let code_cmd = Command::new(bin)
+        .args(["--db-path", db_path.to_str().unwrap(), "--reset-token-code"])
+        .output()
+        .unwrap();
+    assert!(
+        code_cmd.status.success(),
+        "{}",
+        String::from_utf8_lossy(&code_cmd.stderr)
+    );
+    let reset_code = std::fs::read_to_string(dir.path("reset-code.txt")).unwrap();
+
+    // Rotate admin-2 and revoke admin-1 cleanly via generated token
+    let rotate_cmd = Command::new(bin)
+        .args([
+            "--db-path",
+            db_path.to_str().unwrap(),
+            "--reset-admin-token",
+            "--policy-id",
+            "admin-2",
+            "--revoke-other-admins",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rotate_cmd.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rotate_cmd.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&rotate_cmd.stdout);
+    let generated_tok = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("New Admin Bearer Token: "))
+        .expect("missing generated token on stdout")
+        .trim()
+        .to_string();
+
+    let reopened = GatewayDatabase::open(db_path.to_str().unwrap()).unwrap();
+    assert!(!reopened.verify_reset_code(reset_code.trim()));
+    assert!(!dir.path("reset-code.txt").exists());
+    assert!(reopened.verify_bearer_token("stdin-admin-token-456").is_none());
+    assert_eq!(
+        reopened.verify_bearer_token(&generated_tok).map(|p| p.id),
+        Some("admin-2".to_string())
+    );
+    assert_eq!(reopened.list_router_profiles().unwrap().len(), 1);
+    assert_eq!(reopened.list_router_profiles().unwrap()[0].id, "keep-r1");
+}

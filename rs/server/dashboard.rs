@@ -15,7 +15,7 @@ use crate::server::http_gateway::{
     IpWhitelistCheck,
 };
 use crate::snapshots::{compute_unified_diff, SaveSnapshotInput};
-use crate::storage::{GatewayDatabase, InitialGatewaySetup, InitialSetupResult};
+use crate::storage::{GatewayDatabase, InitialGatewaySetup, InitialSetupResult, TokenResetResult};
 use crate::tools::helpers::{export_full_router_config, ExportRouterConfigOptions};
 use crate::{server_version, SERVER_NAME};
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
@@ -40,6 +40,7 @@ pub fn dashboard_router() -> Router<Arc<GatewayHttpState>> {
         .route("/api/dashboard/setup/status", get(get_setup_status))
         .route("/api/dashboard/setup/test", post(post_setup_test))
         .route("/api/dashboard/setup", post(post_setup))
+        .route("/api/dashboard/reset-token", post(post_reset_token))
         .route("/api/dashboard/overview", get(get_overview))
         .route("/api/dashboard/routers", get(get_routers).post(post_router_upsert))
         .route("/api/dashboard/routers/{router_id}", delete(delete_router))
@@ -1517,11 +1518,24 @@ async fn get_setup_status(
     ) {
         return resp;
     }
-    let setup_required = state
-        .manager
-        .db
-        .as_ref()
-        .is_some_and(|d| d.is_setup_required(state.allow_insecure_no_auth));
+    let (setup_required, reset_required) = if let Some(db) = state.manager.db.as_ref().map(Arc::clone) {
+        let allow_no_auth = state.allow_insecure_no_auth;
+        tokio::task::spawn_blocking(move || {
+            if !allow_no_auth {
+                if let Err(err) = db.process_reset_trigger_file() {
+                    eprintln!("[mikrotik-mcp-gateway] Warning: ignored reset trigger on status check: {err}");
+                }
+            }
+            (
+                db.is_setup_required(allow_no_auth),
+                db.is_reset_required(allow_no_auth),
+            )
+        })
+        .await
+        .unwrap_or((false, false))
+    } else {
+        (false, false)
+    };
     let req_host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -1536,6 +1550,7 @@ async fn get_setup_status(
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({
             "setupRequired": setup_required,
+            "resetRequired": reset_required,
             "version": server_version(),
             "requestHost": req_hostname,
         })),
@@ -1772,7 +1787,7 @@ async fn post_setup(
     let ingest_token = token_field("ingestToken");
     let mut seen = std::collections::HashSet::from([code.as_str()]);
     for token in [Some(admin_token.as_str()), readonly_token, ingest_token].into_iter().flatten() {
-        if !(12..=256).contains(&token.len()) || !token.bytes().all(|c| c.is_ascii_graphic()) {
+        if GatewayDatabase::validate_bearer_token(token).is_err() {
             return setup_error(StatusCode::BAD_REQUEST, "Bearer tokens must contain 12–256 visible ASCII characters.");
         }
         if !seen.insert(token) {
@@ -1897,6 +1912,127 @@ async fn post_setup(
             "ingestToken": ingest_token,
             "routerId": profile.id,
             "restartRequired": runtime_reload_failed,
+        })),
+    )
+        .into_response()
+}
+
+async fn post_reset_token(
+    State(state): State<Arc<GatewayHttpState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = guard_dashboard(
+        &state,
+        Some(addr),
+        &Method::POST,
+        "/api/dashboard/reset-token",
+        &headers,
+        false,
+    ) {
+        return resp;
+    }
+    let Some(db) = state.manager.db.as_ref().map(Arc::clone) else {
+        return setup_error(StatusCode::SERVICE_UNAVAILABLE, "Gateway database is unavailable.");
+    };
+    let _guard = state.setup_lock.lock().await;
+    let reset_code = body
+        .get("resetCode")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let policy_id = body
+        .get("policyId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("admin-1")
+        .to_string();
+    if let Err(e) = GatewayDatabase::validate_policy_id(&policy_id) {
+        return err_response(e);
+    }
+    let admin_token = body
+        .get("adminToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| random_hex_token(24), str::to_string);
+    if let Err(e) = GatewayDatabase::validate_bearer_token(&admin_token) {
+        return err_response(e);
+    }
+    let revoke_others = body
+        .get("revokeOtherAdmins")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let db_exec = Arc::clone(&db);
+    let pol_exec = policy_id.clone();
+    let tok_exec = admin_token.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        db_exec.complete_admin_token_reset(&reset_code, &pol_exec, &tok_exec, revoke_others)
+    })
+    .await;
+    let (summary, revoked_other_admins) = match outcome {
+        Ok(Ok(TokenResetResult::Complete {
+            summary,
+            revoked_other_admins,
+        })) => (summary, revoked_other_admins),
+        Ok(Ok(TokenResetResult::NotPending)) => {
+            return setup_error(
+                StatusCode::CONFLICT,
+                "No token reset is currently pending. Create reset-admin-token in the gateway data volume or run --reset-token-code first.",
+            );
+        }
+        Ok(Ok(TokenResetResult::InvalidCode)) => {
+            return setup_error(
+                StatusCode::FORBIDDEN,
+                "Invalid reset code. Open the current reset-code.txt in the gateway data volume.",
+            );
+        }
+        Ok(Err(e)) => return err_response(e),
+        Err(_) => {
+            return setup_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Reset worker task failed.",
+            )
+        }
+    };
+
+    let state_reload = Arc::clone(&state);
+    let reload_failed = tokio::task::spawn_blocking(move || state_reload.reload_security_from_db())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_none();
+
+    state
+        .manager
+        .audit_logger
+        .record(McpAuditEntry {
+            ts: now_iso(),
+            router: None,
+            protocol: Some("dashboard".to_string()),
+            tool: "dashboard_reset_token".to_string(),
+            action: "policy:reset_admin_token".to_string(),
+            target: Some(summary.id.clone()),
+            mutating: true,
+            status: "ok".to_string(),
+            duration_ms: 0,
+            args: None,
+            error: None,
+        })
+        .await;
+
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "ok": true,
+            "adminToken": admin_token,
+            "policyId": summary.id,
+            "revokedOtherAdmins": revoked_other_admins,
+            "restartRequired": reload_failed,
         })),
     )
         .into_response()

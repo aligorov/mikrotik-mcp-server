@@ -276,6 +276,33 @@
       <div class="meta" id="setupProgress" role="status"></div>
   </form>
 
+  <form id="resetTokenView" class="card" style="border-color:var(--accent);margin-bottom:18px" hidden>
+      <h3>Reset Administrator Token</h3>
+      <p class="meta">Open <code>reset-code.txt</code> from the gateway data directory (in WinBox &rarr; Files &rarr; <code>mcp-data</code>, or <code>/app/data/reset-code.txt</code>) and enter the one-time code below.</p>
+      <div class="form-grid">
+        <div class="field field-wide">
+          <label for="resetCode">One-time reset code</label>
+          <input id="resetCode" type="password" autocomplete="off" spellcheck="false" required />
+        </div>
+        <div class="field">
+          <label for="resetAdminToken">New administrator token (optional)</label>
+          <input id="resetAdminToken" type="password" minlength="12" placeholder="Generated on save" autocomplete="new-password" />
+        </div>
+        <div class="field">
+          <label for="resetPolicyId">Admin policy ID</label>
+          <input id="resetPolicyId" type="text" value="admin-1" maxlength="64" pattern="[A-Za-z0-9._\-]+" required />
+        </div>
+      </div>
+      <div class="check-row">
+        <label><input type="checkbox" id="resetRevokeOthers" /> Revoke all other admin tokens</label>
+      </div>
+      <div class="check-row">
+        <button id="resetSubmitBtn" class="ok" type="submit">Reset token</button>
+        <span class="meta">Configured routers and gateway settings remain preserved. Copy the new token after saving.</span>
+      </div>
+      <div class="meta" id="resetProgress" role="status"></div>
+  </form>
+
   <section id="tab-overview" class="tab active">
     <div class="toolbar">
       <div class="meta" id="overviewMeta">Enter your Bearer token above and click Connect.</div>
@@ -1138,6 +1165,8 @@
       $("logoutBtn").hidden = false;
       $("setupView").reset();
       $("setupView").hidden = true;
+      $("resetTokenView").reset();
+      $("resetTokenView").hidden = true;
       $("tab-overview").hidden = false;
       $("refreshOverview").hidden = false;
       return true;
@@ -1163,8 +1192,11 @@
           $("setupAllowedHosts").value = hosts.concat(st.requestHost).join(", ");
         }
       }
-      $("setupView").hidden = !st.setupRequired;
-      $("tab-overview").hidden = st.setupRequired;
+      const showSetup = !!st.setupRequired;
+      const showReset = !showSetup && !!st.resetRequired;
+      $("setupView").hidden = !showSetup;
+      $("resetTokenView").hidden = !showReset;
+      $("tab-overview").hidden = showSetup || showReset;
     } catch (_) {}
   }
 
@@ -1227,6 +1259,8 @@
       }
       $("setupView").reset();
       $("setupView").hidden = true;
+      $("resetTokenView").reset();
+      $("resetTokenView").hidden = true;
       $("tab-overview").hidden = false;
       if (typeof data.adminToken !== "string" || !data.adminToken) throw new Error("Gateway response is missing the administrator token.");
       const connected = await connect(data.adminToken);
@@ -1247,6 +1281,42 @@
   $("setupView").onsubmit = (event) => {
     event.preventDefault();
     runSetup(false);
+  };
+
+  $("resetTokenView").onsubmit = async (event) => {
+    event.preventDefault();
+    if ($("resetSubmitBtn").disabled || $("connectBtn").disabled || !$("resetTokenView").reportValidity()) return;
+    showError("");
+    showOk("");
+    const btn = $("resetSubmitBtn");
+    const signal = sessionController.signal;
+    btn.disabled = true;
+    $("connectBtn").disabled = true;
+    $("resetProgress").textContent = "Verifying reset code and updating administrator token…";
+    try {
+      const data = await requestJson("/api/dashboard/reset-token", "POST", {
+        resetCode: $("resetCode").value.trim(),
+        adminToken: $("resetAdminToken").value.trim() || null,
+        policyId: $("resetPolicyId").value.trim() || "admin-1",
+        revokeOtherAdmins: $("resetRevokeOthers").checked
+      }, "", signal);
+      $("resetTokenView").reset();
+      $("resetTokenView").hidden = true;
+      $("tab-overview").hidden = false;
+      if (typeof data.adminToken !== "string" || !data.adminToken) {
+        throw new Error("Gateway response is missing the new administrator token.");
+      }
+      const connected = await connect(data.adminToken);
+      showSecretBanner("New administrator Bearer token (" + (data.policyId || "admin-1") + ")", data.adminToken);
+      if (data.restartRequired) showOk("Token reset saved. Restart the container to apply the updated token.");
+      else if (connected) showOk("Administrator token reset.");
+    } catch (e) {
+      if (!signal.aborted) showError(e.message);
+    } finally {
+      $("resetProgress").textContent = "";
+      btn.disabled = false;
+      $("connectBtn").disabled = false;
+    }
   };
 
   function resetRouterForm() {

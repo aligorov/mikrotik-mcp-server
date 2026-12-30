@@ -15,7 +15,7 @@ use mikrotik_mcp_gateway::monitoring::{
 use mikrotik_mcp_gateway::server::http_gateway::{start_http_gateway, write_health_state};
 use mikrotik_mcp_gateway::server::stdio_gateway::run_stdio_gateway;
 use mikrotik_mcp_gateway::server_version;
-use mikrotik_mcp_gateway::storage::GatewayDatabase;
+use mikrotik_mcp_gateway::storage::{GatewayDatabase, ResetTriggerOutcome};
 use mikrotik_mcp_gateway::telemetry::OtlpExporterConfig;
 use regex::Regex;
 use std::collections::BTreeSet;
@@ -424,9 +424,15 @@ fn print_help() {
             "MikroTik RouterOS 7.24+ MCP Gateway v{}\n\n\
              The container loads its configuration from /app/data/gateway.db.\n\
              Use /dashboard to complete setup and manage the gateway.\n\n\
-             --healthcheck    Probe the running gateway\n\
-             --version, -v    Show the version\n\
-             --help, -h       Show this help",
+             --healthcheck          Probe the running gateway\n\
+             --reset-admin-token    Reset/rotate admin Bearer token in SQLite DB and exit\n\
+             --reset-token-code     Write one-time reset-code.txt for /dashboard recovery and exit\n\
+             --policy-id <id>       Admin policy ID for --reset-admin-token (default: admin-1)\n\
+             --revoke-other-admins  Disable all other admin tokens during reset\n\
+             --token-stdin          Read replacement admin Bearer token from stdin\n\
+             --db-path <path>       Override SQLite DB path for reset commands\n\
+             --version, -v          Show the version\n\
+             --help, -h             Show this help",
             server_version()
         );
         return;
@@ -452,12 +458,17 @@ HTTP & Security options:
   --ingest-allowed-ips <cidrs>      Comma-separated IP/CIDR allowlist for /api/ingest/alerts
   --trusted-proxies <cidrs>         Trusted reverse-proxy IP/CIDRs allowed to supply X-Forwarded-For
 
-Router & Storage options:
+Router, Storage & Recovery options:
   --config <path>                   Path to routers YAML/JSON configuration file (initial seed if DB empty)
   --db-path <path>                  SQLite gateway state DB path (single source of truth)
   --incidents-db <path>             SQLite incidents DB path
   --audit-log <path>                Path to JSONL MCP audit log
   --snapshot-dir <path>             Directory for local .rsc configuration snapshots
+  --reset-admin-token               Reset/rotate admin Bearer token in SQLite DB and exit
+  --reset-token-code                Write one-time reset-code.txt for /dashboard recovery and exit
+  --policy-id <id>                  Admin policy ID for --reset-admin-token (default: admin-1)
+  --revoke-other-admins             Disable all other admin tokens during reset
+  --token-stdin                     Read replacement admin Bearer token from stdin
   --healthcheck                     Execute built-in container HTTP healthcheck and exit
 
 Info:
@@ -465,6 +476,132 @@ Info:
   -v, --version                     Show version",
         server_version()
     );
+}
+
+fn parse_cli_flag_value(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    let prefix = format!("{flag}=");
+    let mut found = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if let Some(val) = arg.strip_prefix(&prefix) {
+            if val.trim().is_empty() {
+                return Err(format!("Flag {flag} requires a non-empty value."));
+            }
+            found = Some(val.trim().to_string());
+        } else if arg == flag {
+            let next = args
+                .get(idx + 1)
+                .ok_or_else(|| format!("Flag {flag} requires a value."))?;
+            if next.trim().is_empty() {
+                return Err(format!("Flag {flag} requires a non-empty value."));
+            }
+            found = Some(next.trim().to_string());
+            idx += 1;
+        }
+        idx += 1;
+    }
+    Ok(found)
+}
+
+fn handle_token_reset_cli(args: &[String], default_db_path: &str) -> Option<i32> {
+    let reset_direct = args.iter().any(|a| a == "--reset-admin-token");
+    let reset_code = args.iter().any(|a| a == "--reset-token-code");
+    if !reset_direct && !reset_code {
+        return None;
+    }
+    if reset_direct && reset_code {
+        eprintln!("[mikrotik-mcp-gateway] Use either --reset-admin-token or --reset-token-code, not both.");
+        return Some(1);
+    }
+    if args.iter().any(|a| a == "--token" || a.starts_with("--token=") || a == "--admin-token" || a.starts_with("--admin-token=")) {
+        eprintln!("[mikrotik-mcp-gateway] Pass custom tokens via stdin with --token-stdin instead of CLI flags.");
+        return Some(1);
+    }
+    let db_path = match parse_cli_flag_value(args, "--db-path") {
+        Ok(Some(p)) => p,
+        Ok(None) => default_db_path.to_string(),
+        Err(e) => {
+            eprintln!("[mikrotik-mcp-gateway] {e}");
+            return Some(1);
+        }
+    };
+    let db = match GatewayDatabase::open(&db_path) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("[mikrotik-mcp-gateway] Failed opening gateway DB '{db_path}': {e}");
+            return Some(1);
+        }
+    };
+
+    let code = if reset_code {
+        match db.publish_reset_code() {
+            Ok(()) => {
+                let path_display = db
+                    .reset_code_path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "reset-code.txt".to_string());
+                println!("Reset code written to {path_display}");
+                println!("Open /dashboard in your browser and enter this one-time code to set a new admin token.");
+                0
+            }
+            Err(e) => {
+                eprintln!("[mikrotik-mcp-gateway] Token reset failed: {e}");
+                1
+            }
+        }
+    } else {
+        let policy_id = match parse_cli_flag_value(args, "--policy-id") {
+            Ok(Some(p)) => p,
+            Ok(None) => "admin-1".to_string(),
+            Err(e) => {
+                db.close();
+                eprintln!("[mikrotik-mcp-gateway] {e}");
+                return Some(1);
+            }
+        };
+        let revoke_other_admins = args.iter().any(|a| a == "--revoke-other-admins");
+        let from_stdin = args.iter().any(|a| a == "--token-stdin");
+        let stdin_token = if from_stdin {
+            let mut buf = String::new();
+            if let Err(e) = std::io::stdin().take(4096).read_to_string(&mut buf) {
+                db.close();
+                eprintln!("[mikrotik-mcp-gateway] Failed reading token from stdin: {e}");
+                return Some(1);
+            }
+            let t = buf.trim().to_string();
+            if t.is_empty() {
+                db.close();
+                eprintln!("[mikrotik-mcp-gateway] No token provided on stdin.");
+                return Some(1);
+            }
+            Some(t)
+        } else {
+            None
+        };
+        match db.cli_reset_admin_token(&policy_id, stdin_token.as_deref(), revoke_other_admins) {
+            Ok(res) => {
+                println!(
+                    "Admin Bearer token reset for policy '{}' (role: {}, db: {}).",
+                    res.summary.id, res.summary.role, db_path
+                );
+                if !from_stdin {
+                    println!("New Admin Bearer Token: {}", res.token);
+                }
+                if res.revoked_other_admins > 0 {
+                    println!("Revoked {} other admin token(s).", res.revoked_other_admins);
+                }
+                println!("Running gateway instances reload the updated token automatically.");
+                0
+            }
+            Err(e) => {
+                eprintln!("[mikrotik-mcp-gateway] Token reset failed: {e}");
+                1
+            }
+        }
+    };
+    db.close();
+    Some(code)
 }
 
 fn main() {
@@ -528,6 +665,10 @@ fn main() {
             .unwrap_or(initial_runtime.http_port);
         println!("{port}");
         return;
+    }
+
+    if let Some(exit_code) = handle_token_reset_cli(&args, &db_path) {
+        std::process::exit(exit_code);
     }
 
     let strip_env = legacy_container_mode
@@ -680,6 +821,22 @@ async fn async_main(
         return Ok(());
     }
 
+    if runtime.dashboard_enabled && !runtime.allow_insecure_no_auth {
+        let db_startup = std::sync::Arc::clone(&db);
+        match tokio::task::spawn_blocking(move || db_startup.process_reset_trigger_file()).await {
+            Ok(Ok(outcome)) => log_reset_trigger_outcome(outcome, db.reset_code_path().as_deref()),
+            Ok(Err(err)) => {
+                if let Some(trigger_path) = db.reset_trigger_path() {
+                    eprintln!(
+                        "[mikrotik-mcp-gateway] Warning: ignored reset trigger {}: {err}",
+                        trigger_path.display()
+                    );
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
     let gateway = start_http_gateway(&runtime, std::sync::Arc::clone(&manager)).await?;
     let actual_port = gateway.local_addr.port();
     let setup_pending = db.is_setup_required(runtime.allow_insecure_no_auth);
@@ -706,11 +863,87 @@ async fn async_main(
         );
     }
 
-    wait_for_shutdown_signal().await;
+    if runtime.dashboard_enabled && !runtime.allow_insecure_no_auth {
+        wait_for_shutdown_and_watch_triggers(
+            std::sync::Arc::clone(&db),
+            std::sync::Arc::clone(&manager),
+        )
+        .await;
+    } else {
+        wait_for_shutdown_signal().await;
+    }
     eprintln!("[mikrotik-mcp-gateway] Shutting down...");
     gateway.close().await;
     manager.close_all().await;
     Ok(())
+}
+
+fn log_reset_trigger_outcome(outcome: ResetTriggerOutcome, reset_code_path: Option<&Path>) {
+    match outcome {
+        ResetTriggerOutcome::NoTrigger => {}
+        ResetTriggerOutcome::ResetCodeIssued => {
+            let path_str = reset_code_path
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "reset-code.txt".to_string());
+            eprintln!(
+                "[mikrotik-mcp-gateway] Processed reset-admin-token trigger; open /dashboard and enter the one-time code from {path_str}"
+            );
+        }
+        ResetTriggerOutcome::SetupCodeRefreshed => {
+            eprintln!(
+                "[mikrotik-mcp-gateway] Processed reset-admin-token trigger while initial setup is pending; refreshed setup-code.txt"
+            );
+        }
+    }
+}
+
+async fn wait_for_shutdown_and_watch_triggers(
+    db: std::sync::Arc<GatewayDatabase>,
+    manager: std::sync::Arc<RouterManager>,
+) {
+    let Some(trigger_path) = db.reset_trigger_path() else {
+        wait_for_shutdown_signal().await;
+        return;
+    };
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.tick().await;
+    let mut last_err: Option<String> = None;
+    let shutdown = wait_for_shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = interval.tick() => {
+                if tokio::fs::symlink_metadata(&trigger_path).await.is_ok() {
+                    let db_ref = std::sync::Arc::clone(&db);
+                    match tokio::task::spawn_blocking(move || db_ref.process_reset_trigger_file()).await {
+                        Ok(Ok(outcome)) => {
+                            last_err = None;
+                            log_reset_trigger_outcome(outcome, db.reset_code_path().as_deref());
+                            if outcome != ResetTriggerOutcome::NoTrigger {
+                                let mgr = std::sync::Arc::clone(&manager);
+                                let _ = tokio::task::spawn_blocking(move || mgr.reload_http_security()).await;
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            let msg = err.to_string();
+                            if last_err.as_deref() != Some(msg.as_str()) {
+                                eprintln!(
+                                    "[mikrotik-mcp-gateway] Warning: ignored reset trigger {}: {msg}",
+                                    trigger_path.display()
+                                );
+                                last_err = Some(msg);
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                } else {
+                    last_err = None;
+                }
+            }
+        }
+    }
 }
 
 async fn wait_for_shutdown_signal() {
