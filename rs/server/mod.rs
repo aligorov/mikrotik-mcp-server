@@ -1,4 +1,5 @@
 pub mod dashboard;
+pub mod elicitation;
 pub mod http_gateway;
 pub mod ip_filter;
 pub mod mcp_handler;

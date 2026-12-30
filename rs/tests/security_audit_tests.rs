@@ -122,11 +122,13 @@ async fn test_phase1_crash_auth_rbac_and_power_guards() {
         access_mode: "readonly".to_string(),
         deny_power_actions: true,
         notify_tx: None,
+        ..Default::default()
     };
     let adm_session = McpSessionContext {
         access_mode: "admin".to_string(),
         deny_power_actions: true,
         notify_tx: None,
+        ..Default::default()
     };
 
     // H4: readonly cannot read sensitive snapshot even with all_routers=true.

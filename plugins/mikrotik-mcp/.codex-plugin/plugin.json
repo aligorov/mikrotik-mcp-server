@@ -1,0 +1,37 @@
+{
+  "name": "mikrotik-mcp-gateway",
+  "version": "3.0.5",
+  "description": "Multi-router MikroTik RouterOS 7.24+ MCP gateway (56 tools) with Safe Mode rollouts, security audits, IDS remediation, granular RBAC, MCP Elicitation, and OTLP tracing.",
+  "author": {
+    "name": "Aleksey Ligorov",
+    "url": "https://github.com/aligorov"
+  },
+  "homepage": "https://github.com/aligorov/mikrotik-mcp-server",
+  "repository": "https://github.com/aligorov/mikrotik-mcp-server",
+  "license": "MIT",
+  "keywords": [
+    "mikrotik",
+    "routeros",
+    "mcp",
+    "networking",
+    "firewall",
+    "wireguard",
+    "security"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "MikroTik RouterOS 7 MCP Gateway",
+    "shortDescription": "56-tool RouterOS 7.24+ MCP gateway for audits, firewall, VPN, VLAN, and fleet management",
+    "category": "Infrastructure",
+    "capabilities": ["Interactive", "Read", "Write"],
+    "websiteURL": "https://github.com/aligorov/mikrotik-mcp-server",
+    "defaultPrompt": [
+      "Run a full RouterOS 7.24+ security audit across my routers",
+      "Map live L2/L3, VLAN, WireGuard, VRRP, and BGP topology",
+      "Capture a configuration snapshot and diff against live RouterOS"
+    ],
+    "brandColor": "#293239",
+    "logo": "./assets/logo.svg"
+  }
+}

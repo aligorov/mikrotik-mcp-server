@@ -10,6 +10,11 @@
   },
   "files": [
     "dist",
+    "plugins",
+    ".claude-plugin",
+    ".cursor-plugin",
+    ".agents",
+    "gemini-extension.json",
     "mikrotik-standard-hardening.rsc",
     "routers.example.yaml",
     "README.md",

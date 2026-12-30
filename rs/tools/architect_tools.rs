@@ -781,7 +781,7 @@ async fn handle_validate_script(
             import_dry_run,
             protocol: req_proto,
             prefer_read_account: true,
-            allow_import_dry_run: ctx.access_mode != "readonly",
+            allow_import_dry_run: matches!(ctx.access_mode.as_str(), "admin" | "operator"),
         },
     )
     .await?;
@@ -839,6 +839,16 @@ async fn handle_watch_logs(
     let topics_contains = args.opt_str("topics_contains");
     let resp_fmt = ResponseFormat::from_args(args);
 
+    ctx.progress
+        .report(
+            0.0,
+            Some(duration_sec as f64),
+            Some(&format!(
+                "Listening for live RouterOS logs ({duration_sec}s)..."
+            )),
+        )
+        .await;
+
     let (router_id, mut items, _cancelled) = ctx
         .manager
         .stream_binary(
@@ -859,6 +869,14 @@ async fn handle_watch_logs(
         let lower = needle.to_ascii_lowercase();
         items.retain(|item| item.str_field("topics").to_ascii_lowercase().contains(&lower));
     }
+
+    ctx.progress
+        .report(
+            duration_sec as f64,
+            Some(duration_sec as f64),
+            Some(&format!("Collected {} live log event(s)", items.len())),
+        )
+        .await;
 
     Ok(build_paginated_result(PaginatedInput {
         title: &format!("Live Log Stream ({duration_sec}s)"),

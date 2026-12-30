@@ -94,6 +94,16 @@ pub struct PersistedGatewaySettings {
     pub ids_auto_ban_crowdsec_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ids_auto_ban_min_severity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elicitation_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_elicitation_for_risky: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub otlp_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub otlp_service_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub otlp_headers: Option<String>,
 }
 
 fn default_watch_interval() -> u64 {
@@ -143,6 +153,11 @@ impl PersistedGatewaySettings {
             ids_auto_ban_timeout: rt.ids_auto_ban_timeout.clone(),
             ids_auto_ban_crowdsec_only: rt.ids_auto_ban_crowdsec_only,
             ids_auto_ban_min_severity: rt.ids_auto_ban_min_severity.clone(),
+            elicitation_enabled: rt.elicitation_enabled,
+            require_elicitation_for_risky: rt.require_elicitation_for_risky,
+            otlp_endpoint: rt.otlp_endpoint.clone(),
+            otlp_service_name: rt.otlp_service_name.clone(),
+            otlp_headers: rt.otlp_headers.clone(),
         }
     }
 
@@ -183,6 +198,24 @@ impl PersistedGatewaySettings {
                 "caCertConfigured".to_string(),
                 serde_json::Value::Bool(ca_configured),
             );
+            let otlp_headers_configured = obj
+                .remove("otlpHeaders")
+                .and_then(|v| v.as_str().map(|s| !s.trim().is_empty()))
+                .unwrap_or(false);
+            obj.insert(
+                "otlpHeadersConfigured".to_string(),
+                serde_json::Value::Bool(otlp_headers_configured),
+            );
+            if let Some(raw_ep) = obj.get("otlpEndpoint").and_then(|v| v.as_str()) {
+                let redacted = match url::Url::parse(raw_ep) {
+                    Ok(u) => format!("{}://{}{}", u.scheme(), u.host_str().unwrap_or(""), u.path()),
+                    Err(_) => "[configured]".to_string(),
+                };
+                obj.insert(
+                    "otlpEndpoint".to_string(),
+                    serde_json::Value::String(redacted),
+                );
+            }
         }
         val
     }
@@ -317,7 +350,7 @@ impl GatewayDatabase {
                     id TEXT PRIMARY KEY,
                     label TEXT NOT NULL,
                     token_hash TEXT UNIQUE NOT NULL,
-                    role TEXT NOT NULL CHECK(role IN ('admin', 'readonly', 'ingest')),
+                    role TEXT NOT NULL CHECK(role IN ('admin', 'operator', 'firewall-admin', 'vpn-operator', 'readonly', 'ingest')),
                     deny_power_actions INTEGER NOT NULL DEFAULT 0,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
@@ -335,14 +368,18 @@ impl GatewayDatabase {
                 .optional()
                 .map_err(|e| AppError::msg(e.to_string()))?;
             if let Some(table_sql) = sql {
-                if !table_sql.contains("'ingest'") {
+                if !table_sql.contains("'firewall-admin'")
+                    || !table_sql.contains("'vpn-operator'")
+                    || !table_sql.contains("'operator'")
+                    || !table_sql.contains("'ingest'")
+                {
                     conn.execute_batch(
                         "BEGIN IMMEDIATE;
                          CREATE TABLE access_policies_new (
                            id TEXT PRIMARY KEY,
                            label TEXT NOT NULL,
                            token_hash TEXT UNIQUE NOT NULL,
-                           role TEXT NOT NULL CHECK(role IN ('admin', 'readonly', 'ingest')),
+                           role TEXT NOT NULL CHECK(role IN ('admin', 'operator', 'firewall-admin', 'vpn-operator', 'readonly', 'ingest')),
                            deny_power_actions INTEGER NOT NULL DEFAULT 0,
                            enabled INTEGER NOT NULL DEFAULT 1,
                            created_at TEXT NOT NULL,
@@ -797,7 +834,7 @@ impl GatewayDatabase {
         deny_power_actions: bool,
         enabled: Option<bool>,
     ) -> AppResult<(AccessPolicySummary, Option<String>)> {
-        if !matches!(role, "admin" | "readonly" | "ingest") {
+        if !crate::rbac::is_valid_policy_role(role) {
             return Err(AppError::validation(format!("Invalid policy role '{role}'")));
         }
         let now = now_iso();
@@ -1134,6 +1171,45 @@ impl GatewayDatabase {
                     )?;
                 }
             }
+            for (idx, tok) in runtime.operator_tokens.iter().enumerate() {
+                let h = sha256_hex(tok);
+                if seen_hashes.insert(h) {
+                    self.upsert_access_policy(
+                        &format!("operator-{}", idx + 1),
+                        Some(&format!("Seeded Operator Token #{}", idx + 1)),
+                        "operator",
+                        Some(tok),
+                        true,
+                        Some(true),
+                    )?;
+                }
+            }
+            for (idx, tok) in runtime.firewall_tokens.iter().enumerate() {
+                let h = sha256_hex(tok);
+                if seen_hashes.insert(h) {
+                    self.upsert_access_policy(
+                        &format!("firewall-{}", idx + 1),
+                        Some(&format!("Seeded Firewall-Admin Token #{}", idx + 1)),
+                        "firewall-admin",
+                        Some(tok),
+                        true,
+                        Some(true),
+                    )?;
+                }
+            }
+            for (idx, tok) in runtime.vpn_tokens.iter().enumerate() {
+                let h = sha256_hex(tok);
+                if seen_hashes.insert(h) {
+                    self.upsert_access_policy(
+                        &format!("vpn-{}", idx + 1),
+                        Some(&format!("Seeded VPN-Operator Token #{}", idx + 1)),
+                        "vpn-operator",
+                        Some(tok),
+                        true,
+                        Some(true),
+                    )?;
+                }
+            }
             for (idx, tok) in runtime.read_only_tokens.iter().enumerate() {
                 let h = sha256_hex(tok);
                 if seen_hashes.insert(h) {
@@ -1173,6 +1249,9 @@ impl GatewayDatabase {
                     digest == sha256_hex(&runtime.bearer_tokens[0])
                 });
             let has_explicit_seed = !seeded_profiles.is_empty()
+                || !runtime.operator_tokens.is_empty()
+                || !runtime.firewall_tokens.is_empty()
+                || !runtime.vpn_tokens.is_empty()
                 || !runtime.read_only_tokens.is_empty()
                 || !runtime.ingest_tokens.is_empty()
                 || (!runtime.bearer_tokens.is_empty() && !has_legacy_fallback);
@@ -1293,6 +1372,21 @@ impl GatewayDatabase {
         }
         if db_settings.ids_auto_ban_min_severity.is_some() {
             merged.ids_auto_ban_min_severity = db_settings.ids_auto_ban_min_severity;
+        }
+        if db_settings.elicitation_enabled.is_some() {
+            merged.elicitation_enabled = db_settings.elicitation_enabled;
+        }
+        if db_settings.require_elicitation_for_risky.is_some() {
+            merged.require_elicitation_for_risky = db_settings.require_elicitation_for_risky;
+        }
+        if db_settings.otlp_endpoint.is_some() {
+            merged.otlp_endpoint = db_settings.otlp_endpoint;
+        }
+        if db_settings.otlp_service_name.is_some() {
+            merged.otlp_service_name = db_settings.otlp_service_name;
+        }
+        if db_settings.otlp_headers.is_some() {
+            merged.otlp_headers = db_settings.otlp_headers;
         }
         merged.default_router = db_default.clone();
         merged.db_path = Some(self.db_path.clone());

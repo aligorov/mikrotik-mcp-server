@@ -1,0 +1,26 @@
+{
+  "name": "mikrotik-mcp-gateway",
+  "displayName": "MikroTik RouterOS 7 MCP Gateway",
+  "version": "3.0.5",
+  "description": "Multi-router MikroTik RouterOS 7.24+ MCP gateway (56 tools) with Safe Mode rollouts, 0-100 security audits, IDS remediation, granular RBAC, MCP Elicitation, and OTLP tracing.",
+  "author": {
+    "name": "Aleksey Ligorov",
+    "url": "https://github.com/aligorov"
+  },
+  "homepage": "https://github.com/aligorov/mikrotik-mcp-server",
+  "repository": "https://github.com/aligorov/mikrotik-mcp-server",
+  "license": "MIT",
+  "logo": "assets/logo.svg",
+  "keywords": [
+    "mikrotik",
+    "routeros",
+    "mcp",
+    "networking",
+    "firewall",
+    "wireguard",
+    "suricata",
+    "security"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

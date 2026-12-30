@@ -16,6 +16,7 @@ use mikrotik_mcp_gateway::server::http_gateway::{start_http_gateway, write_healt
 use mikrotik_mcp_gateway::server::stdio_gateway::run_stdio_gateway;
 use mikrotik_mcp_gateway::server_version;
 use mikrotik_mcp_gateway::storage::GatewayDatabase;
+use mikrotik_mcp_gateway::telemetry::OtlpExporterConfig;
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::fs;
@@ -280,12 +281,17 @@ fn prepare_container_environment() -> Result<(), String> {
     for secret_var in [
         "MCP_BEARER_TOKEN",
         "MCP_BEARER_TOKENS",
+        "MCP_OPERATOR_TOKENS",
+        "MCP_FIREWALL_TOKENS",
+        "MCP_VPN_TOKENS",
         "MCP_READONLY_TOKENS",
         "MCP_INGEST_TOKEN",
         "MCP_INGEST_TOKENS",
         "MIKROTIK_PASSWORD",
         "MIKROTIK_READ_PASSWORD",
         "MCP_ALERT_WEBHOOK_SECRET",
+        "MCP_OTLP_HEADERS",
+        "OTEL_EXPORTER_OTLP_HEADERS",
     ] {
         if let Some(val) = read_secret_env_or_file(secret_var).map_err(|e| e.to_string())? {
             std::env::set_var(secret_var, val);
@@ -396,6 +402,7 @@ fn scrub_sensitive_process_env() {
         .map(|(k, _)| k)
         .filter(|k| {
             k.starts_with("MIKROTIK_")
+                || k.starts_with("OTEL_EXPORTER_OTLP_")
                 || (k.starts_with("MCP_")
                     && !matches!(
                         k.as_str(),
@@ -631,6 +638,11 @@ async fn async_main(
                 crowdsec_only: runtime.ids_auto_ban_crowdsec_only,
                 min_severity: runtime.ids_auto_ban_min_severity.clone(),
             },
+            otlp: OtlpExporterConfig::normalized(
+                runtime.otlp_endpoint.as_deref(),
+                runtime.otlp_service_name.as_deref(),
+                runtime.otlp_headers.as_deref(),
+            )?,
         },
     )?;
 
@@ -675,6 +687,9 @@ async fn async_main(
         && (setup_pending
             || db.has_any_access_policy()
             || !runtime.bearer_tokens.is_empty()
+            || !runtime.operator_tokens.is_empty()
+            || !runtime.firewall_tokens.is_empty()
+            || !runtime.vpn_tokens.is_empty()
             || !runtime.read_only_tokens.is_empty()
             || !runtime.ingest_tokens.is_empty());
     eprintln!(

@@ -1,7 +1,14 @@
 use crate::clients::RouterManager;
 use crate::logging::{classify_tool_execution, is_power_action_invocation, McpAuditEntry};
+use crate::rbac::{
+    authorize_tool_for_role, classify_risky_mutation, is_non_admin_role,
+};
 use crate::ros_val::{now_iso, RosMap, RosMapExt};
+use crate::server::elicitation::{
+    ElicitationBroker, ElicitationOutcome, DEFAULT_ELICITATION_TIMEOUT,
+};
 use crate::server::{prompts, resources, schema_validator};
+use crate::telemetry::{generate_span_id, now_unix_nanos, CompletedSpan, OtlpAttrValue, TraceContext};
 use crate::tools::helpers::{
     tool_error_result, CallToolResult, ProgressReporter, ToolExecContext,
 };
@@ -155,10 +162,12 @@ fn check_readonly_snapshot_guard(
 
 pub fn build_server_instructions(manager: &RouterManager, access_mode: &str) -> String {
     let ver = server_version();
-    let mode_banner = if access_mode == "readonly" {
-        " [READ-ONLY SESSION: only inspection, audits, topology, and non-mutating diagnostics are allowed]"
-    } else {
-        ""
+    let mode_banner = match access_mode {
+        "readonly" => " [READ-ONLY SESSION: only inspection, audits, topology, and non-mutating diagnostics are allowed]",
+        "firewall-admin" => " [SCOPED ROLE: firewall-admin — fleet read visibility + firewall/IDS/incident/snapshot mutations]",
+        "vpn-operator" => " [SCOPED ROLE: vpn-operator — fleet read visibility + WireGuard/PPP/IPsec/ZeroTier/snapshot mutations]",
+        "operator" => " [SCOPED ROLE: operator — network/firewall/VPN operations enabled; gateway policy, router credentials, users/AAA, and PKI restricted]",
+        _ => "",
     };
     let profiles = manager.registry.list();
     if profiles.is_empty() {
@@ -194,11 +203,80 @@ pub fn build_server_instructions(manager: &RouterManager, access_mode: &str) -> 
     )
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct McpSessionContext {
     pub access_mode: String,
     pub deny_power_actions: bool,
     pub notify_tx: Option<mpsc::UnboundedSender<Value>>,
+    pub elicitation: Option<Arc<ElicitationBroker>>,
+    pub trace_parent: Option<TraceContext>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_tool_trace_span(
+    manager: &RouterManager,
+    session: &McpSessionContext,
+    span_name: &str,
+    tool_name: &str,
+    action: &str,
+    router_id: Option<&str>,
+    role: &str,
+    mutating: bool,
+    is_error: bool,
+    err_msg: Option<&str>,
+    start_ns: u64,
+    duration_ms: u64,
+) {
+    if !manager.is_otlp_enabled() {
+        return;
+    }
+    let trace_ctx = session
+        .trace_parent
+        .clone()
+        .unwrap_or_else(TraceContext::new_root);
+    if !trace_ctx.sampled {
+        return;
+    }
+    let mut attributes = vec![
+        (
+            "mcp.tool.name".to_string(),
+            OtlpAttrValue::Str(tool_name.to_string()),
+        ),
+        (
+            "mcp.tool.action".to_string(),
+            OtlpAttrValue::Str(action.to_string()),
+        ),
+        (
+            "mcp.access.role".to_string(),
+            OtlpAttrValue::Str(role.to_string()),
+        ),
+        ("mcp.mutating".to_string(), OtlpAttrValue::Bool(mutating)),
+        (
+            "mcp.status".to_string(),
+            OtlpAttrValue::Str(if is_error { "error" } else { "ok" }.to_string()),
+        ),
+        (
+            "mcp.duration_ms".to_string(),
+            OtlpAttrValue::Int(duration_ms as i64),
+        ),
+    ];
+    if let Some(rid) = router_id {
+        attributes.push((
+            "mcp.router.id".to_string(),
+            OtlpAttrValue::Str(rid.to_string()),
+        ));
+    }
+    manager.record_trace_span(CompletedSpan {
+        trace_id: trace_ctx.trace_id,
+        span_id: generate_span_id(),
+        parent_span_id: trace_ctx.parent_span_id,
+        name: span_name.to_string(),
+        start_unix_ns: start_ns,
+        end_unix_ns: now_unix_nanos().max(start_ns),
+        is_error,
+        status_message: err_msg.map(ToString::to_string),
+        attributes,
+    });
 }
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {
@@ -305,6 +383,9 @@ async fn handle_single_jsonrpc(
 
     match method {
         "initialize" => {
+            if let Some(ref eb) = session.elicitation {
+                eb.record_initialize_capabilities(params);
+            }
             let client_ver = params
                 .and_then(|p| p.get("protocolVersion"))
                 .and_then(Value::as_str)
@@ -351,13 +432,25 @@ async fn handle_single_jsonrpc(
                 ));
             }
             let raw_args_val = params.and_then(|p| p.get("arguments"));
-            let progress_token = params
-                .and_then(|p| p.get("_meta"))
-                .and_then(|m| m.get("progressToken"))
-                .cloned();
+            let meta = params.and_then(|p| p.get("_meta"));
+            let progress_token = meta.and_then(|m| m.get("progressToken")).cloned();
+            let meta_trace = meta
+                .and_then(|m| m.get("traceparent").or_else(|| m.get("traceParent")))
+                .and_then(Value::as_str)
+                .and_then(TraceContext::parse_traceparent);
+            let overridden_session;
+            let sess_ref = if meta_trace.is_some() {
+                overridden_session = McpSessionContext {
+                    trace_parent: meta_trace,
+                    ..session.clone()
+                };
+                &overridden_session
+            } else {
+                session
+            };
             let result = execute_audited_tool_call(
                 manager,
-                session,
+                sess_ref,
                 tool_name,
                 raw_args_val,
                 progress_token,
@@ -374,9 +467,12 @@ async fn handle_single_jsonrpc(
             let Some(uri) = params.and_then(|p| p.get("uri")).and_then(Value::as_str) else {
                 return Some(jsonrpc_err(id, -32602, "Missing 'uri' in resources/read"));
             };
+            let start_ns = now_unix_nanos();
             let started = Instant::now();
+            let eff_role = manager.get_effective_access_mode(&session.access_mode);
             match resources::read_resource(manager, uri).await {
                 Ok(res) => {
+                    let dur = started.elapsed().as_millis() as u64;
                     manager.audit_logger.record(McpAuditEntry {
                         ts: now_iso(),
                         router: None,
@@ -386,13 +482,29 @@ async fn handle_single_jsonrpc(
                         target: Some(uri.to_string()),
                         mutating: false,
                         status: "ok".to_string(),
-                        duration_ms: started.elapsed().as_millis() as u64,
+                        duration_ms: dur,
                         args: None,
                         error: None,
                     }).await;
+                    emit_tool_trace_span(
+                        manager,
+                        session,
+                        "resources/read",
+                        "resources/read",
+                        "resources:read",
+                        None,
+                        eff_role,
+                        false,
+                        false,
+                        None,
+                        start_ns,
+                        dur,
+                    );
                     Some(jsonrpc_ok(id, res))
                 }
                 Err(err) => {
+                    let dur = started.elapsed().as_millis() as u64;
+                    let formatted = err.format_for_mcp();
                     manager.audit_logger.record(McpAuditEntry {
                         ts: now_iso(),
                         router: None,
@@ -402,11 +514,25 @@ async fn handle_single_jsonrpc(
                         target: Some(uri.to_string()),
                         mutating: false,
                         status: "error".to_string(),
-                        duration_ms: started.elapsed().as_millis() as u64,
+                        duration_ms: dur,
                         args: None,
-                        error: Some(err.format_for_mcp()),
+                        error: Some(formatted.clone()),
                     }).await;
-                    Some(jsonrpc_err(id, -32602, err.format_for_mcp()))
+                    emit_tool_trace_span(
+                        manager,
+                        session,
+                        "resources/read",
+                        "resources/read",
+                        "resources:read",
+                        None,
+                        eff_role,
+                        false,
+                        true,
+                        Some(&formatted),
+                        start_ns,
+                        dur,
+                    );
+                    Some(jsonrpc_err(id, -32602, formatted))
                 }
             }
         }
@@ -434,7 +560,9 @@ pub async fn execute_audited_tool_call(
     raw_args_val: Option<&Value>,
     progress_token: Option<Value>,
 ) -> CallToolResult {
+    let start_ns = now_unix_nanos();
     let started = Instant::now();
+    let span_name = format!("tools/call {tool_name}");
 
     let validated_args = match schema_validator::prepare_and_validate_tool_args(tool_name, raw_args_val)
     {
@@ -442,6 +570,7 @@ pub async fn execute_audited_tool_call(
         Err(val_err) => {
             let msg = format!("Input validation error: {val_err}");
             let raw_map = raw_args_val.and_then(Value::as_object).cloned();
+            let dur = started.elapsed().as_millis() as u64;
             manager.audit_logger.record(McpAuditEntry {
                 ts: now_iso(),
                 router: None,
@@ -451,10 +580,24 @@ pub async fn execute_audited_tool_call(
                 target: None,
                 mutating: false,
                 status: "error".to_string(),
-                duration_ms: started.elapsed().as_millis() as u64,
+                duration_ms: dur,
                 args: raw_map,
                 error: Some(msg.clone()),
             }).await;
+            emit_tool_trace_span(
+                manager,
+                session,
+                &span_name,
+                tool_name,
+                "validation_error",
+                None,
+                manager.get_effective_access_mode(&session.access_mode),
+                false,
+                true,
+                Some(&msg),
+                start_ns,
+                dur,
+            );
             return tool_error_result(msg);
         }
     };
@@ -466,53 +609,149 @@ pub async fn execute_audited_tool_call(
         .or_else(|| (!cls.multi_router).then(|| manager.registry.get_default_router_id()).flatten());
 
     let eff_access = manager.get_effective_access_mode(&session.access_mode);
-    if eff_access == "readonly" {
-        let snap_err = if tool_name == "mikrotik_config_snapshots" {
-            check_readonly_snapshot_guard(manager, resolved_router.as_deref(), &validated_args)
-        } else {
-            None
-        };
-        if cls.mutating || snap_err.is_some() {
-            let deny_msg = snap_err.unwrap_or_else(|| {
-                format!(
-                    "Access denied: this MCP session is read-only (MCP_READONLY_MODE or read-only Bearer token). Tool '{tool_name}' (action='{}') requires admin scope.",
-                    cls.action
-                )
-            });
-            manager.audit_logger.record(McpAuditEntry {
-                ts: now_iso(),
-                router: resolved_router,
-                protocol: validated_args.opt_string("protocol"),
-                tool: tool_name.to_string(),
-                action: cls.action,
-                target: cls.target,
-                mutating: true,
-                status: "error".to_string(),
-                duration_ms: started.elapsed().as_millis() as u64,
-                args: Some(validated_args),
-                error: Some(deny_msg.clone()),
-            }).await;
-            return tool_error_result(deny_msg);
-        }
+    let rbac_deny = authorize_tool_for_role(
+        eff_access,
+        tool_name,
+        &validated_args,
+        cls.mutating,
+        &cls.action,
+    )
+    .err()
+    .or_else(|| {
+        (is_non_admin_role(eff_access) && tool_name == "mikrotik_config_snapshots")
+            .then(|| {
+                check_readonly_snapshot_guard(manager, resolved_router.as_deref(), &validated_args)
+            })
+            .flatten()
+    });
+
+    if let Some(deny_msg) = rbac_deny {
+        let dur = started.elapsed().as_millis() as u64;
+        manager.audit_logger.record(McpAuditEntry {
+            ts: now_iso(),
+            router: resolved_router.clone(),
+            protocol: validated_args.opt_string("protocol"),
+            tool: tool_name.to_string(),
+            action: cls.action.clone(),
+            target: cls.target,
+            mutating: cls.mutating,
+            status: "error".to_string(),
+            duration_ms: dur,
+            args: Some(validated_args),
+            error: Some(deny_msg.clone()),
+        }).await;
+        emit_tool_trace_span(
+            manager,
+            session,
+            &span_name,
+            tool_name,
+            &cls.action,
+            resolved_router.as_deref(),
+            eff_access,
+            cls.mutating,
+            true,
+            Some(&deny_msg),
+            start_ns,
+            dur,
+        );
+        return tool_error_result(deny_msg);
     }
 
     let eff_deny_power = manager.get_effective_deny_power_actions(session.deny_power_actions);
     if eff_deny_power && is_power_action_invocation(tool_name, Some(&validated_args)) {
         let deny_msg = "Access denied: denyPowerActions blocks power commands, arbitrary scripts, and executable hooks.".to_string();
+        let dur = started.elapsed().as_millis() as u64;
         manager.audit_logger.record(McpAuditEntry {
             ts: now_iso(),
-            router: resolved_router,
+            router: resolved_router.clone(),
             protocol: validated_args.opt_string("protocol"),
             tool: tool_name.to_string(),
-            action: cls.action,
+            action: cls.action.clone(),
             target: cls.target,
             mutating: true,
             status: "error".to_string(),
-            duration_ms: started.elapsed().as_millis() as u64,
+            duration_ms: dur,
             args: Some(validated_args),
             error: Some(deny_msg.clone()),
         }).await;
+        emit_tool_trace_span(
+            manager,
+            session,
+            &span_name,
+            tool_name,
+            &cls.action,
+            resolved_router.as_deref(),
+            eff_access,
+            true,
+            true,
+            Some(&deny_msg),
+            start_ns,
+            dur,
+        );
         return tool_error_result(deny_msg);
+    }
+
+    let (elicit_enabled, require_elicit) = manager.elicitation_policy();
+    if elicit_enabled {
+        if let Some(prompt) = classify_risky_mutation(
+            tool_name,
+            &validated_args,
+            cls.mutating,
+            resolved_router.as_deref(),
+        ) {
+            let outcome = match session.elicitation.as_deref() {
+                Some(broker) => {
+                    broker
+                        .request_confirmation(
+                            session.notify_tx.as_ref(),
+                            &prompt,
+                            DEFAULT_ELICITATION_TIMEOUT,
+                        )
+                        .await
+                }
+                None => ElicitationOutcome::Unavailable,
+            };
+            let deny_opt = match outcome {
+                ElicitationOutcome::Approved => None,
+                ElicitationOutcome::Declined(reason) => Some(reason),
+                ElicitationOutcome::Unavailable if require_elicit => Some(format!(
+                    "Operation blocked: requireElicitationForRisky is enabled, and this MCP client/transport does not support interactive MCP Elicitation for '{}'.",
+                    prompt.summary
+                )),
+                ElicitationOutcome::Unavailable => None,
+            };
+            if let Some(deny_msg) = deny_opt {
+                let dur = started.elapsed().as_millis() as u64;
+                manager.audit_logger.record(McpAuditEntry {
+                    ts: now_iso(),
+                    router: resolved_router.clone(),
+                    protocol: validated_args.opt_string("protocol"),
+                    tool: tool_name.to_string(),
+                    action: cls.action.clone(),
+                    target: cls.target,
+                    mutating: true,
+                    status: "error".to_string(),
+                    duration_ms: dur,
+                    args: Some(validated_args),
+                    error: Some(deny_msg.clone()),
+                }).await;
+                emit_tool_trace_span(
+                    manager,
+                    session,
+                    &span_name,
+                    tool_name,
+                    &cls.action,
+                    resolved_router.as_deref(),
+                    eff_access,
+                    true,
+                    true,
+                    Some(&deny_msg),
+                    start_ns,
+                    dur,
+                );
+                return tool_error_result(deny_msg);
+            }
+        }
     }
 
     let should_lock = cls.mutating
@@ -523,7 +762,47 @@ pub async fn execute_audited_tool_call(
             .is_some_and(|r| manager.registry.has(r));
 
     let run_inner = || async {
-        if eff_access != "readonly" && !cls.skip_router_provisioning {
+        // Re-verify effective access mode in case global readOnlyMode flipped while awaiting confirmation or router lock.
+        let eff_access_inner = manager.get_effective_access_mode(&session.access_mode);
+        if let Err(deny_msg) = authorize_tool_for_role(
+            eff_access_inner,
+            tool_name,
+            &validated_args,
+            cls.mutating,
+            &cls.action,
+        ) {
+            let dur = started.elapsed().as_millis() as u64;
+            manager.audit_logger.record(McpAuditEntry {
+                ts: now_iso(),
+                router: resolved_router.clone(),
+                protocol: validated_args.opt_string("protocol"),
+                tool: tool_name.to_string(),
+                action: cls.action.clone(),
+                target: cls.target.clone(),
+                mutating: cls.mutating,
+                status: "error".to_string(),
+                duration_ms: dur,
+                args: Some(validated_args.clone()),
+                error: Some(deny_msg.clone()),
+            }).await;
+            emit_tool_trace_span(
+                manager,
+                session,
+                &span_name,
+                tool_name,
+                &cls.action,
+                resolved_router.as_deref(),
+                eff_access_inner,
+                cls.mutating,
+                true,
+                Some(&deny_msg),
+                start_ns,
+                dur,
+            );
+            return tool_error_result(deny_msg);
+        }
+
+        if eff_access_inner != "readonly" && !cls.skip_router_provisioning {
             if let Some(ref rid) = resolved_router {
                 if manager.registry.has(rid) {
                     if cls.mutating {
@@ -547,23 +826,24 @@ pub async fn execute_audited_tool_call(
 
         let ctx = ToolExecContext {
             manager: Arc::clone(manager),
-            access_mode: eff_access.to_string(),
+            access_mode: eff_access_inner.to_string(),
             deny_power_actions: eff_deny_power,
             progress: ProgressReporter::new(progress_token, session.notify_tx.clone()),
         };
 
         let raw_result = crate::tools::dispatch_tool(tool_name, &validated_args, &ctx).await;
 
-        let is_ro_now = manager.get_effective_access_mode(&session.access_mode) == "readonly";
+        let eff_now = manager.get_effective_access_mode(&session.access_mode);
+        let non_admin_now = is_non_admin_role(eff_now);
         let scrub_name = (tool_name == "mikrotik_manage_telemetry_export"
             && validated_args.str_field("target") == "snmp_community")
             || ["path", "command", "menu_path"].iter().any(|key| {
                 crate::clients::binary_protocol::normalize_api_command(validated_args.str_field(key))
                     .to_ascii_lowercase().contains("/snmp/community")
             });
-        let final_result = if is_ro_now && tool_name == "mikrotik_fleet_diff" && validated_args.bool_field("generate_sync_script") {
-            tool_error_result("Access denied: read-only sessions cannot export fleet sync scripts.")
-        } else if is_ro_now {
+        let final_result = if non_admin_now && tool_name == "mikrotik_fleet_diff" && validated_args.bool_field("generate_sync_script") {
+            tool_error_result("Access denied: read-only or non-admin sessions cannot export fleet sync scripts.")
+        } else if non_admin_now {
             redact_readonly_tool_result(raw_result, scrub_name)
         } else {
             raw_result
@@ -580,6 +860,7 @@ pub async fn execute_audited_tool_call(
             ("ok", None)
         };
 
+        let dur = started.elapsed().as_millis() as u64;
         let audit_entry = manager.audit_logger.record(McpAuditEntry {
             ts: now_iso(),
             router: resolved_router.clone(),
@@ -589,10 +870,24 @@ pub async fn execute_audited_tool_call(
             target: cls.target.clone(),
             mutating: cls.mutating,
             status: status.to_string(),
-            duration_ms: started.elapsed().as_millis() as u64,
+            duration_ms: dur,
             args: Some(validated_args.clone()),
-            error: error_text,
+            error: error_text.clone(),
         }).await;
+        emit_tool_trace_span(
+            manager,
+            session,
+            &span_name,
+            tool_name,
+            &cls.action,
+            resolved_router.as_deref(),
+            eff_now,
+            cls.mutating,
+            status == "error",
+            error_text.as_deref(),
+            start_ns,
+            dur,
+        );
 
         if tool_name == "mikrotik_manage_router_profile"
             && status == "ok"

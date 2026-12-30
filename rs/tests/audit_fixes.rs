@@ -182,6 +182,7 @@ async fn dashboard_checks_scope_before_json_and_fleet_diff_protects_source() {
         access_mode: "readonly".into(),
         deny_power_actions: true,
         notify_tx: None,
+        ..Default::default()
     };
     let result = execute_audited_tool_call(
         &manager,

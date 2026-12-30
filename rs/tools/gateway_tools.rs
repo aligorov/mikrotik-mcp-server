@@ -747,7 +747,7 @@ async fn manage_gateway_policy(
     if action == "get" {
         let profiles = db.list_router_profiles()?;
         let policies = db.list_access_policies()?;
-        let is_readonly = ctx.access_mode == "readonly";
+        let is_non_admin = crate::rbac::is_non_admin_role(&ctx.access_mode);
         let mut data = serde_json::json!({
             "bootstrapped": db.is_bootstrapped(),
             "bootstrap_source": db.get_schema_meta("bootstrap_source"),
@@ -759,9 +759,10 @@ async fn manage_gateway_policy(
                 s.deny_power_actions |= ctx.manager.startup_guards.deny_power;
                 s.sanitized_for_output()
             }),
+            "otlp_tracer": ctx.manager.otlp_status(),
             "access_policies": policies,
         });
-        if !is_readonly {
+        if !is_non_admin {
             if let Some(obj) = data.as_object_mut() {
                 obj.insert("db_path".to_string(), Value::String(db.db_path.clone()));
             }
@@ -804,10 +805,9 @@ async fn manage_gateway_policy(
         let token = args.opt_str("token");
         let deny_power = args.bool_field("deny_power_actions");
         let enabled = args.bool_or("enabled", true);
-        let (summary, generated) =
-            db.upsert_access_policy_checked(policy_id, label, role, token, deny_power, Some(enabled))?;
-        let _ = db.set_setup_completed();
-        ctx.manager.reload_http_security()?;
+        let (summary, generated) = ctx
+            .manager
+            .upsert_token_policy(policy_id, label, role, token, deny_power, Some(enabled))?;
         let mut data = serde_json::json!({
             "db_path": db.db_path,
             "policy": summary,
@@ -833,8 +833,7 @@ async fn manage_gateway_policy(
 
     if action == "enable_token_policy" || action == "disable_token_policy" {
         let en = action == "enable_token_policy";
-        let ok = db.set_access_policy_enabled(policy_id, en)?;
-        ctx.manager.reload_http_security()?;
+        let ok = ctx.manager.set_token_policy_enabled(policy_id, en)?;
         return Ok(build_single_result(
             &format!(
                 "Access Policy {}",
@@ -852,8 +851,7 @@ async fn manage_gateway_policy(
         ));
     }
 
-    let removed = db.delete_access_policy(policy_id)?;
-    ctx.manager.reload_http_security()?;
+    let removed = ctx.manager.revoke_token_policy(policy_id)?;
     Ok(build_single_result(
         &format!("Access Policy Revoked ({policy_id})"),
         "gateway",

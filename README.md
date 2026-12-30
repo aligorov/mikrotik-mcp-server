@@ -26,7 +26,27 @@ Open [the local dashboard](http://127.0.0.1:3000/dashboard) from the Docker host
 
 The container loads settings, router profiles and Bearer token hashes from `/app/data/gateway.db`. A fresh volume starts the dashboard and MCP endpoint on port `3000`, and the gateway removes `setup-code.txt` after successful setup. Keep the existing `mcp-data` volume when upgrading. An unconfigured `3.0.0` installation with its original automatic token opens the wizard after upgrade. A configured gateway continues to use its current Admin Bearer token. If an existing Docker Compose router profile refers to a CA under `/app/config`, keep its previous config mount until switching that profile to the uploaded SQLite CA in Settings.
 
-## Quick Start (Claude Desktop / Cursor)
+## One-Command Plugin Install (Claude Code, Codex, Antigravity, Cursor & Gemini CLI)
+
+The repository ships a multi-client plugin bundle in `plugins/mikrotik-mcp/` (bundling the MCP server config, the `mikrotik-routeros` skill, and RouterOS 7.24+ safety guardrails):
+
+- **Claude Code**:
+  ```bash
+  claude plugin marketplace add aligorov/mikrotik-mcp-server
+  claude plugin install mikrotik-mcp-gateway@mikrotik-mcp-gateway
+  ```
+- **Google Antigravity**:
+  ```bash
+  mkdir -p ~/.gemini/config/plugins && cp -R ./plugins/mikrotik-mcp ~/.gemini/config/plugins/mikrotik-mcp
+  ```
+- **Codex**: auto-discovered via `.agents/plugins/marketplace.json` (or copy `./plugins/mikrotik-mcp` to `~/.codex/plugins/mikrotik-mcp`).
+- **Cursor**: auto-discovered via `.cursor-plugin/marketplace.json` (or load `./plugins/mikrotik-mcp`).
+- **Gemini CLI**:
+  ```bash
+  gemini extensions install https://github.com/aligorov/mikrotik-mcp-server
+  ```
+
+## Quick Start (Claude Desktop / Cursor Manual JSON)
 
 Add the gateway directly to your Claude Desktop (`claude_desktop_config.json`) or Cursor MCP settings:
 
@@ -113,9 +133,18 @@ The following startup options apply to the native CLI build. Container installat
 - `--http` / `MCP_TRANSPORT=http`, `--host` (`MCP_HOST=127.0.0.1`), `--port` (`MCP_PORT=3000`), `--path` (`MCP_PATH=/mcp`), `--config` (`MIKROTIK_CONFIG_PATH`)
 - `--stdio` / `MCP_TRANSPORT=stdio` for local stdio MCP hosts (native default)
 - **HTTP Security & Role-Based Access Control**:
-  - `MCP_BEARER_TOKEN` or comma-separated `MCP_BEARER_TOKENS` (`mikrotik:admin` scope; required in HTTP mode unless `MCP_READONLY_TOKENS` is set or `MCP_ALLOW_INSECURE_NO_AUTH=true`)
-  - `MCP_READONLY_TOKENS` (comma-separated `mikrotik:read` tokens that block all mutating tools, active discovery probes, Dashboard mutations, and sensitive secret/file reads)
+  - `MCP_BEARER_TOKEN` or comma-separated `MCP_BEARER_TOKENS` (`mikrotik:admin` scope — full router, PKI/AAA, and gateway policy control; required in HTTP mode unless another role token is set or `MCP_ALLOW_INSECURE_NO_AUTH=true`)
+  - `MCP_OPERATOR_TOKENS` (comma-separated `mikrotik:operator` tokens — day-to-day network/firewall/VPN/routing/container writes enabled; gateway policy, router credentials, RouterOS users/services, AAA/RADIUS, and PKI mutations blocked)
+  - `MCP_FIREWALL_TOKENS` (comma-separated `mikrotik:firewall` / `firewall-admin` tokens — full fleet read visibility + write access strictly limited to `mikrotik_manage_firewall`, `mikrotik_ids_remediate`, `mikrotik_fleet_incidents` acknowledge/resolve/check_now, `mikrotik_config_snapshots` capture/diff, `mikrotik_packet_capture`, and `mikrotik_safe_mode`)
+  - `MCP_VPN_TOKENS` (comma-separated `mikrotik:vpn` / `vpn-operator` tokens — full fleet read visibility + write access strictly limited to `mikrotik_manage_wireguard`, `mikrotik_manage_ppp_ipsec`, `mikrotik_manage_cloud_and_zerotier`, `mikrotik_config_snapshots` capture/diff, `mikrotik_packet_capture`, and `mikrotik_safe_mode`)
+  - `MCP_READONLY_TOKENS` (comma-separated `mikrotik:read` tokens that block all mutating tools, active discovery probes, Dashboard mutations, and sensitive secret/file reads; secrets are automatically redacted for all non-`admin` roles)
   - `MCP_INGEST_TOKENS` / `MCP_INGEST_TOKEN` (comma-separated `mikrotik:ingest` tokens restricted strictly to `POST /api/ingest/alerts` for CrowdSec/EveBox NSM sensors; receives HTTP 403 on `/mcp` and `/api/dashboard/*`, stored in isolated `incidents.db` via `MCP_INCIDENTS_DB_PATH`)
+  - **Interactive MCP Elicitation & Progress Streaming**:
+    - Long operations (`mikrotik_fleet_execute`, `mikrotik_packet_capture`, `mikrotik_export_config`, `mikrotik_security_audit`, `mikrotik_topology_map`, `mikrotik_discover_routers`, `mikrotik_config_snapshots`, `mikrotik_torch`, `mikrotik_monitor_traffic`, `mikrotik_watch_logs`) emit real-time `notifications/progress` events when `_meta.progressToken` is supplied (over stdio, `POST /mcp` SSE, and `GET /mcp` SSE streams).
+    - High-risk mutations (fleet rollouts, script execution, power actions, deleting/disabling firewall/interface/IP/routing items, user/service mutations, removing router profiles, revoking/disabling token policies) trigger MCP `elicitation/create` confirmation prompts when the connected client advertises `capabilities.elicitation`. Controlled via `MCP_ELICITATION_ENABLED=true|false` (`elicitationEnabled`) and `MCP_REQUIRE_ELICITATION=true|false` (`requireElicitationForRisky`).
+  - **Optional OpenTelemetry OTLP/HTTP Tracing**:
+    - Zero-dependency OTLP/HTTP JSON span exporter (`POST .../v1/traces`) with W3C `traceparent` propagation (via HTTP `traceparent` header or MCP `_meta.traceparent`), recording safe tool/resource metadata without leaking raw tool arguments or secrets.
+    - Configure via `OTEL_EXPORTER_OTLP_ENDPOINT` / `MCP_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME` / `MCP_OTLP_SERVICE_NAME`, and `OTEL_EXPORTER_OTLP_HEADERS` / `MCP_OTLP_HEADERS` (or live at runtime in `/dashboard` and `mikrotik_manage_gateway_policy`).
   - `MCP_INGEST_ALLOWED_IPS` (optional IP/CIDR allowlist specifically for `/api/ingest/alerts`)
   - `MCP_READONLY_MODE=true` / `--read-only` (global read-only lock across all HTTP and stdio sessions)
   - `MCP_DENY_POWER_ACTIONS=true` / `--deny-power` (blocks router `reboot`, `shutdown`, and `reset-configuration` across all tools, scripts, and schedulers)

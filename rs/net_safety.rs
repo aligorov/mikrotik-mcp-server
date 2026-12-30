@@ -224,8 +224,17 @@ pub fn validate_and_normalize_settings_patch(
         "idsAutoBanEnabled",
         "idsAutoBanCrowdsecOnly",
         "idsAutoBanCrowdSecOnly",
+        "elicitationEnabled",
+        "requireElicitationForRisky",
     ];
-    let str_keys = ["idsAutoBanRouter", "idsAutoBanTimeout", "idsAutoBanMinSeverity"];
+    let str_keys = [
+        "idsAutoBanRouter",
+        "idsAutoBanTimeout",
+        "idsAutoBanMinSeverity",
+        "otlpEndpoint",
+        "otlpServiceName",
+        "otlpHeaders",
+    ];
 
     for (k, val) in obj {
         if list_keys.contains(&k.as_str()) {
@@ -315,6 +324,19 @@ pub fn validate_and_normalize_settings_patch(
                         }
                         lower
                     }
+                    "otlpEndpoint" => normalize_otlp_traces_endpoint(trimmed)?,
+                    "otlpServiceName" => {
+                        if trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+                            return Err(AppError::validation(
+                                "Invalid 'otlpServiceName': max 128 printable characters.",
+                            ));
+                        }
+                        trimmed.to_string()
+                    }
+                    "otlpHeaders" => {
+                        let _ = parse_otlp_headers(trimmed)?;
+                        trimmed.to_string()
+                    }
                     _ => trimmed.to_string(),
                 };
                 patch.insert(k.clone(), Value::String(normalized));
@@ -337,6 +359,85 @@ static SENSITIVE_ERR_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("sensitive err re")
 });
+
+/// Validates and normalizes an OTLP/HTTP endpoint URL, appending `/v1/traces` when a base URL
+/// (such as `http://127.0.0.1:4318`) is supplied per `OTEL_EXPORTER_OTLP_ENDPOINT` conventions.
+pub fn normalize_otlp_traces_endpoint(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation("OTLP endpoint cannot be empty."));
+    }
+    let mut parsed = Url::parse(trimmed)
+        .map_err(|_| AppError::validation(format!("Invalid OTLP endpoint URL: '{trimmed}'")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::validation(
+            "OTLP endpoint must use 'http://' or 'https://'.",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::validation(
+            "OTLP endpoint URL must not embed credentials; use otlpHeaders / OTEL_EXPORTER_OTLP_HEADERS.",
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(AppError::validation("OTLP endpoint URL is missing a host."));
+    };
+    if is_cloud_metadata_host(host) {
+        return Err(AppError::validation(
+            "OTLP endpoint cannot target cloud metadata endpoints.",
+        ));
+    }
+    if let Some(ip) = canonicalize_ip(host) {
+        let is_link_local = match ip {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_unspecified(),
+        };
+        if is_link_local || is_cloud_metadata_ip(ip) {
+            return Err(AppError::validation(
+                "OTLP endpoint cannot target link-local, unspecified, or cloud metadata IP addresses.",
+            ));
+        }
+    }
+    let path = parsed.path().trim_end_matches('/').to_string();
+    if path.is_empty() {
+        parsed.set_path("/v1/traces");
+    } else if !path.ends_with("/v1/traces") {
+        parsed.set_path(&format!("{path}/v1/traces"));
+    }
+    Ok(parsed.to_string())
+}
+
+/// Parses `OTEL_EXPORTER_OTLP_HEADERS` (`key1=val1,key2=val2`) into `(header, value)` pairs.
+pub fn parse_otlp_headers(raw: &str) -> AppResult<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for pair in raw.split(',') {
+        let trimmed = pair.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            return Err(AppError::validation(
+                "Invalid OTLP header entry (expected 'Key=Value' comma-separated pairs).",
+            ));
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(AppError::validation(format!(
+                "Invalid OTLP header name '{key}'."
+            )));
+        }
+        if val.bytes().any(|b| b == b'\r' || b == b'\n') {
+            return Err(AppError::validation("OTLP header value contains CR/LF."));
+        }
+        out.push((key.to_string(), val.to_string()));
+    }
+    Ok(out)
+}
 
 /// Canonicalizes an IP string into `IpAddr`, unwrapping canonical and hex IPv4-mapped IPv6 forms.
 pub fn canonicalize_ip(raw: &str) -> Option<IpAddr> {

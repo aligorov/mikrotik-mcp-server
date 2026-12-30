@@ -4,10 +4,12 @@ pub mod errors;
 pub mod logging;
 pub mod monitoring;
 pub mod net_safety;
+pub mod rbac;
 pub mod ros_val;
 pub mod server;
 pub mod snapshots;
 pub mod storage;
+pub mod telemetry;
 pub mod tools;
 
 pub const SERVER_NAME: &str = "mikrotik-mcp-gateway";

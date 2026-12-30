@@ -309,6 +309,9 @@ pub struct GatewayRuntimeConfig {
     pub http_port: u16,
     pub http_path: String,
     pub bearer_tokens: Vec<String>,
+    pub operator_tokens: Vec<String>,
+    pub firewall_tokens: Vec<String>,
+    pub vpn_tokens: Vec<String>,
     pub read_only_tokens: Vec<String>,
     pub ingest_tokens: Vec<String>,
     pub read_only_mode: bool,
@@ -346,6 +349,11 @@ pub struct GatewayRuntimeConfig {
     pub ids_auto_ban_timeout: Option<String>,
     pub ids_auto_ban_crowdsec_only: Option<bool>,
     pub ids_auto_ban_min_severity: Option<String>,
+    pub elicitation_enabled: Option<bool>,
+    pub require_elicitation_for_risky: Option<bool>,
+    pub otlp_endpoint: Option<String>,
+    pub otlp_service_name: Option<String>,
+    pub otlp_headers: Option<String>,
 }
 
 impl Default for GatewayRuntimeConfig {
@@ -356,6 +364,9 @@ impl Default for GatewayRuntimeConfig {
             http_port: 3000,
             http_path: "/mcp".to_string(),
             bearer_tokens: Vec::new(),
+            operator_tokens: Vec::new(),
+            firewall_tokens: Vec::new(),
+            vpn_tokens: Vec::new(),
             read_only_tokens: Vec::new(),
             ingest_tokens: Vec::new(),
             read_only_mode: false,
@@ -393,6 +404,11 @@ impl Default for GatewayRuntimeConfig {
             ids_auto_ban_timeout: None,
             ids_auto_ban_crowdsec_only: None,
             ids_auto_ban_min_severity: None,
+            elicitation_enabled: None,
+            require_elicitation_for_risky: None,
+            otlp_endpoint: None,
+            otlp_service_name: None,
+            otlp_headers: None,
         }
     }
 }
@@ -593,6 +609,13 @@ pub fn load_gateway_runtime_config(argv: &[String]) -> AppResult<GatewayRuntimeC
     let multi_toks = parse_list_env(read_secret_env_or_file("MCP_BEARER_TOKENS")?.as_deref());
     let bearer_tokens = dedup_preserve(single_tok.into_iter().chain(multi_toks));
 
+    let operator_tokens =
+        dedup_preserve(parse_list_env(read_secret_env_or_file("MCP_OPERATOR_TOKENS")?.as_deref()));
+    let firewall_tokens =
+        dedup_preserve(parse_list_env(read_secret_env_or_file("MCP_FIREWALL_TOKENS")?.as_deref()));
+    let vpn_tokens =
+        dedup_preserve(parse_list_env(read_secret_env_or_file("MCP_VPN_TOKENS")?.as_deref()));
+
     let read_only_tokens =
         dedup_preserve(parse_list_env(read_secret_env_or_file("MCP_READONLY_TOKENS")?.as_deref()));
 
@@ -684,6 +707,24 @@ pub fn load_gateway_runtime_config(argv: &[String]) -> AppResult<GatewayRuntimeC
     let ids_auto_ban_min_severity = env_nonempty("MCP_IDS_AUTO_BAN_MIN_SEVERITY")
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| s == "critical" || s == "warning");
+    let elicitation_enabled =
+        env_nonempty("MCP_ELICITATION_ENABLED").map(|s| parse_boolean_env(Some(&s), true));
+    let require_elicitation_for_risky =
+        env_nonempty("MCP_REQUIRE_ELICITATION").map(|s| parse_boolean_env(Some(&s), false));
+    let otlp_endpoint = env_nonempty("MCP_OTLP_ENDPOINT")
+        .or_else(|| env_nonempty("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"))
+        .or_else(|| env_nonempty("OTEL_EXPORTER_OTLP_ENDPOINT"))
+        .map(|ep| crate::net_safety::normalize_otlp_traces_endpoint(&ep))
+        .transpose()?;
+    let otlp_service_name =
+        env_nonempty("MCP_OTLP_SERVICE_NAME").or_else(|| env_nonempty("OTEL_SERVICE_NAME"));
+    let otlp_headers = read_secret_env_or_file("MCP_OTLP_HEADERS")?
+        .or(read_secret_env_or_file("OTEL_EXPORTER_OTLP_HEADERS")?)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref hdrs) = otlp_headers {
+        let _ = crate::net_safety::parse_otlp_headers(hdrs)?;
+    }
 
     Ok(GatewayRuntimeConfig {
         transport,
@@ -691,6 +732,9 @@ pub fn load_gateway_runtime_config(argv: &[String]) -> AppResult<GatewayRuntimeC
         http_port,
         http_path,
         bearer_tokens,
+        operator_tokens,
+        firewall_tokens,
+        vpn_tokens,
         read_only_tokens,
         ingest_tokens,
         read_only_mode,
@@ -728,6 +772,11 @@ pub fn load_gateway_runtime_config(argv: &[String]) -> AppResult<GatewayRuntimeC
         ids_auto_ban_timeout,
         ids_auto_ban_crowdsec_only,
         ids_auto_ban_min_severity,
+        elicitation_enabled,
+        require_elicitation_for_risky,
+        otlp_endpoint,
+        otlp_service_name,
+        otlp_headers,
     })
 }
 

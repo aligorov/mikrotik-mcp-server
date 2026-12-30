@@ -14,8 +14,10 @@ use crate::monitoring::{
 use crate::ros_val::{sort_items_by_order_by, val_to_str, RosMap};
 use crate::snapshots::ConfigSnapshotStore;
 use crate::storage::{
-    resolve_incidents_db_path, GatewayDatabase, IncidentsDatabase, PersistedGatewaySettings,
+    resolve_incidents_db_path, AccessPolicySummary, GatewayDatabase, IncidentsDatabase,
+    PersistedGatewaySettings,
 };
+use crate::telemetry::{CompletedSpan, OtlpExporterConfig, OtlpTracer, OtlpTracerStatus};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -129,6 +131,7 @@ pub struct RouterManagerOptions {
     pub incidents_db: Option<Arc<IncidentsDatabase>>,
     pub ingest: AlertIngestorOptions,
     pub auto_ban: IdsAutoBanDefaults,
+    pub otlp: OtlpExporterConfig,
 }
 
 /// Process-level restrictions survive live policy reloads and also apply to background work.
@@ -167,6 +170,7 @@ pub struct RouterManager {
     pub alert_ingestor: Arc<AlertIngestor>,
     pub db: Option<Arc<GatewayDatabase>>,
     pub incidents_db: Option<Arc<IncidentsDatabase>>,
+    tracer: Arc<OtlpTracer>,
     rest_clients: Mutex<HashMap<String, Arc<RouterOsRestClient>>>,
     binary_clients: Mutex<HashMap<String, Arc<RouterOsBinaryClient>>>,
     mutation_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -209,6 +213,19 @@ impl RouterManager {
             opts.ingest,
             Some(Arc::clone(&ids_auto_remediator)),
         );
+        let initial_otlp = if opts.otlp.endpoint.is_some() {
+            opts.otlp
+        } else if let Some(s) = opts.db.as_ref().and_then(|d| d.get_persisted_settings()) {
+            OtlpExporterConfig::normalized(
+                s.otlp_endpoint.as_deref(),
+                s.otlp_service_name.as_deref(),
+                s.otlp_headers.as_deref(),
+            )
+            .unwrap_or_default()
+        } else {
+            opts.otlp
+        };
+        let tracer = OtlpTracer::new(initial_otlp, crate::server_version());
 
         let mgr = Arc::new(Self {
             startup_guards: opts.startup_guards,
@@ -220,6 +237,7 @@ impl RouterManager {
             alert_ingestor: Arc::clone(&alert_ingestor),
             db: opts.db,
             incidents_db,
+            tracer,
             rest_clients: Mutex::new(HashMap::new()),
             binary_clients: Mutex::new(HashMap::new()),
             mutation_locks: Mutex::new(HashMap::new()),
@@ -307,8 +325,89 @@ impl RouterManager {
             None,
             None,
         );
+        if let Ok(otlp_cfg) = OtlpExporterConfig::normalized(
+            updated.otlp_endpoint.as_deref(),
+            updated.otlp_service_name.as_deref(),
+            updated.otlp_headers.as_deref(),
+        ) {
+            self.tracer.reconfigure(otlp_cfg);
+        }
         self.reload_http_security()?;
         Ok(updated)
+    }
+
+    /// Single owning mutation path for Bearer access policies (validation -> DB commit -> runtime security reload).
+    pub fn upsert_token_policy(
+        &self,
+        id: &str,
+        label: Option<&str>,
+        role: &str,
+        token: Option<&str>,
+        deny_power_actions: bool,
+        enabled: Option<bool>,
+    ) -> AppResult<(AccessPolicySummary, Option<String>)> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| AppError::msg("Gateway SQLite DB is not available."))?;
+        let res =
+            db.upsert_access_policy_checked(id, label, role, token, deny_power_actions, enabled)?;
+        let _ = db.set_setup_completed();
+        self.reload_http_security()?;
+        Ok(res)
+    }
+
+    pub fn set_token_policy_enabled(&self, id: &str, enabled: bool) -> AppResult<bool> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| AppError::msg("Gateway SQLite DB is not available."))?;
+        let updated = db.set_access_policy_enabled(id, enabled)?;
+        if updated {
+            self.reload_http_security()?;
+        }
+        Ok(updated)
+    }
+
+    pub fn revoke_token_policy(&self, id: &str) -> AppResult<bool> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| AppError::msg("Gateway SQLite DB is not available."))?;
+        let removed = db.delete_access_policy(id)?;
+        if removed {
+            self.reload_http_security()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn is_otlp_enabled(&self) -> bool {
+        self.tracer.is_enabled()
+    }
+
+    pub fn record_trace_span(&self, span: CompletedSpan) {
+        self.tracer.record_span(span);
+    }
+
+    pub async fn flush_traces(&self) {
+        self.tracer.flush().await;
+    }
+
+    pub fn otlp_status(&self) -> OtlpTracerStatus {
+        self.tracer.status()
+    }
+
+    /// Returns `(elicitation_enabled, require_elicitation_for_risky)`.
+    pub fn elicitation_policy(&self) -> (bool, bool) {
+        if let Some(db) = &self.db {
+            if let Ok(Some(s)) = db.get_persisted_settings_checked() {
+                return (
+                    s.elicitation_enabled.unwrap_or(true),
+                    s.require_elicitation_for_risky.unwrap_or(false),
+                );
+            }
+        }
+        (true, false)
     }
 
     /// Serialize mutating operations targeting the same router (FIFO via Tokio's fair Mutex)
@@ -711,7 +810,14 @@ impl RouterManager {
                 Err(_) => return "readonly",
             }
         }
-        "admin"
+        match session_mode {
+            "admin" => "admin",
+            "operator" => "operator",
+            "firewall-admin" => "firewall-admin",
+            "vpn-operator" => "vpn-operator",
+            "ingest" => "ingest",
+            _ => "readonly",
+        }
     }
 
     pub fn get_effective_deny_power_actions(&self, default_deny: bool) -> bool {
@@ -765,6 +871,7 @@ impl RouterManager {
             eprintln!("[mikrotik-mcp-gateway] SQLite shutdown failed: {err}");
         }
         self.audit_logger.flush().await;
+        self.tracer.flush().await;
     }
 }
 

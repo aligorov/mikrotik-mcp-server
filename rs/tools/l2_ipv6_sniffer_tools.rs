@@ -822,7 +822,18 @@ async fn handle_packet_capture(args: &RosMap, ctx: &ToolExecContext) -> AppResul
             })
             .await?;
 
-        tokio::time::sleep(Duration::from_secs(duration_sec)).await;
+        for elapsed in 1..=duration_sec {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if elapsed < duration_sec {
+                ctx.progress
+                    .report(
+                        elapsed as f64,
+                        Some(duration_sec as f64),
+                        Some(&format!("Capturing packets ({elapsed}/{duration_sec}s)...")),
+                    )
+                    .await;
+            }
+        }
         Ok(())
     }
     .await;
@@ -902,6 +913,16 @@ async fn handle_packet_capture(args: &RosMap, ctx: &ToolExecContext) -> AppResul
     let packets: Vec<RosMap> = packets_items.into_iter().take(max_packets).collect();
     let protocols_slice: Vec<RosMap> = protocol_items.into_iter().take(20).collect();
     let hosts_slice: Vec<RosMap> = host_items.into_iter().take(20).collect();
+
+    ctx.progress
+        .report(
+            duration_sec as f64,
+            Some(duration_sec as f64),
+            Some(&format!(
+                "Packet capture complete ({total_captured} packet(s) captured)"
+            )),
+        )
+        .await;
 
     Ok(build_single_result(
         &format!("Packet Sniffer Capture ({total_captured} packet(s) in {duration_sec}s)"),

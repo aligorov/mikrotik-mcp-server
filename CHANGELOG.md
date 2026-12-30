@@ -2,7 +2,14 @@
 
 All notable changes to `mikrotik-mcp-gateway` (formerly `mikrotik-mcp-server`) are documented in this file.
 
-## [3.0.5] - Unreleased
+## [3.0.5] - 2026-12-30
+
+### Added
+- **Streaming Progress (`notifications/progress`) & `GET /mcp` SSE Fan-Out**: Added staged `notifications/progress` notifications in `mikrotik_export_config`, per-second ticks in `mikrotik_packet_capture`, start/complete notifications in `mikrotik_torch`, `mikrotik_monitor_traffic`, and `mikrotik_watch_logs`, and automatic `GET /mcp` SSE stream fan-out when `POST /mcp` uses `application/json` (`rs/server/http_gateway.rs`).
+- **Interactive MCP Elicitation (`elicitation/create`)**: Added `ElicitationBroker` (`rs/server/elicitation.rs`) tracking `capabilities.elicitation` during `initialize` and requesting operator confirmation before high-risk mutations (`mikrotik_fleet_execute`, `mikrotik_execute_script`, power actions, firewall/interface/IP/routing removals, IDS quarantine, user/service edits, router profile removal, and token revocation) over both `stdio` and Streamable HTTP (`202 Accepted` on client reply), controlled via `elicitationEnabled` (`MCP_ELICITATION_ENABLED`) and `requireElicitationForRisky` (`MCP_REQUIRE_ELICITATION`).
+- **Granular RBAC (`rs/rbac.rs`)**: Expanded Bearer roles beyond `admin`/`readonly`/`ingest` to include `operator`, `firewall-admin`, and `vpn-operator` (`MCP_OPERATOR_TOKENS`, `MCP_FIREWALL_TOKENS`, `MCP_VPN_TOKENS`), with automatic SQLite `access_policies` table migration (`rs/storage.rs`), raw REST/API escape-hatch guards, secret redaction for all non-`admin` roles, centralized `RouterManager` policy mutations (`rs/clients/mod.rs`), and updated `/dashboard` role controls.
+- **Zero-Dependency OpenTelemetry OTLP/HTTP Tracing (`rs/telemetry.rs`)**: Added optional async batch span export (`POST .../v1/traces`) with W3C `traceparent` propagation (`traceparent` HTTP header & `_meta.traceparent`), SSRF/metadata protections (`rs/net_safety.rs`), and live reconfiguration via `OTEL_EXPORTER_OTLP_*` / `MCP_OTLP_*`, `mikrotik_manage_gateway_policy`, and `/dashboard`.
+- **One-Command Multi-Client Plugin Packaging (`plugins/mikrotik-mcp/`)**: Packaged a unified plugin bundle and marketplace manifests for Claude Code (`.claude-plugin/`), Codex (`.agents/plugins/`, `.codex-plugin/`), Google Antigravity (`plugin.json`, `mcp_config.json`), Cursor (`.cursor-plugin/`), and Gemini CLI (`gemini-extension.json`).
 
 ### Security
 - Updated `serde_json` to 1.0.157 and authorized protected requests before JSON extraction. Replaced `chrono` with `jiff`, preserving UTC millisecond timestamps and RouterOS certificate date parsing. Updated legacy Node dependencies `axios` and `hono`.

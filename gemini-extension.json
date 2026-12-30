@@ -1,0 +1,17 @@
+{
+  "name": "mikrotik-mcp-gateway",
+  "version": "3.0.5",
+  "description": "Multi-router MikroTik RouterOS 7.24+ MCP gateway (56 tools) with Safe Mode rollouts, security audits, IDS remediation, granular RBAC, MCP Elicitation, and OTLP tracing.",
+  "contextFileName": "plugins/mikrotik-mcp/rules/AGENTS.md",
+  "mcpServers": {
+    "mikrotik-mcp-gateway": {
+      "command": "npx",
+      "args": ["-y", "mikrotik-mcp-gateway"],
+      "env": {
+        "MIKROTIK_HOST": "${MIKROTIK_HOST}",
+        "MIKROTIK_USERNAME": "${MIKROTIK_USERNAME}",
+        "MIKROTIK_PASSWORD": "${MIKROTIK_PASSWORD}"
+      }
+    }
+  }
+}

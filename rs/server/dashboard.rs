@@ -8,6 +8,7 @@ use crate::config::{
 use crate::errors::{AppError, AppResult};
 use crate::logging::{McpAuditEntry, RouterLogMarker};
 use crate::net_safety::{parse_string_list_val, validate_cidr_rules};
+use crate::rbac::{is_valid_policy_role, scopes_to_access_role, MCP_ENDPOINT_SCOPES};
 use crate::ros_val::{now_iso, RosMapExt};
 use crate::server::http_gateway::{
     build_host_validation_policy, check_bearer_auth, check_ip_whitelist, GatewayHttpState,
@@ -100,17 +101,11 @@ fn guard_dashboard(
         return Ok(sec.global_read_only);
     }
 
-    let auth = check_bearer_auth(
-        state,
-        headers,
-        &["mikrotik:admin", "mikrotik:read"],
-        false,
-    )?;
+    let auth = check_bearer_auth(state, headers, MCP_ENDPOINT_SCOPES, false)?;
 
     let is_ro = sec.global_read_only
         || state.manager.get_effective_access_mode("admin") == "readonly"
-        || (!auth.scopes.iter().any(|s| s == "mikrotik:admin")
-            && auth.scopes.iter().any(|s| s == "mikrotik:read"));
+        || !auth.scopes.iter().any(|s| s == "mikrotik:admin");
     Ok(is_ro)
 }
 
@@ -134,12 +129,7 @@ fn guard_dashboard_auth(
     }) {
         return Err(resp);
     }
-    check_bearer_auth(
-        state,
-        headers,
-        &["mikrotik:admin", "mikrotik:read"],
-        false,
-    )
+    check_bearer_auth(state, headers, MCP_ENDPOINT_SCOPES, false)
 }
 
 fn guard_dashboard_admin(
@@ -283,17 +273,29 @@ async fn get_overview(
     .await
     .unwrap_or(0);
 
+    let can_manage = check_bearer_auth(&state, &headers, &["mikrotik:admin"], false).is_ok();
+    let display_mode = if is_ro && !can_manage {
+        check_bearer_auth(&state, &headers, MCP_ENDPOINT_SCOPES, false)
+            .map(|a| scopes_to_access_role(&a.scopes))
+            .unwrap_or("readonly")
+    } else if is_ro {
+        "readonly"
+    } else {
+        "admin"
+    };
+
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "service": SERVER_NAME,
             "version": server_version(),
-            "accessMode": if is_ro { "readonly" } else { "admin" },
-            "canManageSettings": check_bearer_auth(&state, &headers, &["mikrotik:admin"], false).is_ok(),
+            "accessMode": display_mode,
+            "canManageSettings": can_manage,
             "defaultRouter": default_id,
             "routers": routers,
             "watcher": state.manager.fleet_watcher.get_status(),
             "auditWriter": state.manager.audit_logger.writer_status(),
+            "otlpTracer": state.manager.otlp_status(),
             "snapshotsCount": snap_count,
         })),
     )
@@ -2250,13 +2252,13 @@ async fn post_policy_upsert(
     ) {
         return resp;
     }
-    let Some(db) = &state.manager.db else {
+    if state.manager.db.is_none() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "Gateway SQLite DB is not available." })),
         )
             .into_response();
-    };
+    }
     let Some(obj) = body.as_object() else {
         return (
             StatusCode::BAD_REQUEST,
@@ -2270,10 +2272,12 @@ async fn post_policy_upsert(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("readonly");
-    if !matches!(role, "admin" | "readonly" | "ingest") {
+    if !is_valid_policy_role(role) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "role must be 'admin', 'readonly', or 'ingest'." })),
+            Json(serde_json::json!({
+                "error": "role must be 'admin', 'operator', 'firewall-admin', 'vpn-operator', 'readonly', or 'ingest'."
+            })),
         )
             .into_response();
     }
@@ -2297,30 +2301,15 @@ async fn post_policy_upsert(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let existing = db
-        .list_access_policies()
-        .ok()
-        .and_then(|list| list.into_iter().find(|p| p.id == id));
-
-    let mut generated_to_return: Option<String> = None;
-    let effective_tok: Option<String> = match raw_tok {
-        Some(t) if (12..=256).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_graphic()) => {
-            Some(t.to_string())
-        }
-        Some(_) => {
+    if let Some(t) = raw_tok {
+        if !(12..=256).contains(&t.len()) || !t.bytes().all(|b| b.is_ascii_graphic()) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": "Token must be 12..=256 printable ASCII characters without spaces." })),
             )
-                .into_response()
+                .into_response();
         }
-        None if existing.is_none() => {
-            let g = random_hex_token(24);
-            generated_to_return = Some(g.clone());
-            Some(g)
-        }
-        None => None,
-    };
+    }
 
     let deny_power = obj
         .get("denyPowerActions")
@@ -2328,19 +2317,15 @@ async fn post_policy_upsert(
         .unwrap_or(role != "admin");
     let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
 
-    match db.upsert_access_policy_checked(
+    match state.manager.upsert_token_policy(
         &id,
         label,
         role,
-        effective_tok.as_deref(),
+        raw_tok,
         deny_power,
         Some(enabled),
     ) {
-        Ok((summary, _)) => {
-            let _ = db.set_setup_completed();
-            if let Err(e) = state.reload_security_from_db() {
-                return err_response(e);
-            }
+        Ok((summary, generated_to_return)) => {
             state.manager.audit_logger.record(McpAuditEntry {
                 ts: now_iso(),
                 router: None,
@@ -2385,13 +2370,13 @@ async fn post_policy_toggle(
     ) {
         return resp;
     }
-    let Some(db) = &state.manager.db else {
+    if state.manager.db.is_none() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "Gateway SQLite DB is not available." })),
         )
             .into_response();
-    };
+    }
     let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -2399,11 +2384,8 @@ async fn post_policy_toggle(
         )
             .into_response();
     };
-    match db.set_access_policy_enabled(&id, enabled) {
+    match state.manager.set_token_policy_enabled(&id, enabled) {
         Ok(true) => {
-            if let Err(e) = state.reload_security_from_db() {
-                return err_response(e);
-            }
             state.manager.audit_logger.record(McpAuditEntry {
                 ts: now_iso(),
                 router: None,
@@ -2448,18 +2430,15 @@ async fn delete_policy(
     ) {
         return resp;
     }
-    let Some(db) = &state.manager.db else {
+    if state.manager.db.is_none() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "Gateway SQLite DB is not available." })),
         )
             .into_response();
-    };
-    match db.delete_access_policy(&id) {
+    }
+    match state.manager.revoke_token_policy(&id) {
         Ok(true) => {
-            if let Err(e) = state.reload_security_from_db() {
-                return err_response(e);
-            }
             state.manager.audit_logger.record(McpAuditEntry {
                 ts: now_iso(),
                 router: None,
@@ -2536,7 +2515,16 @@ async fn get_settings(
                     .as_deref()
                     .map(crate::monitoring::normalize_ids_auto_ban_min_severity)
                     .unwrap_or("critical"),
+                "elicitationEnabled": settings.elicitation_enabled.unwrap_or(true),
+                "requireElicitationForRisky": settings.require_elicitation_for_risky.unwrap_or(false),
+                "otlpEndpoint": settings.otlp_endpoint,
+                "otlpServiceName": settings.otlp_service_name,
+                "otlpHeadersConfigured": settings
+                    .otlp_headers
+                    .as_deref()
+                    .is_some_and(|h| !h.trim().is_empty()),
             },
+            "otlpTracer": state.manager.otlp_status(),
             "detectedGatewayIp": detected_gw,
             "caFilePresent": ca_present,
         })),

@@ -12,6 +12,12 @@ dist
 tests
 scripts
 agensi-package
+plugins
+.claude-plugin
+.cursor-plugin
+.agents
+gemini-extension.json
+openspec
 data
 config
 routers.yaml

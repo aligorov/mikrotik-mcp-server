@@ -1111,6 +1111,14 @@ async fn handle_export_config(args: &RosMap, ctx: &ToolExecContext) -> AppResult
     let target_router = resolve_router_param(args);
 
     if offset_bytes == 0 || keep_file.is_none() {
+        ctx.progress
+            .report(
+                0.0,
+                Some(3.0),
+                Some(&format!("Running /{export_cmd} on router...")),
+            )
+            .await;
+
         let mut export_params = Map::new();
         export_params.insert("file".to_string(), Value::String(temp_name.clone()));
         if compact {
@@ -1133,7 +1141,25 @@ async fn handle_export_config(args: &RosMap, ctx: &ToolExecContext) -> AppResult
                 ..Default::default()
             })
             .await?;
+    } else {
+        ctx.progress
+            .report(
+                0.0,
+                Some(3.0),
+                Some(&format!("Preparing export page read from '{temp_name}'...")),
+            )
+            .await;
     }
+
+    ctx.progress
+        .report(
+            1.0,
+            Some(3.0),
+            Some(&format!(
+                "Reading exported .rsc chunk (offset={offset_bytes}, max_bytes={max_bytes})..."
+            )),
+        )
+        .await;
 
     let chunk = read_router_file_chunk(
         &ctx.manager,
@@ -1146,6 +1172,9 @@ async fn handle_export_config(args: &RosMap, ctx: &ToolExecContext) -> AppResult
     .await?;
 
     if keep_file.is_none() {
+        ctx.progress
+            .report(2.0, Some(3.0), Some("Cleaning up temporary .rsc export file..."))
+            .await;
         if let Ok(found) =
             find_router_file_meta(&ctx.manager, Some(&chunk.router_id), &temp_name, req_proto).await
         {
@@ -1165,6 +1194,14 @@ async fn handle_export_config(args: &RosMap, ctx: &ToolExecContext) -> AppResult
             }
         }
     }
+
+    ctx.progress
+        .report(
+            3.0,
+            Some(3.0),
+            Some(&format!("Export complete ({} bytes read)", chunk.bytes_read)),
+        )
+        .await;
 
     let menu_errors = extract_export_menu_errors(&chunk.data);
     let partial_warning = (!menu_errors.is_empty()).then(|| {

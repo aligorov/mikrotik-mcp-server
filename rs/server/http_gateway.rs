@@ -2,13 +2,16 @@ use crate::clients::RouterManager;
 use crate::config::GatewayRuntimeConfig;
 use crate::errors::{AppError, AppResult};
 use crate::net_safety;
+use crate::rbac::{role_to_scope, scopes_to_access_role, MCP_ENDPOINT_SCOPES};
 use crate::server::dashboard::dashboard_router;
+use crate::server::elicitation::ElicitationBroker;
 use crate::server::ip_filter::{
     extract_client_ip_details, is_ip_allowed, render_forbidden_ip_html,
 };
 use crate::server::mcp_handler::{
     handle_jsonrpc_payload, is_initialize_request_payload, McpSessionContext,
 };
+use crate::telemetry::TraceContext;
 use crate::{server_version, SERVER_NAME};
 use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, MatchedPath, Query, Request, State};
@@ -276,7 +279,11 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Time
 }
 
 pub fn build_host_validation_policy(runtime: &GatewayRuntimeConfig) -> AppResult<HostValidationPolicy> {
-    let has_tokens = !runtime.bearer_tokens.is_empty() || !runtime.read_only_tokens.is_empty();
+    let has_tokens = !runtime.bearer_tokens.is_empty()
+        || !runtime.operator_tokens.is_empty()
+        || !runtime.firewall_tokens.is_empty()
+        || !runtime.vpn_tokens.is_empty()
+        || !runtime.read_only_tokens.is_empty();
     net_safety::build_host_validation_policy(
         &runtime.http_host,
         runtime.allow_insecure_no_auth,
@@ -313,6 +320,7 @@ struct ActiveSession {
     client_id: String,
     access_mode: String,
     deny_power_actions: bool,
+    elicitation: Arc<ElicitationBroker>,
     created_at: Instant,
     last_active: Instant,
     open_streams: usize,
@@ -349,6 +357,9 @@ pub struct GatewayHttpState {
     pub security: RwLock<RuntimeHttpSecurity>,
     pub setup_lock: tokio::sync::Mutex<()>,
     pub admin_digests: Vec<[u8; 32]>,
+    pub operator_digests: Vec<[u8; 32]>,
+    pub firewall_digests: Vec<[u8; 32]>,
+    pub vpn_digests: Vec<[u8; 32]>,
     pub readonly_digests: Vec<[u8; 32]>,
     pub ingest_digests: Vec<[u8; 32]>,
     pub stateless_mode: bool,
@@ -374,7 +385,12 @@ impl GatewayHttpState {
             allowed_hosts: s.allowed_hosts.clone(),
             ..Default::default()
         };
-        if !self.admin_digests.is_empty() {
+        if !self.admin_digests.is_empty()
+            || !self.operator_digests.is_empty()
+            || !self.firewall_digests.is_empty()
+            || !self.vpn_digests.is_empty()
+            || !self.readonly_digests.is_empty()
+        {
             rt.bearer_tokens.push("__configured__".to_string());
         }
         let host_policy = build_host_validation_policy(&rt)?;
@@ -585,11 +601,7 @@ pub fn check_bearer_auth(
         let Some(policy) = matched else {
             return Err(unauthorized_response("Invalid bearer token"));
         };
-        let scope = match policy.role.as_str() {
-            "admin" => "mikrotik:admin",
-            "ingest" => "mikrotik:ingest",
-            _ => "mikrotik:read",
-        };
+        let scope = role_to_scope(&policy.role);
         AuthContext {
             client_id: format!("gateway-{}-{}", policy.role, policy.id),
             scopes: vec![scope.to_string()],
@@ -600,6 +612,24 @@ pub fn check_bearer_auth(
             client_id: format!("gateway-admin-{}", idx + 1),
             scopes: vec!["mikrotik:admin".to_string()],
             deny_power_actions: false,
+        }
+    } else if let Some(idx) = constant_time_token_match(token, &state.operator_digests) {
+        AuthContext {
+            client_id: format!("gateway-operator-{}", idx + 1),
+            scopes: vec!["mikrotik:operator".to_string()],
+            deny_power_actions: true,
+        }
+    } else if let Some(idx) = constant_time_token_match(token, &state.firewall_digests) {
+        AuthContext {
+            client_id: format!("gateway-firewall-{}", idx + 1),
+            scopes: vec!["mikrotik:firewall".to_string()],
+            deny_power_actions: true,
+        }
+    } else if let Some(idx) = constant_time_token_match(token, &state.vpn_digests) {
+        AuthContext {
+            client_id: format!("gateway-vpn-{}", idx + 1),
+            scopes: vec!["mikrotik:vpn".to_string()],
+            deny_power_actions: true,
         }
     } else if let Some(idx) = constant_time_token_match(token, &state.readonly_digests) {
         AuthContext {
@@ -915,7 +945,7 @@ async fn run_http_operation(
         } else if ingest {
             &["mikrotik:ingest", "mikrotik:admin"]
         } else {
-            &["mikrotik:admin", "mikrotik:read"]
+            MCP_ENDPOINT_SCOPES
         };
         if let Err(resp) = check_bearer_auth(state, req.headers(), scopes, !dashboard && !ingest) {
             return resp;
@@ -1069,13 +1099,7 @@ fn resolve_access_mode(state: &GatewayHttpState, auth: &AuthContext) -> String {
     if global_ro || state.manager.get_effective_access_mode("admin") == "readonly" {
         return "readonly".to_string();
     }
-    if auth.scopes.iter().any(|s| s == "mikrotik:admin") {
-        return "admin".to_string();
-    }
-    if auth.scopes.iter().any(|s| s == "mikrotik:read") {
-        return "readonly".to_string();
-    }
-    "readonly".to_string()
+    scopes_to_access_role(&auth.scopes).to_string()
 }
 
 fn has_json_content_type(headers: &HeaderMap) -> bool {
@@ -1095,12 +1119,7 @@ async fn post_mcp(
     headers: HeaderMap,
     body_bytes: Bytes,
 ) -> Response {
-    let auth = match check_bearer_auth(
-        &state,
-        &headers,
-        &["mikrotik:admin", "mikrotik:read"],
-        true,
-    ) {
+    let auth = match check_bearer_auth(&state, &headers, MCP_ENDPOINT_SCOPES, true) {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1151,6 +1170,10 @@ async fn post_mcp(
     };
 
     let access_mode = resolve_access_mode(&state, &auth);
+    let trace_parent = headers
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .and_then(TraceContext::parse_traceparent);
     let (global_ro, global_dp) = {
         let sec = state.security.read().unwrap();
         (sec.global_read_only, sec.global_deny_power)
@@ -1161,15 +1184,18 @@ async fn post_mcp(
     let use_sse_reply = !state.enable_json_response && accepts_sse;
 
     if state.stateless_mode {
-        return dispatch_mcp_response(
-            Arc::clone(&state.manager),
+        return dispatch_mcp_response(McpHttpDispatch {
+            manager: Arc::clone(&state.manager),
             access_mode,
-            deny_power,
+            deny_power_actions: deny_power,
             payload,
-            None,
+            session_id: None,
             use_sse_reply,
+            elicitation: None,
+            fallback_notify_tx: None,
+            trace_parent,
             permit,
-        )
+        })
         .await;
     }
 
@@ -1186,12 +1212,18 @@ async fn post_mcp(
             match guard.get_mut(&sid) {
                 Some(s) if s.client_id == auth.client_id => {
                     s.last_active = Instant::now();
-                    Some((s.access_mode.clone(), s.deny_power_actions))
+                    s.sse_senders.retain(|tx| !tx.is_closed());
+                    Some((
+                        s.access_mode.clone(),
+                        s.deny_power_actions,
+                        Arc::clone(&s.elicitation),
+                        s.sse_senders.clone(),
+                    ))
                 }
                 _ => None,
             }
         };
-        let Some((sess_mode, sess_deny_power)) = session_meta else {
+        let Some((sess_mode, sess_deny_power, elicitation, live_sse_senders)) = session_meta else {
             return (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({
@@ -1202,10 +1234,16 @@ async fn post_mcp(
             )
                 .into_response();
         };
-        let eff_mode = if global_ro
-            || (!auth.scopes.iter().any(|s| s == "mikrotik:admin")
-                && auth.scopes.iter().any(|s| s == "mikrotik:read"))
-        {
+        let Some(payload) = elicitation.intercept_incoming_responses(payload) else {
+            let mut resp = StatusCode::ACCEPTED.into_response();
+            if let Ok(hv) = HeaderValue::from_str(&sid) {
+                resp.headers_mut()
+                    .insert(header::HeaderName::from_static("mcp-session-id"), hv);
+            }
+            return resp;
+        };
+
+        let eff_mode = if global_ro || access_mode == "readonly" {
             "readonly".to_string()
         } else {
             sess_mode
@@ -1213,21 +1251,36 @@ async fn post_mcp(
         let eff_deny = state.manager.get_effective_deny_power_actions(
             global_dp || sess_deny_power || auth.deny_power_actions,
         );
+        let fallback_notify_tx = (!use_sse_reply && !live_sse_senders.is_empty()).then(|| {
+            let (ftx, mut frx) = mpsc::unbounded_channel::<Value>();
+            tokio::spawn(async move {
+                while let Some(msg) = frx.recv().await {
+                    for s in &live_sse_senders {
+                        let _ = s.send(msg.clone());
+                    }
+                }
+            });
+            ftx
+        });
 
-        return dispatch_mcp_response(
-            Arc::clone(&state.manager),
-            eff_mode,
-            eff_deny,
+        return dispatch_mcp_response(McpHttpDispatch {
+            manager: Arc::clone(&state.manager),
+            access_mode: eff_mode,
+            deny_power_actions: eff_deny,
             payload,
-            Some(sid),
+            session_id: Some(sid),
             use_sse_reply,
+            elicitation: Some(elicitation),
+            fallback_notify_tx,
+            trace_parent,
             permit,
-        )
+        })
         .await;
     }
 
     if is_initialize_request_payload(&payload) {
         const MAX_SESSIONS_PER_CLIENT: usize = 32;
+        let elicitation = Arc::new(ElicitationBroker::new());
         let new_sid = {
             let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let client_sessions = guard
@@ -1282,6 +1335,7 @@ async fn post_mcp(
                     client_id: auth.client_id,
                     access_mode: access_mode.clone(),
                     deny_power_actions: deny_power,
+                    elicitation: Arc::clone(&elicitation),
                     created_at: now,
                     last_active: now,
                     open_streams: 0,
@@ -1291,15 +1345,18 @@ async fn post_mcp(
             sid
         };
 
-        return dispatch_mcp_response(
-            Arc::clone(&state.manager),
+        return dispatch_mcp_response(McpHttpDispatch {
+            manager: Arc::clone(&state.manager),
             access_mode,
-            deny_power,
+            deny_power_actions: deny_power,
             payload,
-            Some(new_sid),
+            session_id: Some(new_sid),
             use_sse_reply,
+            elicitation: Some(elicitation),
+            fallback_notify_tx: None,
+            trace_parent,
             permit,
-        )
+        })
         .await;
     }
 
@@ -1314,20 +1371,40 @@ async fn post_mcp(
         .into_response()
 }
 
-async fn dispatch_mcp_response(
+struct McpHttpDispatch {
     manager: Arc<RouterManager>,
     access_mode: String,
     deny_power_actions: bool,
     payload: Value,
     session_id: Option<String>,
     use_sse_reply: bool,
+    elicitation: Option<Arc<ElicitationBroker>>,
+    fallback_notify_tx: Option<mpsc::UnboundedSender<Value>>,
+    trace_parent: Option<TraceContext>,
     permit: Arc<OwnedSemaphorePermit>,
-) -> Response {
+}
+
+async fn dispatch_mcp_response(d: McpHttpDispatch) -> Response {
+    let McpHttpDispatch {
+        manager,
+        access_mode,
+        deny_power_actions,
+        payload,
+        session_id,
+        use_sse_reply,
+        elicitation,
+        fallback_notify_tx,
+        trace_parent,
+        permit,
+    } = d;
+
     if !use_sse_reply {
         let session = McpSessionContext {
             access_mode,
             deny_power_actions,
-            notify_tx: None,
+            notify_tx: fallback_notify_tx,
+            elicitation,
+            trace_parent,
         };
         let maybe_reply = handle_jsonrpc_payload(&manager, &session, payload).await;
         let mut resp = match maybe_reply {
@@ -1353,7 +1430,9 @@ async fn dispatch_mcp_response(
         let session = McpSessionContext {
             access_mode,
             deny_power_actions,
-            notify_tx: None,
+            notify_tx: fallback_notify_tx,
+            elicitation,
+            trace_parent,
         };
         let _ = handle_jsonrpc_payload(&manager, &session, payload).await;
         let mut resp = StatusCode::ACCEPTED.into_response();
@@ -1374,6 +1453,8 @@ async fn dispatch_mcp_response(
             access_mode,
             deny_power_actions,
             notify_tx: Some(tx),
+            elicitation,
+            trace_parent,
         };
         if let Some(reply) = handle_jsonrpc_payload(&manager, &session, payload).await {
             let _ = tx_final.send(reply);
@@ -1413,12 +1494,7 @@ impl Drop for OpenStreamTracker {
 }
 
 async fn get_mcp(State(state): State<Arc<GatewayHttpState>>, headers: HeaderMap) -> Response {
-    let auth = match check_bearer_auth(
-        &state,
-        &headers,
-        &["mikrotik:admin", "mikrotik:read"],
-        true,
-    ) {
+    let auth = match check_bearer_auth(&state, &headers, MCP_ENDPOINT_SCOPES, true) {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1522,12 +1598,7 @@ async fn get_mcp(State(state): State<Arc<GatewayHttpState>>, headers: HeaderMap)
 }
 
 async fn delete_mcp(State(state): State<Arc<GatewayHttpState>>, headers: HeaderMap) -> Response {
-    let auth = match check_bearer_auth(
-        &state,
-        &headers,
-        &["mikrotik:admin", "mikrotik:read"],
-        true,
-    ) {
+    let auth = match check_bearer_auth(&state, &headers, MCP_ENDPOINT_SCOPES, true) {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1597,11 +1668,14 @@ pub async fn start_http_gateway_with_timeouts(
         && !db_setup_required
         && !db_has_policies
         && runtime.bearer_tokens.is_empty()
+        && runtime.operator_tokens.is_empty()
+        && runtime.firewall_tokens.is_empty()
+        && runtime.vpn_tokens.is_empty()
         && runtime.read_only_tokens.is_empty()
         && runtime.ingest_tokens.is_empty()
     {
         return Err(AppError::msg(
-            "Refusing to start HTTP gateway without Bearer auth: set MCP_BEARER_TOKEN (or MCP_BEARER_TOKENS / MCP_READONLY_TOKENS / MCP_INGEST_TOKENS), or explicitly set MCP_ALLOW_INSECURE_NO_AUTH=true for isolated local testing.",
+            "Refusing to start HTTP gateway without Bearer auth: set MCP_BEARER_TOKEN (or MCP_BEARER_TOKENS / MCP_OPERATOR_TOKENS / MCP_FIREWALL_TOKENS / MCP_VPN_TOKENS / MCP_READONLY_TOKENS / MCP_INGEST_TOKENS), or explicitly set MCP_ALLOW_INSECURE_NO_AUTH=true for isolated local testing.",
         ));
     }
 
@@ -1615,6 +1689,21 @@ pub async fn start_http_gateway_with_timeouts(
 
     let admin_digests: Vec<[u8; 32]> = runtime
         .bearer_tokens
+        .iter()
+        .map(|t| sha256_digest(t))
+        .collect();
+    let operator_digests: Vec<[u8; 32]> = runtime
+        .operator_tokens
+        .iter()
+        .map(|t| sha256_digest(t))
+        .collect();
+    let firewall_digests: Vec<[u8; 32]> = runtime
+        .firewall_tokens
+        .iter()
+        .map(|t| sha256_digest(t))
+        .collect();
+    let vpn_digests: Vec<[u8; 32]> = runtime
+        .vpn_tokens
         .iter()
         .map(|t| sha256_digest(t))
         .collect();
@@ -1668,6 +1757,9 @@ pub async fn start_http_gateway_with_timeouts(
         }),
         setup_lock: tokio::sync::Mutex::new(()),
         admin_digests,
+        operator_digests,
+        firewall_digests,
+        vpn_digests,
         readonly_digests,
         ingest_digests,
         stateless_mode,
@@ -1682,7 +1774,11 @@ pub async fn start_http_gateway_with_timeouts(
         state.manager.set_runtime_security_context(
             &state.base_http_host,
             state.allow_insecure_no_auth,
-            !state.admin_digests.is_empty() || !state.readonly_digests.is_empty(),
+            !state.admin_digests.is_empty()
+                || !state.operator_digests.is_empty()
+                || !state.firewall_digests.is_empty()
+                || !state.vpn_digests.is_empty()
+                || !state.readonly_digests.is_empty(),
         );
         let weak_state = Arc::downgrade(&state);
         state.manager.set_security_reload_hook(Arc::new(move || {

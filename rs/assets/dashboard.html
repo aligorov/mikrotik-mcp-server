@@ -428,7 +428,7 @@
       <div class="form-grid">
         <div class="field"><label>Token ID (optional)</label><input id="pId" type="text" placeholder="auto-generated if empty" /></div>
         <div class="field"><label>Label</label><input id="pLabel" type="text" placeholder="Cursor Mac / Suricata Sensor" /></div>
-        <div class="field"><label>Role</label><select id="pRole"><option value="admin">admin (full)</option><option value="readonly">readonly (inspect only)</option><option value="ingest">ingest (/api/ingest/alerts only)</option></select></div>
+        <div class="field"><label>Role</label><select id="pRole"><option value="admin">admin (full)</option><option value="operator">operator (network/VPN/FW, no policy/PKI/AAA)</option><option value="firewall-admin">firewall-admin (firewall, IDS, incidents)</option><option value="vpn-operator">vpn-operator (WireGuard, PPP/IPsec, ZeroTier)</option><option value="readonly">readonly (inspect only)</option><option value="ingest">ingest (/api/ingest/alerts only)</option></select></div>
         <div class="field"><label for="pToken">Custom token (optional)</label><input id="pToken" type="password" minlength="12" placeholder="Generated for a new token if blank" autocomplete="new-password" /></div>
       </div>
       <div class="check-row">
@@ -455,12 +455,17 @@
         <label><input type="checkbox" id="sWatchEnabled" /> Fleet Watcher Enabled</label>
         <label><input type="checkbox" id="sIdsAutoBan" /> IDS Auto-Ban Enabled</label>
         <label><input type="checkbox" id="sIdsAutoBanCrowdsecOnly" /> IDS Auto-Ban CrowdSec Only</label>
+        <label><input type="checkbox" id="sElicitationEnabled" checked /> MCP Elicitation (confirm risky ops)</label>
+        <label><input type="checkbox" id="sRequireElicitation" /> Require Elicitation for risky ops</label>
       </div>
       <div class="form-grid" style="margin-bottom:10px">
         <div class="field"><label>Watch Interval (sec &gt;=15)</label><input id="sWatchInterval" type="text" value="60" /></div>
         <div class="field"><label>IDS Auto-Ban Target Router ID</label><input id="sAutoBanRouter" type="text" placeholder="optional router id" /></div>
         <div class="field"><label>IDS Ban Timeout</label><input id="sAutoBanTimeout" type="text" value="1d" /></div>
         <div class="field"><label>IDS Min Severity</label><select id="sAutoBanSev"><option value="critical">critical</option><option value="warning">warning</option></select></div>
+        <div class="field"><label>OTLP/HTTP Endpoint (optional)</label><input id="sOtlpEndpoint" type="text" placeholder="http://127.0.0.1:4318/v1/traces" /></div>
+        <div class="field"><label>OTLP Service Name</label><input id="sOtlpService" type="text" placeholder="mikrotik-mcp-gateway" /></div>
+        <div class="field" style="grid-column:span 2"><label>OTLP Headers (Key=Value CSV, optional)</label><input id="sOtlpHeaders" type="password" placeholder="Leave blank to keep stored headers" autocomplete="new-password" /></div>
       </div>
       <div style="margin-bottom:14px">
         <button id="saveSettingsBtn" class="ok">Save gateway settings</button>
@@ -945,7 +950,10 @@
     $("scopePill").className = "pill " + (data.accessMode === "readonly" ? "warn" : "ok");
     const canManageSettings = data.canManageSettings ?? (data.accessMode === "admin");
     $("settingsTabBtn").hidden = !canManageSettings;
-    $("overviewMeta").textContent = "Routers: " + data.routers.length + " | Open incidents: " + data.watcher.incidents.open + " | Stored snapshots: " + data.snapshotsCount;
+    const otlpNote = data.otlpTracer && data.otlpTracer.enabled
+      ? " | OTLP: " + data.otlpTracer.exportedSpans + " spans"
+      : "";
+    $("overviewMeta").textContent = "Routers: " + data.routers.length + " | Open incidents: " + data.watcher.incidents.open + " | Stored snapshots: " + data.snapshotsCount + otlpNote;
     $("routerGrid").innerHTML = data.routers.map((r) =>
       '<div class="card"><h3><span>' + esc(r.id) + (r.isDefault ? ' <span class="pill ok">default</span>' : "") + '</span><span class="pill">' + esc(r.transportPreference) + '</span></h3>' +
       '<div class="meta">Host: ' + esc(r.host) + '<br/>REST: ' + (r.rest.enabled ? esc(r.rest.protocol + "://" + r.host + ":" + r.rest.port) : "off") +
@@ -1010,7 +1018,7 @@
     const policies = pData.policies || [];
     $("policyTable").querySelector("tbody").innerHTML = policies.map((p) =>
       '<tr><td class="meta">' + esc(p.id) + '</td><td>' + esc(p.label) + '</td>' +
-      '<td><span class="pill ' + (p.role === "admin" ? "ok" : p.role === "ingest" ? "warn" : "") + '">' + esc(p.role) + '</span></td>' +
+      '<td><span class="pill ' + (p.role === "admin" ? "ok" : (p.role === "readonly" ? "" : "warn")) + '">' + esc(p.role) + '</span></td>' +
       '<td class="meta">' + esc(p.tokenHashPrefix) + '...</td>' +
       '<td><span class="pill ' + (p.enabled ? "ok" : "crit") + '">' + (p.enabled ? "enabled" : "disabled") + '</span></td>' +
       '<td><div style="display:flex;gap:5px">' +
@@ -1033,11 +1041,17 @@
     $("sWatchEnabled").checked = !!st.watchEnabled;
     $("sIdsAutoBan").checked = !!st.idsAutoBanEnabled;
     $("sIdsAutoBanCrowdsecOnly").checked = st.idsAutoBanCrowdsecOnly !== false;
+    $("sElicitationEnabled").checked = st.elicitationEnabled !== false;
+    $("sRequireElicitation").checked = !!st.requireElicitationForRisky;
     $("sWatchInterval").value = st.watchIntervalSec || 60;
     $("sAutoBanRouter").value = st.idsAutoBanRouter || "";
     $("sAutoBanTimeout").value = st.idsAutoBanTimeout || "1d";
     const rawSev = String(st.idsAutoBanMinSeverity || "critical").trim().toLowerCase();
     $("sAutoBanSev").value = (rawSev === "warning" || rawSev === "medium") ? "warning" : "critical";
+    $("sOtlpEndpoint").value = st.otlpEndpoint || "";
+    $("sOtlpService").value = st.otlpServiceName || "";
+    $("sOtlpHeaders").value = "";
+    $("sOtlpHeaders").placeholder = st.otlpHeadersConfigured ? "Headers stored (leave blank to keep)" : "Authorization=Bearer ...,x-tenant=prod";
     $("caStatusBadge").textContent = sData.caFilePresent ? "CA certificate stored" : "No custom CA certificate";
   }
 
@@ -1394,7 +1408,7 @@
 
   $("saveSettingsBtn").onclick = async () => {
     try {
-      await api("/api/dashboard/settings", "POST", {
+      const payload = {
         allowedHosts: $("sAllowedHosts").value,
         allowedClientIps: $("sAllowedClientIps").value,
         dashboardAllowedIps: $("sDashboardIps").value,
@@ -1411,8 +1425,15 @@
         idsAutoBanCrowdsecOnly: $("sIdsAutoBanCrowdsecOnly").checked,
         idsAutoBanRouter: $("sAutoBanRouter").value.trim() || null,
         idsAutoBanTimeout: $("sAutoBanTimeout").value.trim() || "1d",
-        idsAutoBanMinSeverity: $("sAutoBanSev").value
-      });
+        idsAutoBanMinSeverity: $("sAutoBanSev").value,
+        elicitationEnabled: $("sElicitationEnabled").checked,
+        requireElicitationForRisky: $("sRequireElicitation").checked,
+        otlpEndpoint: $("sOtlpEndpoint").value.trim() || null,
+        otlpServiceName: $("sOtlpService").value.trim() || null
+      };
+      const hdrs = $("sOtlpHeaders").value.trim();
+      if (hdrs) payload.otlpHeaders = hdrs;
+      await api("/api/dashboard/settings", "POST", payload);
       showOk("Gateway settings saved.");
       await loadOverview();
       if (!$("settingsTabBtn").hidden) await loadSettingsTab();

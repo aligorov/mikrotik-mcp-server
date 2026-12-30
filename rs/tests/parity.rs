@@ -1692,3 +1692,5 @@ async fn test_binary_client_close_drains_inflight_commands() {
 mod security_audit_tests;
 #[path = "audit_fixes.rs"]
 mod audit_fixes;
+#[path = "enterprise_features.rs"]
+mod enterprise_features;

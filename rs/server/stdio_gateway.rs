@@ -1,4 +1,5 @@
 use crate::clients::RouterManager;
+use crate::server::elicitation::ElicitationBroker;
 use crate::server::mcp_handler::{handle_jsonrpc_payload, McpSessionContext};
 use serde_json::Value;
 use std::sync::Arc;
@@ -37,6 +38,7 @@ pub async fn run_stdio_gateway(
         }
     });
 
+    let elicitation = Arc::new(ElicitationBroker::new());
     let session = McpSessionContext {
         access_mode: if read_only_mode {
             "readonly".to_string()
@@ -45,6 +47,8 @@ pub async fn run_stdio_gateway(
         },
         deny_power_actions,
         notify_tx: Some(notify_tx),
+        elicitation: Some(Arc::clone(&elicitation)),
+        trace_parent: None,
     };
 
     let sem = Arc::new(Semaphore::new(MAX_STDIO_CONCURRENCY));
@@ -99,6 +103,10 @@ pub async fn run_stdio_gateway(
                     .await;
                 continue;
             }
+        };
+
+        let Some(parsed) = elicitation.intercept_incoming_responses(parsed) else {
+            continue;
         };
 
         let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {

@@ -258,6 +258,14 @@ async fn handle_monitor_traffic(args: &RosMap, ctx: &ToolExecContext) -> AppResu
         .resolve(resolve_router_param(args).as_deref())?;
     let proto_str = ctx.manager.resolve_protocol(&profile, req_proto)?;
 
+    ctx.progress
+        .report(
+            0.0,
+            Some(samples as f64),
+            Some(&format!("Monitoring traffic on '{iface}'...")),
+        )
+        .await;
+
     if proto_str == "rest" {
         let mut p = Map::new();
         p.insert("interface".to_string(), Value::String(iface.to_string()));
@@ -274,6 +282,13 @@ async fn handle_monitor_traffic(args: &RosMap, ctx: &ToolExecContext) -> AppResu
             })
             .await?;
         let items = value_to_rows(res.data);
+        ctx.progress
+            .report(
+                samples as f64,
+                Some(samples as f64),
+                Some("Traffic sample collected"),
+            )
+            .await;
         return Ok(build_paginated_result(PaginatedInput {
             title: &format!("Live Traffic Monitor Once ({iface})"),
             router: &profile.id,
@@ -304,6 +319,14 @@ async fn handle_monitor_traffic(args: &RosMap, ctx: &ToolExecContext) -> AppResu
             },
         )
         .await?;
+
+    ctx.progress
+        .report(
+            samples as f64,
+            Some(samples as f64),
+            Some(&format!("Collected {} traffic sample(s)", items.len())),
+        )
+        .await;
 
     Ok(build_paginated_result(PaginatedInput {
         title: &format!("Live Traffic Monitor ({iface})"),
@@ -346,6 +369,14 @@ async fn handle_torch(args: &RosMap, ctx: &ToolExecContext) -> AppResult<CallToo
         params.insert("ip-protocol".to_string(), ip_p.to_string());
     }
 
+    ctx.progress
+        .report(
+            0.0,
+            Some(duration_sec as f64),
+            Some(&format!("Running /tool/torch on '{iface}' ({duration_sec}s)...")),
+        )
+        .await;
+
     let (router_id, items, _cancelled) = ctx
         .manager
         .stream_binary(
@@ -361,6 +392,14 @@ async fn handle_torch(args: &RosMap, ctx: &ToolExecContext) -> AppResult<CallToo
             },
         )
         .await?;
+
+    ctx.progress
+        .report(
+            duration_sec as f64,
+            Some(duration_sec as f64),
+            Some(&format!("Torch capture complete ({} flow(s))", items.len())),
+        )
+        .await;
 
     Ok(build_paginated_result(PaginatedInput {
         title: &format!("Torch Capture ({iface})"),
